@@ -10,6 +10,7 @@ const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbw0kfw
 const state = {
   currentTab: 'overview',
   activeRoute: 'All', // 'All' | 'Tollgate' | 'Samayapuram' | 'Manachanallur'
+  homeBillsView: 'daily', // 'daily' (Fresh List) | 'recent' (All Recent Bills)
   products: [],
   shops: [],
   dailyTaken: [],
@@ -18,15 +19,49 @@ const state = {
   suppliers: [],
   cart: [],
   currentShopId: '',
+  pendingSyncQueue: [],
+  lastSyncError: null,
   syncStatus: 'idle', // 'idle' | 'syncing' | 'online' | 'offline' | 'error'
   settings: {
     googleSheetUrl: DEFAULT_GOOGLE_SHEET_URL,
     shopName: 'Mohana Traders',
     phone: '9677353982',
     address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
-    lastSync: null
+    lastSync: null,
+    dailyListResetAt: null
   }
 };
+
+let isFlushingSyncQueue = false;
+let isPullingFromSheet = false;
+
+function normalizeProductName(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function isInputFocusedInMain() {
+  const active = document.activeElement;
+  const main = document.getElementById('main-content');
+  if (active && main && main.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName)) {
+    return true;
+  }
+  const modal = document.getElementById('modal-container');
+  if (modal && modal.innerHTML.trim() !== '') {
+    return true;
+  }
+  const freshDialog = document.getElementById('fresh-list-dialog');
+  if (freshDialog && freshDialog.open) {
+    return true;
+  }
+  return false;
+}
+
+function updateNavCounts() {
+  const navLabel = document.getElementById('nav-shops-label');
+  if (navLabel) {
+    navLabel.textContent = `Shops (${state.shops.length})`;
+  }
+}
 
 // Storage Key
 const STORAGE_KEY = 'mohan_traders_store_v1';
@@ -35,6 +70,7 @@ const STORAGE_KEY = 'mohan_traders_store_v1';
 function initApp() {
   loadFromStorage();
   setupEventListeners();
+  updateNavCounts();
   renderCurrentTab();
   updateSyncStatusBadge();
 
@@ -43,7 +79,7 @@ function initApp() {
     window.lucide.createIcons();
   }
 
-  // Automatically fetch latest live data from Google Sheet on startup
+  // Automatically fetch latest live data from Google Sheet on startup (after flushing pending writes)
   autoSyncFromSheet(true);
 
   // Background auto-refresh every 30 seconds for all users & devices
@@ -73,6 +109,8 @@ function loadFromStorage() {
       state.sales = parsed.sales || [];
       state.payments = parsed.payments || [];
       state.suppliers = parsed.suppliers || [];
+      state.homeBillsView = parsed.homeBillsView === 'recent' ? 'recent' : 'daily';
+      state.pendingSyncQueue = Array.isArray(parsed.pendingSyncQueue) ? parsed.pendingSyncQueue : [];
       state.settings = { ...state.settings, ...(parsed.settings || {}) };
     }
   } catch (err) {
@@ -105,12 +143,14 @@ function loadFromStorage() {
 function saveToStorage() {
   try {
     const payload = {
+      homeBillsView: state.homeBillsView,
       products: state.products,
       shops: state.shops,
       dailyTaken: state.dailyTaken,
       sales: state.sales,
       payments: state.payments,
       suppliers: state.suppliers,
+      pendingSyncQueue: state.pendingSyncQueue,
       settings: state.settings
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -184,8 +224,188 @@ function renderCurrentTab() {
 }
 
 // -------------------------------------------------------------
-// 1. OVERVIEW / DASHBOARD VIEW
+// 1. OVERVIEW / DASHBOARD VIEW & DAILY/RECENT BILLS HELPERS
 // -------------------------------------------------------------
+function getDailyFreshBills() {
+  const todayStr = new Date().toDateString();
+  const resetMs = state.settings.dailyListResetAt ? new Date(state.settings.dailyListResetAt).getTime() : 0;
+
+  return state.sales
+    .filter(s => {
+      const saleDate = new Date(s.date);
+      if (Number.isNaN(saleDate.getTime())) return false;
+      if (saleDate.toDateString() !== todayStr) return false;
+      if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
+      return true;
+    })
+    .slice()
+    .reverse();
+}
+
+function getEarlierTodayBillsCount() {
+  const todayStr = new Date().toDateString();
+  const resetMs = state.settings.dailyListResetAt ? new Date(state.settings.dailyListResetAt).getTime() : 0;
+  if (!resetMs || Number.isNaN(resetMs)) return 0;
+
+  return state.sales.filter(s => {
+    const saleDate = new Date(s.date);
+    if (Number.isNaN(saleDate.getTime())) return false;
+    return saleDate.toDateString() === todayStr && saleDate.getTime() < resetMs;
+  }).length;
+}
+
+function getRecentBills() {
+  return state.sales.slice(-50).reverse();
+}
+
+function setHomeBillsView(view) {
+  state.homeBillsView = view === 'recent' ? 'recent' : 'daily';
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function handleBillsTabKeydown(e) {
+  const tabs = Array.from(document.querySelectorAll('.bills-tab'));
+  const currentIdx = tabs.indexOf(e.currentTarget);
+  if (currentIdx === -1) return;
+
+  let nextIdx = -1;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+    nextIdx = (currentIdx + 1) % tabs.length;
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+    nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+  } else if (e.key === 'Home') {
+    nextIdx = 0;
+  } else if (e.key === 'End') {
+    nextIdx = tabs.length - 1;
+  }
+
+  if (nextIdx !== -1) {
+    e.preventDefault();
+    const nextView = nextIdx === 0 ? 'daily' : 'recent';
+    setHomeBillsView(nextView);
+    const nextTabId = nextView === 'daily' ? 'tab-bills-daily' : 'tab-bills-recent';
+    const nextTabEl = document.getElementById(nextTabId);
+    if (nextTabEl) nextTabEl.focus();
+  }
+}
+
+function openFreshListDialog() {
+  let dialog = document.getElementById('fresh-list-dialog');
+  if (!dialog) {
+    dialog = document.createElement('dialog');
+    dialog.id = 'fresh-list-dialog';
+    dialog.setAttribute('closedby', 'any');
+    dialog.setAttribute('aria-labelledby', 'fresh-dialog-title');
+    document.body.appendChild(dialog);
+  }
+
+  const dailyBills = getDailyFreshBills();
+  const totalSalesCount = state.sales.length;
+
+  dialog.innerHTML = `
+    <div class="bg-white rounded-2xl p-6 shadow-2xl border border-slate-200 space-y-4 text-slate-900">
+      <div class="flex items-start justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
+            <i data-lucide="sparkles" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h1 id="fresh-dialog-title" class="text-base font-bold text-slate-900">Fresh Daily Bills List</h1>
+            <p class="text-xs text-slate-500">Start a clean daily bills list or clear the recent list.</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeFreshListDialog()" aria-label="Close dialog" class="text-slate-400 hover:text-slate-600 p-1 rounded-lg">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-600 space-y-1.5">
+        <p><strong class="text-slate-800">Make Fresh Daily List:</strong> Resets today's Fresh List back to <strong>0 bills</strong> for a new day or shift (currently showing ${dailyBills.length} bills). All past bills remain safe in <strong>Recent List</strong> and shop ledgers.</p>
+        ${totalSalesCount > 0 ? `<p class="text-[11px] text-slate-500">Total recorded in Recent List: ${totalSalesCount} bills.</p>` : ''}
+      </div>
+
+      <div class="space-y-2 pt-1">
+        <button type="button" onclick="confirmMakeFreshDailyList()" class="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs shadow transition flex items-center justify-center gap-1.5">
+          <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
+          <span>Make Fresh Daily List (Keep Recent History)</span>
+        </button>
+
+        ${totalSalesCount > 0 ? `
+          <button type="button" onclick="confirmClearAllBillsHistory()" class="w-full py-2 px-4 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-xl text-xs transition flex items-center justify-center gap-1.5">
+            <i data-lucide="trash-2" class="w-4 h-4"></i>
+            <span>Clear Recent List History Too (${totalSalesCount})</span>
+          </button>
+        ` : ''}
+
+        <button type="button" onclick="closeFreshListDialog()" autofocus class="w-full py-2 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl text-xs transition">
+          Cancel
+        </button>
+      </div>
+    </div>
+  `;
+
+  if (!dialog.dataset.boundClose) {
+    dialog.addEventListener('close', () => {
+      dialog.returnValue = '';
+    });
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const outside = (ev) => {
+        const r = dialog.getBoundingClientRect();
+        return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+      };
+      dialog.addEventListener('pointerdown', (ev) => { pressedOutside = outside(ev); });
+      dialog.addEventListener('pointerup', (ev) => { if (pressedOutside && outside(ev)) dialog.close('backdrop'); });
+    }
+    dialog.dataset.boundClose = 'true';
+  }
+
+  if (window.lucide) window.lucide.createIcons();
+  dialog.showModal();
+}
+
+function closeFreshListDialog() {
+  const dialog = document.getElementById('fresh-list-dialog');
+  if (dialog && dialog.open) {
+    dialog.close('cancel');
+  }
+}
+
+function confirmMakeFreshDailyList() {
+  state.settings.dailyListResetAt = new Date().toISOString();
+  state.homeBillsView = 'daily';
+  saveToStorage();
+  closeFreshListDialog();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  showToast('Fresh daily bills list started! Past bills are kept in Recent List.');
+}
+
+function restoreTodayBillsInFreshList() {
+  state.settings.dailyListResetAt = null;
+  state.homeBillsView = 'daily';
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  showToast("Restored today's earlier bills into Daily Fresh List.");
+}
+
+function confirmClearAllBillsHistory() {
+  if (!confirm('Clear all bills from the Recent List on the home page? Customer shop balances will stay unchanged.')) {
+    return;
+  }
+  state.sales = [];
+  state.settings.dailyListResetAt = null;
+  state.homeBillsView = 'daily';
+  saveToStorage();
+  closeFreshListDialog();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  showToast('Recent bills list cleared.');
+}
+
 function renderOverviewView() {
   // Calculate today's sales
   const today = new Date().toDateString();
@@ -195,9 +415,6 @@ function renderOverviewView() {
   
   // Total pending balance across all shops
   const totalOutstanding = state.shops.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0);
-
-  // Low stock products (< 10 units)
-  const lowStockCount = state.products.filter(p => (Number(p.stock) || 0) < 15).length;
 
   // Breakdown by Route
   const routeStats = {
@@ -220,6 +437,16 @@ function renderOverviewView() {
     }
   });
 
+  const activeBillsView = state.homeBillsView === 'recent' ? 'recent' : 'daily';
+  const dailyBills = getDailyFreshBills();
+  const recentBills = getRecentBills();
+  const earlierTodayCount = getEarlierTodayBillsCount();
+  const displayedBills = activeBillsView === 'daily' ? dailyBills : recentBills;
+  const displayedTotal = displayedBills.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0);
+  const resetTimeLabel = state.settings.dailyListResetAt && new Date(state.settings.dailyListResetAt).toDateString() === today
+    ? new Date(state.settings.dailyListResetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : null;
+
   return `
     <div class="space-y-6">
       <!-- Quick Hero Banner -->
@@ -229,7 +456,7 @@ function renderOverviewView() {
             Wholesale Route Operations
           </span>
           <h1 class="text-2xl md:text-3xl font-bold tracking-tight">Mohana Traders Dashboard</h1>
-          <p class="text-slate-300 text-sm mt-1">Managing 212 customer shops, 52 products & daily vehicle dispatches across Tollgate, Samayapuram & Manachanallur.</p>
+          <p class="text-slate-300 text-sm mt-1">Managing ${state.shops.length} customer shops, ${state.products.length} products &amp; daily vehicle dispatches across Tollgate, Samayapuram &amp; Manachanallur.</p>
         </div>
         <div class="flex items-center gap-2">
           <button onclick="openQuickSale()" class="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl shadow transition transform active:scale-95">
@@ -329,67 +556,117 @@ function renderOverviewView() {
         </div>
       </div>
 
-      <!-- Recent Transactions Activity -->
-      <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm">
-        <div class="flex items-center justify-between mb-4">
-          <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
-            <i data-lucide="receipt" class="w-5 h-5 text-emerald-600"></i>
-            <span>Recent Delivery Sales</span>
-          </h2>
-          <span class="text-xs text-slate-500">${state.sales.length} total recorded</span>
-        </div>
+      <!-- Daily Fresh Bills & Recent Bills Activity -->
+      <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-4">
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h2 id="home-bills-heading" class="text-base font-bold text-slate-900 flex items-center gap-2">
+              <i data-lucide="receipt" class="w-5 h-5 text-emerald-600"></i>
+              <span>${activeBillsView === 'daily' ? 'Daily Bills (Fresh List)' : 'Recent Delivery Bills'}</span>
+            </h2>
+            <p class="text-xs text-slate-500 mt-0.5">
+              ${activeBillsView === 'daily'
+                ? (resetTimeLabel
+                    ? `Fresh daily list started at ${resetTimeLabel} • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`
+                    : `Today's daily bills (${new Date().toLocaleDateString()}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
+                : `Showing latest ${displayedBills.length} of ${state.sales.length} recorded bills (₹${formatCurrency(displayedTotal)})`}
+            </p>
+          </div>
 
-        ${state.sales.length === 0 ? `
-          <div class="text-center py-10 text-slate-400">
-            <i data-lucide="shopping-bag" class="w-10 h-10 mx-auto mb-2 opacity-50"></i>
-            <p class="text-sm">No sales recorded yet today.</p>
-            <button onclick="openQuickSale()" class="mt-3 text-xs bg-blue-600 text-white px-3 py-1.5 rounded-lg font-medium hover:bg-blue-700">
-              Create First Sale
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="bills-tablist" role="tablist" aria-label="Bills list view">
+              <button type="button" role="tab" id="tab-bills-daily" class="bills-tab" aria-selected="${activeBillsView === 'daily'}" tabindex="${activeBillsView === 'daily' ? '0' : '-1'}" onclick="setHomeBillsView('daily')" onkeydown="handleBillsTabKeydown(event)">
+                <span>Fresh List (Daily)</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${dailyBills.length}</span>
+              </button>
+              <button type="button" role="tab" id="tab-bills-recent" class="bills-tab" aria-selected="${activeBillsView === 'recent'}" tabindex="${activeBillsView === 'recent' ? '0' : '-1'}" onclick="setHomeBillsView('recent')" onkeydown="handleBillsTabKeydown(event)">
+                <span>Recent List</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${state.sales.length}</span>
+              </button>
+            </div>
+
+            <button type="button" onclick="openFreshListDialog()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs shadow-sm transition active:scale-95">
+              <i data-lucide="sparkles" class="w-4 h-4 text-emerald-400"></i>
+              <span>Make Fresh List</span>
             </button>
           </div>
-        ` : `
-          <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent Sales Table">
-            <table>
-              <thead>
-                <tr>
-                  <th>Date & Time</th>
-                  <th>Shop Name</th>
-                  <th>Route</th>
-                  <th>Items</th>
-                  <th>Total (₹)</th>
-                  <th>Paid (₹)</th>
-                  <th>Balance Left (₹)</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${state.sales.slice(-8).reverse().map(sale => `
+        </div>
+
+        <div role="tabpanel" aria-labelledby="${activeBillsView === 'daily' ? 'tab-bills-daily' : 'tab-bills-recent'}" tabindex="0">
+          ${displayedBills.length === 0 ? `
+            <div class="text-center py-10 text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/50 px-4">
+              <i data-lucide="shopping-bag" class="w-10 h-10 mx-auto mb-2 opacity-50 text-slate-400"></i>
+              <p class="text-sm font-medium text-slate-700">
+                ${activeBillsView === 'daily'
+                  ? 'Fresh daily bills list is empty and ready for today.'
+                  : 'No recent bills recorded yet.'}
+              </p>
+              <p class="text-xs text-slate-500 mt-1">
+                ${activeBillsView === 'daily' && state.sales.length > 0
+                  ? 'New bills created now will appear here. Earlier bills are still available in Recent List.'
+                  : 'Tap New Delivery Bill to create your first bill.'}
+              </p>
+              <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button type="button" onclick="openQuickSale()" class="text-xs bg-blue-600 text-white px-3.5 py-2 rounded-lg font-semibold hover:bg-blue-700">
+                  Create New Bill
+                </button>
+                ${activeBillsView === 'daily' && earlierTodayCount > 0 ? `
+                  <button type="button" onclick="restoreTodayBillsInFreshList()" class="text-xs bg-white border border-slate-300 text-slate-700 px-3.5 py-2 rounded-lg font-semibold hover:bg-slate-100">
+                    Show Today's Earlier Bills (${earlierTodayCount})
+                  </button>
+                ` : ''}
+                ${activeBillsView === 'daily' && state.sales.length > 0 ? `
+                  <button type="button" onclick="setHomeBillsView('recent')" class="text-xs bg-slate-100 text-slate-700 px-3.5 py-2 rounded-lg font-semibold hover:bg-slate-200">
+                    View Recent List (${state.sales.length})
+                  </button>
+                ` : ''}
+              </div>
+            </div>
+          ` : `
+            <div class="table-wrapper bills-table-wrapper" tabindex="0" role="region" aria-labelledby="home-bills-heading">
+              <table id="home-bills-table">
+                <caption class="visually-hidden">${activeBillsView === 'daily' ? 'Daily fresh delivery bills list' : 'Recent delivery bills list'}</caption>
+                <thead>
                   <tr>
-                    <td class="text-slate-500 text-xs">${new Date(sale.date).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</td>
-                    <td class="font-semibold text-slate-900">${escapeHtml(sale.shopName)}</td>
-                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
-                    <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
-                    <td class="font-bold text-slate-900">₹${formatCurrency(sale.totalAmount)}</td>
-                    <td class="font-semibold text-emerald-600">₹${formatCurrency(sale.amountPaid)}</td>
-                    <td class="font-semibold ${(Number(sale.remainingBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
-                      ₹${formatCurrency(sale.remainingBalance)}
-                    </td>
-                    <td>
-                      <div class="flex items-center gap-1">
-                        <button onclick="viewReceipt('${sale.id}')" title="Print/View Bill" class="p-1.5 hover:bg-slate-100 text-blue-600 rounded-lg">
-                          <i data-lucide="printer" class="w-4 h-4"></i>
-                        </button>
-                        <button onclick="shareViaWhatsApp('${sale.id}')" title="Share WhatsApp Bill" class="p-1.5 hover:bg-emerald-50 text-emerald-600 rounded-lg">
-                          <i data-lucide="share-2" class="w-4 h-4"></i>
-                        </button>
-                      </div>
-                    </td>
+                    <th scope="col">Shop Name</th>
+                    <th scope="col">Date &amp; Time</th>
+                    <th scope="col">Route</th>
+                    <th scope="col">Items</th>
+                    <th scope="col">Total (₹)</th>
+                    <th scope="col">Paid (₹)</th>
+                    <th scope="col">Balance Left (₹)</th>
+                    <th scope="col">Action</th>
                   </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        `}
+                </thead>
+                <tbody>
+                  ${displayedBills.map(sale => `
+                    <tr>
+                      <th scope="row" class="font-semibold text-slate-900">${escapeHtml(sale.shopName)}</th>
+                      <td class="text-slate-500 text-xs">${new Date(sale.date).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</td>
+                      <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
+                      <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
+                      <td class="font-bold text-slate-900">₹${formatCurrency(sale.totalAmount)}</td>
+                      <td class="font-semibold text-emerald-600">₹${formatCurrency(sale.amountPaid)}</td>
+                      <td class="font-semibold ${(Number(sale.remainingBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
+                        ₹${formatCurrency(sale.remainingBalance)}
+                      </td>
+                      <td>
+                        <div class="flex items-center gap-1">
+                          <button type="button" onclick="viewReceipt('${sale.id}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-1.5 hover:bg-slate-100 text-blue-600 rounded-lg">
+                            <i data-lucide="printer" class="w-4 h-4"></i>
+                          </button>
+                          <button type="button" onclick="shareViaWhatsApp('${sale.id}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-1.5 hover:bg-emerald-50 text-emerald-600 rounded-lg">
+                            <i data-lucide="share-2" class="w-4 h-4"></i>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
       </div>
     </div>
   `;
@@ -798,7 +1075,7 @@ function renderDailyLoadView() {
             </thead>
             <tbody>
               ${state.products.map((p, idx) => {
-                const dt = state.dailyTaken.find(d => d.productName === p.name) || { taken: 0, sales: 0, return: 0 };
+                const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(p.name)) || { taken: 0, sales: 0, return: 0 };
                 const actualSold = soldMap[p.name] !== undefined ? soldMap[p.name] : (dt.sales || 0);
                 const morningTaken = dt.taken || 0;
                 const remReturn = Math.max(0, morningTaken - actualSold);
@@ -813,10 +1090,10 @@ function renderDailyLoadView() {
                     <td class="font-bold text-slate-900">${escapeHtml(p.name)}</td>
                     <td class="text-slate-700">₹${p.rate}</td>
                     <td>
-                      <input type="number" min="0" value="${morningTaken}" onchange="updateDailyTakenItem('${escapeHtml(p.name)}', this.value)" class="w-20 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+                      <input type="number" min="0" value="${morningTaken}" aria-label="Morning taken quantity for ${escapeHtml(p.name)}" onchange="updateDailyTakenItem('${p.id}', this.value, ${actualSold})" class="w-20 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
                     </td>
                     <td class="font-bold text-emerald-600">${actualSold}</td>
-                    <td class="font-semibold ${remReturn > 0 ? 'text-amber-600' : 'text-slate-400'}">${remReturn}</td>
+                    <td id="daily-rem-${p.id}" class="font-semibold ${remReturn > 0 ? 'text-amber-600' : 'text-slate-400'}">${remReturn}</td>
                     <td class="font-bold text-slate-900">₹${formatCurrency(salesValue)}</td>
                   </tr>
                 `;
@@ -829,28 +1106,75 @@ function renderDailyLoadView() {
   `;
 }
 
-function updateDailyTakenItem(brandName, val) {
-  const takenQty = Number(val) || 0;
-  let item = state.dailyTaken.find(d => d.productName === brandName);
+function updateDailyTakenItem(productIdOrName, val, actualSold = 0) {
+  const takenQty = Math.max(0, Number(val) || 0);
+  const prod = state.products.find(p => p.id === productIdOrName || normalizeProductName(p.name) === normalizeProductName(productIdOrName));
+  const brandName = prod ? prod.name : productIdOrName;
+  const normBrand = normalizeProductName(brandName);
+
+  let item = state.dailyTaken.find(d => normalizeProductName(d.productName) === normBrand);
+  const soldQty = Number(actualSold) || (item ? Number(item.sales) || 0 : 0);
+  const remQty = Math.max(0, takenQty - soldQty);
+  const rate = prod ? Number(prod.rate) || 0 : (item ? Number(item.rate) || 0 : 0);
+
   if (item) {
     item.taken = takenQty;
+    item.rate = rate;
+    item.sales = soldQty;
+    item.return = remQty;
+    item.salesPrice = soldQty * rate;
   } else {
     state.dailyTaken.push({
       productName: brandName,
-      rate: 0,
+      rate: rate,
       taken: takenQty,
-      sales: 0,
-      return: 0,
-      salesPrice: 0
+      sales: soldQty,
+      return: remQty,
+      salesPrice: soldQty * rate
     });
   }
+
+  if (prod) {
+    const remCell = document.getElementById(`daily-rem-${prod.id}`);
+    if (remCell) {
+      remCell.textContent = String(remQty);
+      remCell.className = `font-semibold ${remQty > 0 ? 'text-amber-600' : 'text-slate-400'}`;
+    }
+  }
+
   saveToStorage();
 }
 
 function saveDailyLoadSheet() {
+  const today = new Date().toDateString();
+  const todaySales = state.sales.filter(s => new Date(s.date).toDateString() === today);
+  const soldMap = {};
+  todaySales.forEach(s => {
+    if (s.items) {
+      s.items.forEach(it => {
+        const key = normalizeProductName(it.name);
+        soldMap[key] = (soldMap[key] || 0) + (Number(it.qty) || 0);
+      });
+    }
+  });
+
+  state.products.forEach(p => {
+    const norm = normalizeProductName(p.name);
+    let dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
+    if (!dt) {
+      dt = { productName: p.name, rate: p.rate, taken: 0, sales: 0, return: 0, salesPrice: 0 };
+      state.dailyTaken.push(dt);
+    }
+    const actualSold = soldMap[norm] !== undefined ? soldMap[norm] : (Number(dt.sales) || 0);
+    dt.rate = Number(p.rate) || 0;
+    dt.sales = actualSold;
+    dt.return = Math.max(0, (Number(dt.taken) || 0) - actualSold);
+    dt.salesPrice = actualSold * dt.rate;
+  });
+
   saveToStorage();
-  syncWithGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
-  showToast('Daily load saved and syncing with Google Sheet!');
+  syncWithGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken }, { successMessage: 'Daily load saved & synced to Google Sheet!' });
+  showToast('Daily load saved locally — syncing with Google Sheet...');
 }
 
 function resetDailyLoad() {
@@ -886,7 +1210,7 @@ function renderProductsView() {
       <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
           <h1 class="text-2xl font-bold text-slate-900">Products & Pricing Catalog</h1>
-          <p class="text-sm text-slate-500">Manage 52 beverages, FMCG brands, wholesale prices and stock inventory.</p>
+          <p class="text-sm text-slate-500">Manage ${state.products.length} beverages, FMCG brands, wholesale prices and stock inventory.</p>
         </div>
         <button onclick="openAddProductModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
           <i data-lucide="plus-circle" class="w-4 h-4"></i>
@@ -997,7 +1321,7 @@ function renderShopsView() {
     <div class="space-y-6">
       <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">Customer Shops Directory (212 Shops)</h1>
+          <h1 class="text-2xl font-bold text-slate-900">Customer Shops Directory (${state.shops.length} Shops)</h1>
           <p class="text-sm text-slate-500">Tea stalls, bakeries, and coffee bars across delivery routes.</p>
         </div>
         <button onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
@@ -1152,6 +1476,11 @@ function renderSuppliersView() {
 // 7. GOOGLE SHEET SYNC & SETTINGS
 // -------------------------------------------------------------
 function renderSettingsView() {
+  const pendingCount = state.pendingSyncQueue ? state.pendingSyncQueue.length : 0;
+  const lastSyncStr = state.settings.lastSync
+    ? new Date(state.settings.lastSync).toLocaleString()
+    : 'Not synced yet';
+
   return `
     <div class="max-w-4xl space-y-6">
       <div>
@@ -1171,28 +1500,56 @@ function renderSettingsView() {
               <p class="text-xs text-slate-500">Live database link to Google Spreadsheet: 153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp</p>
             </div>
           </div>
-          <span id="settings-status-pill" class="px-3 py-1 rounded-full text-xs font-bold ${state.syncStatus === 'online' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}">
-            ${state.syncStatus === 'online' ? 'Connected' : 'Offline / Local Cache'}
+          <span id="settings-status-pill" class="px-3 py-1 rounded-full text-xs font-bold ${
+            state.syncStatus === 'online'
+              ? 'bg-emerald-100 text-emerald-800'
+              : state.syncStatus === 'error' || pendingCount > 0
+                ? 'bg-rose-100 text-rose-800'
+                : 'bg-slate-100 text-slate-700'
+          }">
+            ${
+              state.syncStatus === 'online'
+                ? 'Connected'
+                : pendingCount > 0
+                  ? `Pending Sync (${pendingCount})`
+                  : state.syncStatus === 'error'
+                    ? 'Sync Error'
+                    : 'Offline / Local Cache'
+            }
           </span>
         </div>
+
+        ${pendingCount > 0 || state.lastSyncError ? `
+          <div class="p-3.5 rounded-xl border ${state.lastSyncError ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-amber-50 border-amber-200 text-amber-800'} text-xs space-y-2">
+            <div class="font-bold flex items-center justify-between gap-2">
+              <span>${pendingCount > 0 ? `${pendingCount} change(s) waiting to sync to Google Sheet` : 'Last Google Sheet sync reported an error'}</span>
+              ${pendingCount > 0 ? `
+                <button type="button" onclick="retryPendingSync()" class="px-2.5 py-1 bg-white border border-current rounded-lg font-semibold hover:bg-slate-50 transition">
+                  Retry Sync Now
+                </button>
+              ` : ''}
+            </div>
+            ${state.lastSyncError ? `<p class="text-[11px] font-mono break-words">${escapeHtml(state.lastSyncError)}</p>` : ''}
+          </div>
+        ` : ''}
 
         <div class="space-y-3">
           <label for="google-sheet-url-input" class="block text-xs font-bold text-slate-700">Google Apps Script Web App URL</label>
           <div class="flex flex-col sm:flex-row gap-2">
             <input type="url" id="google-sheet-url-input" value="${escapeHtml(state.settings.googleSheetUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono">
-            <button onclick="saveAndTestConnection()" class="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs shadow transition whitespace-nowrap">
+            <button type="button" onclick="saveAndTestConnection()" class="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs shadow transition whitespace-nowrap">
               Save & Test Connection
             </button>
           </div>
-          <p class="text-xs text-slate-400">Paste your Web App URL after deploying <code>google-apps-script/Code.gs</code> in your Google Sheet.</p>
+          <p class="text-xs text-slate-400">Last synced: ${escapeHtml(lastSyncStr)}. Paste your Web App URL after deploying <code>google-apps-script/Code.gs</code> in your Google Sheet.</p>
         </div>
 
         <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
-          <button onclick="syncAllFromSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 font-semibold rounded-lg text-xs hover:bg-emerald-100 transition">
+          <button type="button" onclick="syncAllFromSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 font-semibold rounded-lg text-xs hover:bg-emerald-100 transition">
             <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
             <span>Pull Latest from Sheet</span>
           </button>
-          <button onclick="pushAllToSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 font-semibold rounded-lg text-xs hover:bg-blue-100 transition">
+          <button type="button" onclick="pushAllToSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 font-semibold rounded-lg text-xs hover:bg-blue-100 transition">
             <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
             <span>Push All Local Data to Sheet</span>
           </button>
@@ -1203,16 +1560,15 @@ function renderSettingsView() {
       <div class="bg-slate-50 p-6 rounded-2xl border border-slate-200/80 space-y-4">
         <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
           <i data-lucide="help-circle" class="w-4 h-4 text-blue-600"></i>
-          <span>How to connect your Google Sheet (1-time 2-minute setup):</span>
+          <span>How to connect or update your Google Sheet script:</span>
         </h3>
         <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600">
-          <li>Open your Google Sheet: <a href="https://docs.google.com/spreadsheets/d/153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp/edit" target="_blank" class="text-blue-600 underline font-medium">Mohana Traders Sheet</a></li>
+          <li>Open your Google Sheet: <a href="https://docs.google.com/spreadsheets/d/153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp/edit" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-medium">Mohana Traders Sheet</a></li>
           <li>Click <strong>Extensions &gt; Apps Script</strong> in the top menu.</li>
-          <li>Delete any existing code and copy-paste the code from <a href="file:///c:/Users/asus/Documents/Mohan%20traders%20shop/google-apps-script/Code.gs" class="text-blue-600 font-mono font-bold">google-apps-script/Code.gs</a>.</li>
-          <li>Click <strong>Deploy &gt; New deployment</strong>.</li>
-          <li>Select type: <strong>Web app</strong>, set Execute as: <strong>Me</strong>, and Who has access: <strong>Anyone</strong>.</li>
-          <li>Click <strong>Deploy</strong>, authorize the permissions, and copy the <strong>Web app URL</strong> (ends in <code>/exec</code>).</li>
-          <li>Paste the URL above and click <strong>Save & Test Connection</strong>!</li>
+          <li>Delete any existing code and copy-paste the code from <a href="file:///c:/Users/asus/Documents/Mohan%20traders%20shop/google-apps-script/Code.gs" class="text-blue-600 font-mono font-bold">google-apps-script/Code.gs</a> and press <strong>Save</strong>.</li>
+          <li>If already deployed before: click <strong>Deploy &gt; Manage deployments &gt; Edit (pencil) &gt; Version: New version &gt; Deploy</strong> (keeps your existing URL).</li>
+          <li>For a fresh setup: click <strong>Deploy &gt; New deployment</strong>, type <strong>Web app</strong>, Execute as <strong>Me</strong>, Who has access <strong>Anyone</strong>.</li>
+          <li>Copy the <strong>Web app URL</strong> (ends in <code>/exec</code>), paste it above, and click <strong>Save &amp; Test Connection</strong>!</li>
         </ol>
       </div>
 
@@ -1300,7 +1656,7 @@ function completeSale(actionType) {
     if (prod) {
       prod.stock = Math.max(0, (Number(prod.stock) || 50) - item.qty);
     }
-    const dt = state.dailyTaken.find(d => d.productName === item.name);
+    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(item.name));
     if (dt) {
       dt.sales = (Number(dt.sales) || 0) + item.qty;
       dt.return = Math.max(0, (Number(dt.taken) || 0) - dt.sales);
@@ -1470,32 +1826,41 @@ function shareViaWhatsApp(saleId) {
 // -------------------------------------------------------------
 // MODALS: ADD PRODUCT, EDIT PRICE, ADD SHOP, COLLECT PAYMENT
 // -------------------------------------------------------------
+function nextEntityId(list, prefix) {
+  let maxNum = 0;
+  (list || []).forEach(item => {
+    const m = String(item && item.id || '').match(/(\d+)$/);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]) || 0);
+  });
+  return `${prefix}-${String(Math.max(maxNum, (list || []).length) + 1).padStart(3, '0')}`;
+}
+
 function openAddProductModal() {
   const container = document.getElementById('modal-container');
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="add-prod-modal-title">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
-        <button onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
         </button>
 
-        <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+        <h2 id="add-prod-modal-title" class="text-lg font-bold text-slate-900 flex items-center gap-2">
           <i data-lucide="package-plus" class="w-5 h-5 text-blue-600"></i>
           <span>Add New Product Brand</span>
         </h2>
 
         <form id="add-product-form" onsubmit="handleAddProductSubmit(event)" class="space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Brand / Product Name *</label>
-            <input type="text" id="new-prod-name" required placeholder="e.g. 500GM HORLICKS REFILL" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <label for="new-prod-name" class="block font-semibold text-slate-700 mb-1">Brand / Product Name *</label>
+            <input type="text" id="new-prod-name" name="name" required autofocus placeholder="e.g. 500GM HORLICKS REFILL" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Category *</label>
-              <select id="new-prod-cat" required class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <label for="new-prod-cat" class="block font-semibold text-slate-700 mb-1">Category *</label>
+              <select id="new-prod-cat" name="category" required class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
                 <option value="Tea">Tea</option>
                 <option value="Health Drink">Health Drink</option>
                 <option value="Milk Drink">Milk Drink</option>
@@ -1504,19 +1869,19 @@ function openAddProductModal() {
               </select>
             </div>
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Wholesale Rate (₹) *</label>
-              <input type="number" step="0.01" id="new-prod-rate" required placeholder="e.g. 120.50" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <label for="new-prod-rate" class="block font-semibold text-slate-700 mb-1">Wholesale Rate (₹) *</label>
+              <input type="number" step="any" min="0" inputmode="decimal" id="new-prod-rate" name="rate" required placeholder="e.g. 120.50" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
             </div>
           </div>
 
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Unit</label>
-              <input type="text" id="new-prod-unit" placeholder="pkt / btl" value="pkt" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <label for="new-prod-unit" class="block font-semibold text-slate-700 mb-1">Unit</label>
+              <input type="text" id="new-prod-unit" name="unit" placeholder="pkt / btl" value="pkt" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
             </div>
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Initial Stock</label>
-              <input type="number" id="new-prod-stock" value="50" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <label for="new-prod-stock" class="block font-semibold text-slate-700 mb-1">Initial Stock</label>
+              <input type="number" min="0" inputmode="numeric" id="new-prod-stock" name="stock" value="50" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
             </div>
           </div>
 
@@ -1535,12 +1900,50 @@ function handleAddProductSubmit(e) {
   e.preventDefault();
   const name = document.getElementById('new-prod-name').value.trim();
   const category = document.getElementById('new-prod-cat').value;
-  const rate = Number(document.getElementById('new-prod-rate').value) || 0;
+  const rawRate = document.getElementById('new-prod-rate').value;
+  const rate = Number(rawRate);
   const unit = document.getElementById('new-prod-unit').value.trim() || 'pkt';
   const stock = Number(document.getElementById('new-prod-stock').value) || 50;
 
+  if (!name || rawRate === '' || !Number.isFinite(rate) || rate < 0) {
+    alert('Please enter a valid product name and rate.');
+    return;
+  }
+
+  const norm = normalizeProductName(name);
+  const existingProd = state.products.find(p => normalizeProductName(p.name) === norm);
+
+  if (existingProd) {
+    existingProd.rate = rate;
+    existingProd.category = category;
+    existingProd.unit = unit;
+    existingProd.stock = stock;
+
+    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
+    if (dt) {
+      dt.rate = rate;
+      dt.salesPrice = (Number(dt.sales) || 0) * rate;
+    }
+    state.cart.forEach(c => {
+      if (c.productId === existingProd.id || normalizeProductName(c.name) === norm) {
+        c.rate = rate;
+      }
+    });
+
+    saveToStorage();
+    closeModal();
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    syncWithGoogleSheet(
+      { action: 'UPDATE_PRODUCT_PRICE', productId: existingProd.id, name: existingProd.name, rate: rate, category: category },
+      { successMessage: `Product "${existingProd.name}" price updated in Google Sheet (₹${rate})!` }
+    );
+    showToast(`Product "${existingProd.name}" updated to ₹${rate} locally — syncing to sheet...`);
+    return;
+  }
+
   const newProd = {
-    id: 'PRD-' + (state.products.length + 1).toString().padStart(3, '0'),
+    id: nextEntityId(state.products, 'PRD'),
     slNo: state.products.length + 1,
     name: name,
     category: category,
@@ -1552,20 +1955,26 @@ function handleAddProductSubmit(e) {
   state.products.push(newProd);
 
   // Add entry to dailyTaken
-  state.dailyTaken.push({
-    productName: name,
-    rate: rate,
-    taken: 0,
-    sales: 0,
-    return: 0,
-    salesPrice: 0
-  });
+  if (!state.dailyTaken.some(d => normalizeProductName(d.productName) === norm)) {
+    state.dailyTaken.push({
+      productName: name,
+      rate: rate,
+      taken: 0,
+      sales: 0,
+      return: 0,
+      salesPrice: 0
+    });
+  }
 
   saveToStorage();
-  syncWithGoogleSheet({ action: 'ADD_PRODUCT', product: newProd });
   closeModal();
   renderCurrentTab();
-  showToast(`Product ${name} added successfully!`);
+  if (window.lucide) window.lucide.createIcons();
+  syncWithGoogleSheet(
+    { action: 'ADD_PRODUCT', product: newProd },
+    { successMessage: `Product "${name}" (₹${rate}) added to Google Sheet!` }
+  );
+  showToast(`Product "${name}" added locally — syncing to sheet...`);
 }
 
 function openEditPriceModal(productId) {
@@ -1576,13 +1985,13 @@ function openEditPriceModal(productId) {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="edit-price-modal-title">
       <div class="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl relative space-y-4">
-        <button onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
         </button>
 
-        <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
+        <h2 id="edit-price-modal-title" class="text-base font-bold text-slate-900 flex items-center gap-2">
           <i data-lucide="edit-3" class="w-5 h-5 text-blue-600"></i>
           <span>Update Wholesale Rate</span>
         </h2>
@@ -1594,8 +2003,8 @@ function openEditPriceModal(productId) {
 
         <form id="edit-price-form" onsubmit="handleEditPriceSubmit(event, '${prod.id}')" class="space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">New Rate (₹) *</label>
-            <input type="number" step="0.01" id="edit-prod-rate" value="${prod.rate}" required class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <label for="edit-prod-rate" class="block font-semibold text-slate-700 mb-1">New Rate (₹) *</label>
+            <input type="number" step="any" min="0" inputmode="decimal" id="edit-prod-rate" name="rate" value="${prod.rate}" required autofocus class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
           <div class="pt-3 flex gap-2">
@@ -1614,18 +2023,48 @@ function handleEditPriceSubmit(e, productId) {
   const prod = state.products.find(p => p.id === productId);
   if (!prod) return;
 
-  const newRate = Number(document.getElementById('edit-prod-rate').value) || 0;
+  const rawRate = document.getElementById('edit-prod-rate').value;
+  const newRate = Number(rawRate);
+  if (rawRate === '' || !Number.isFinite(newRate) || newRate < 0) {
+    alert('Please enter a valid non-negative price.');
+    return;
+  }
+
   prod.rate = newRate;
 
   // Update in dailyTaken as well
-  const dt = state.dailyTaken.find(d => d.productName === prod.name);
-  if (dt) dt.rate = newRate;
+  const normName = normalizeProductName(prod.name);
+  const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normName);
+  if (dt) {
+    dt.rate = newRate;
+    dt.salesPrice = (Number(dt.sales) || 0) * newRate;
+  } else {
+    state.dailyTaken.push({
+      productName: prod.name,
+      rate: newRate,
+      taken: 0,
+      sales: 0,
+      return: 0,
+      salesPrice: 0
+    });
+  }
+
+  // Update any matching item already in the POS cart
+  state.cart.forEach(c => {
+    if (c.productId === prod.id || normalizeProductName(c.name) === normName) {
+      c.rate = newRate;
+    }
+  });
 
   saveToStorage();
-  syncWithGoogleSheet({ action: 'UPDATE_PRODUCT_PRICE', productId: prod.id, name: prod.name, rate: newRate });
   closeModal();
   renderCurrentTab();
-  showToast(`Rate for ${prod.name} updated to ₹${newRate}!`);
+  if (window.lucide) window.lucide.createIcons();
+  syncWithGoogleSheet(
+    { action: 'UPDATE_PRODUCT_PRICE', productId: prod.id, name: prod.name, rate: newRate, category: prod.category },
+    { successMessage: `Rate for "${prod.name}" updated to ₹${newRate} in Google Sheet!` }
+  );
+  showToast(`Rate for "${prod.name}" updated to ₹${newRate} locally — syncing to sheet...`);
 }
 
 function openAddShopModal() {
@@ -1689,7 +2128,7 @@ function handleAddShopSubmit(e) {
   const balance = Number(document.getElementById('new-shop-balance').value) || 0;
 
   const newShop = {
-    id: 'SHP-' + (state.shops.length + 1).toString().padStart(3, '0'),
+    id: nextEntityId(state.shops, 'SHP'),
     slNo: state.shops.length + 1,
     name: name,
     area: area,
@@ -1701,10 +2140,15 @@ function handleAddShopSubmit(e) {
 
   state.shops.push(newShop);
   saveToStorage();
-  syncWithGoogleSheet({ action: 'ADD_SHOP', shop: newShop });
+  updateNavCounts();
   closeModal();
   renderCurrentTab();
-  showToast(`Shop ${name} added to ${area}!`);
+  if (window.lucide) window.lucide.createIcons();
+  syncWithGoogleSheet(
+    { action: 'ADD_SHOP', shop: newShop },
+    { successMessage: `Shop "${name}" added to Google Sheet!` }
+  );
+  showToast(`Shop ${name} added to ${area} — syncing to sheet...`);
 }
 
 function openCollectPaymentModal(shopId) {
@@ -1790,9 +2234,13 @@ function handleCollectPaymentSubmit(e, shopId) {
 
   state.payments.push(paymentRecord);
   saveToStorage();
-  syncWithGoogleSheet({ action: 'RECORD_PAYMENT', payment: paymentRecord });
   closeModal();
   renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  syncWithGoogleSheet(
+    { action: 'RECORD_PAYMENT', payment: paymentRecord },
+    { successMessage: `Payment of ₹${amount} for "${shop.name}" synced to sheet!` }
+  );
   showToast(`Payment of ₹${amount} recorded for ${shop.name}!`);
 }
 
@@ -1957,6 +2405,170 @@ function closeModal() {
 // -------------------------------------------------------------
 // GOOGLE APPS SCRIPT WEB APP SYNC ENGINE
 // -------------------------------------------------------------
+async function postToGoogleSheet(payload) {
+  const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
+  if (!url) throw new Error('No Google Sheet Web App URL configured');
+
+  // Send JSON with text/plain to avoid CORS preflight OPTIONS while reading real JSON responses
+  const res = await fetch(url, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload)
+  });
+
+  const text = await res.text();
+  let result;
+  try {
+    result = JSON.parse(text);
+  } catch (err) {
+    throw new Error('Unexpected response from Google Sheet Web App (check "Who has access: Anyone")');
+  }
+
+  if (!res.ok || result.status !== 'success') {
+    throw new Error(result.message || `Google Sheet returned HTTP ${res.status}`);
+  }
+
+  return result;
+}
+
+function enqueueSyncPayload(payload, options = {}) {
+  if (!Array.isArray(state.pendingSyncQueue)) {
+    state.pendingSyncQueue = [];
+  }
+
+  if (payload.action === 'UPDATE_PRODUCT_PRICE') {
+    const norm = normalizeProductName(payload.name);
+    const queuedAdd = state.pendingSyncQueue.find(
+      q => q.payload.action === 'ADD_PRODUCT' && normalizeProductName(q.payload.product && q.payload.product.name) === norm
+    );
+    if (queuedAdd) {
+      queuedAdd.payload.product.rate = payload.rate;
+      if (payload.category) queuedAdd.payload.product.category = payload.category;
+      queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
+      saveToStorage();
+      return;
+    }
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(
+      q => !(q.payload.action === 'UPDATE_PRODUCT_PRICE' && normalizeProductName(q.payload.name) === norm)
+    );
+  } else if (payload.action === 'UPDATE_DAILY_TAKEN') {
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(q => q.payload.action !== 'UPDATE_DAILY_TAKEN');
+  } else if (payload.action === 'SYNC_ALL') {
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(q => q.payload.action !== 'SYNC_ALL');
+  }
+
+  state.pendingSyncQueue.push({
+    id: 'SYNC-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+    payload: payload,
+    successMessage: options.successMessage || ''
+  });
+  saveToStorage();
+}
+
+async function syncDiffFallbackToSheet() {
+  const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
+  const res = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL&_t=' + Date.now(), { cache: 'no-store' });
+  const remote = await res.json();
+  if (remote.status !== 'success') {
+    throw new Error(remote.message || 'Could not fetch sheet state for fallback sync');
+  }
+
+  const remoteProdMap = new Map();
+  (remote.products || []).forEach(p => {
+    remoteProdMap.set(normalizeProductName(p.name), p);
+  });
+
+  for (const prod of state.products) {
+    const norm = normalizeProductName(prod.name);
+    const remoteProd = remoteProdMap.get(norm);
+    if (!remoteProd) {
+      await postToGoogleSheet({ action: 'ADD_PRODUCT', product: prod });
+    } else if (Number(remoteProd.rate) !== Number(prod.rate)) {
+      await postToGoogleSheet({
+        action: 'UPDATE_PRODUCT_PRICE',
+        productId: prod.id,
+        name: prod.name,
+        rate: prod.rate,
+        category: prod.category
+      });
+    }
+  }
+
+  const remoteShops = new Set((remote.shops || []).map(s => normalizeProductName(s.name)));
+  for (const shop of state.shops) {
+    if (!remoteShops.has(normalizeProductName(shop.name))) {
+      await postToGoogleSheet({ action: 'ADD_SHOP', shop: shop });
+    }
+  }
+
+  if (state.dailyTaken && state.dailyTaken.length > 0) {
+    await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
+  }
+}
+
+async function flushSyncQueue(options = {}) {
+  const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
+  if (!url || isFlushingSyncQueue) return false;
+  if (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0) return true;
+
+  isFlushingSyncQueue = true;
+  state.syncStatus = 'syncing';
+  updateSyncStatusBadge();
+
+  try {
+    while (state.pendingSyncQueue.length > 0) {
+      const entry = state.pendingSyncQueue[0];
+      try {
+        await postToGoogleSheet(entry.payload);
+      } catch (err) {
+        if (entry.payload.action === 'SYNC_ALL' && /syncAll|Unknown action/i.test(err.message)) {
+          await syncDiffFallbackToSheet();
+          state.pendingSyncQueue.shift();
+          state.lastSyncError = null;
+          state.settings.lastSync = new Date().toISOString();
+          saveToStorage();
+          if (options.interactive) {
+            showToast('Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.');
+          }
+          continue;
+        }
+        throw err;
+      }
+
+      state.pendingSyncQueue.shift();
+      state.lastSyncError = null;
+      state.settings.lastSync = new Date().toISOString();
+      saveToStorage();
+
+      if (options.interactive && entry.successMessage) {
+        showToast(entry.successMessage);
+      }
+    }
+
+    state.syncStatus = 'online';
+    saveToStorage();
+    updateSyncStatusBadge();
+    return true;
+  } catch (err) {
+    console.error('Google Sheet push error:', err);
+    state.syncStatus = 'error';
+    state.lastSyncError = err.message || 'Sync failed';
+    saveToStorage();
+    updateSyncStatusBadge();
+    if (options.interactive) {
+      showToast(`Google Sheet sync error: ${state.lastSyncError}`, true);
+    }
+    if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
+      renderCurrentTab();
+      if (window.lucide) window.lucide.createIcons();
+    }
+    return false;
+  } finally {
+    isFlushingSyncQueue = false;
+  }
+}
+
 async function saveAndTestConnection() {
   const input = document.getElementById('google-sheet-url-input');
   if (!input) return;
@@ -1976,81 +2588,116 @@ async function saveAndTestConnection() {
   updateSyncStatusBadge();
 
   try {
-    const testUrl = url + (url.includes('?') ? '&' : '?') + 'action=PING';
-    const res = await fetch(testUrl, { method: 'GET', mode: 'cors' });
+    const testUrl = url + (url.includes('?') ? '&' : '?') + 'action=PING&_t=' + Date.now();
+    const res = await fetch(testUrl, { method: 'GET', mode: 'cors', cache: 'no-store' });
     const data = await res.json();
 
     if (data.status === 'success') {
+      let postUpToDate = true;
+      try {
+        await postToGoogleSheet({ action: 'PING' });
+      } catch (postErr) {
+        if (/Unknown action: PING/i.test(postErr.message)) {
+          postUpToDate = false;
+        } else {
+          throw postErr;
+        }
+      }
+
       state.syncStatus = 'online';
+      state.lastSyncError = null;
       state.settings.lastSync = new Date().toISOString();
       saveToStorage();
       updateSyncStatusBadge();
-      showToast('Successfully connected to Mohana Traders Google Sheet!');
+
+      if (postUpToDate) {
+        showToast('Connected! 2-way read & write verified with Mohana Traders Google Sheet.');
+      } else {
+        showToast('Connected (older Code.gs deployment). Re-deploy latest Code.gs for full sync.', true);
+      }
+
+      if (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) {
+        await flushSyncQueue({ interactive: true });
+      }
+      if (state.currentTab === 'settings') {
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+      }
     } else {
       throw new Error(data.message || 'Unknown response');
     }
   } catch (err) {
     console.warn('Sync test failed:', err);
-    state.syncStatus = 'offline';
+    state.syncStatus = 'error';
+    state.lastSyncError = err.message;
+    saveToStorage();
     updateSyncStatusBadge();
-    alert('Could not verify Google Apps Script connection.\nPlease make sure your Web App is deployed with "Who has access: Anyone".\nLocal mode remains active.');
+    alert(`Could not verify Google Apps Script connection:\n${err.message}\n\nPlease make sure your Web App is deployed with "Who has access: Anyone".`);
   }
 }
 
-async function syncWithGoogleSheet(payload) {
+async function syncWithGoogleSheet(payload, options = {}) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
-  if (!url) return;
+  if (!url) return false;
 
-  try {
-    state.syncStatus = 'syncing';
-    updateSyncStatusBadge();
+  enqueueSyncPayload(payload, options);
+  const ok = await flushSyncQueue({ interactive: options.interactive !== false });
+  if (ok && (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0)) {
+    await autoSyncFromSheet(true);
+  }
+  return ok;
+}
 
-    // Send payload using POST
-    await fetch(url, {
-      method: 'POST',
-      mode: 'no-cors', // Standard Apps Script POST handling
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-
-    state.syncStatus = 'online';
-    state.settings.lastSync = new Date().toISOString();
-    saveToStorage();
-    updateSyncStatusBadge();
-
-    // Re-sync after 2 seconds to ensure formulas and remote rows are synced
-    setTimeout(() => {
-      autoSyncFromSheet(true);
-    }, 2000);
-  } catch (err) {
-    console.error('Google Sheet push error:', err);
-    state.syncStatus = 'offline';
-    updateSyncStatusBadge();
+async function retryPendingSync() {
+  const ok = await flushSyncQueue({ interactive: true });
+  if (ok) {
+    await autoSyncFromSheet(true);
   }
 }
 
 async function autoSyncFromSheet(silent = false) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
-  if (!url) return;
+  if (!url || isPullingFromSheet) return;
 
-  state.syncStatus = 'syncing';
-  updateSyncStatusBadge();
+  isPullingFromSheet = true;
 
   try {
-    const fetchUrl = url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL';
-    const res = await fetch(fetchUrl);
+    // Never overwrite unsynced local edits; flush pending writes first
+    if (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) {
+      const flushed = await flushSyncQueue({ interactive: !silent });
+      if (!flushed || state.pendingSyncQueue.length > 0) {
+        if (!silent) {
+          alert(`Could not sync ${state.pendingSyncQueue.length} local change(s) to Google Sheet yet.\n${state.lastSyncError || 'Please check your internet connection and Web App deployment.'}`);
+        }
+        return;
+      }
+    }
+
+    state.syncStatus = 'syncing';
+    updateSyncStatusBadge();
+
+    const fetchUrl = url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL&_t=' + Date.now();
+    const res = await fetch(fetchUrl, { cache: 'no-store' });
     const result = await res.json();
 
     if (result.status === 'success') {
-      if (result.products && result.products.length > 0) state.products = result.products;
-      if (result.shops && result.shops.length > 0) state.shops = result.shops;
-      if (result.dailyTaken && result.dailyTaken.length > 0) state.dailyTaken = result.dailyTaken;
+      if (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0) {
+        if (result.products && result.products.length > 0) state.products = result.products;
+        if (result.shops && result.shops.length > 0) state.shops = result.shops;
+        if (result.dailyTaken && result.dailyTaken.length > 0) state.dailyTaken = result.dailyTaken;
+      }
 
       state.syncStatus = 'online';
+      state.lastSyncError = null;
       state.settings.lastSync = new Date().toISOString();
       saveToStorage();
+      updateNavCounts();
       updateSyncStatusBadge();
-      renderCurrentTab();
+
+      if (!isInputFocusedInMain()) {
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+      }
       if (!silent) {
         showToast('Successfully refreshed latest data from Google Sheet!');
       }
@@ -2059,11 +2706,13 @@ async function autoSyncFromSheet(silent = false) {
     }
   } catch (err) {
     console.warn('Auto-sync notice:', err);
-    state.syncStatus = 'offline';
+    state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'offline';
     updateSyncStatusBadge();
     if (!silent) {
       alert('Could not sync with Google Sheet. Please check internet connection.');
     }
+  } finally {
+    isPullingFromSheet = false;
   }
 }
 
@@ -2082,25 +2731,33 @@ function manualRefresh() {
 }
 
 function pushAllToSheet() {
-  syncWithGoogleSheet({
-    action: 'SYNC_ALL',
-    products: state.products,
-    shops: state.shops,
-    dailyTaken: state.dailyTaken
-  });
-  showToast('Push command initiated to Google Sheet!');
+  showToast('Pushing local data to Google Sheet...');
+  syncWithGoogleSheet(
+    {
+      action: 'SYNC_ALL',
+      products: state.products,
+      shops: state.shops,
+      dailyTaken: state.dailyTaken
+    },
+    { successMessage: 'All local data synced to Google Sheet!' }
+  );
 }
 
 function updateSyncStatusBadge() {
   const pill = document.getElementById('live-sync-pill');
   if (!pill) return;
 
-  if (state.syncStatus === 'online') {
-    pill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
-    pill.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>Sheet Synced</span>`;
-  } else if (state.syncStatus === 'syncing') {
+  const pendingCount = state.pendingSyncQueue ? state.pendingSyncQueue.length : 0;
+
+  if (state.syncStatus === 'syncing') {
     pill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200';
     pill.innerHTML = `<span class="w-2 h-2 rounded-full bg-blue-500 animate-sync"></span><span>Syncing...</span>`;
+  } else if (state.syncStatus === 'error' || pendingCount > 0) {
+    pill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200';
+    pill.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-500"></span><span>${pendingCount > 0 ? `Pending (${pendingCount})` : 'Sync Error'}</span>`;
+  } else if (state.syncStatus === 'online') {
+    pill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+    pill.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>Sheet Synced</span>`;
   } else {
     pill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200';
     pill.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500"></span><span>Offline (Local)</span>`;
@@ -2158,20 +2815,25 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function showToast(msg) {
+let toastHideTimer = null;
+
+function showToast(msg, isError = false) {
   let toast = document.getElementById('toast-notification');
   if (!toast) {
     toast = document.createElement('div');
     toast.id = 'toast-notification';
-    toast.className = 'fixed bottom-20 right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 translate-y-10 opacity-0 pointer-events-none';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    toast.className = 'fixed bottom-20 right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 translate-y-10 opacity-0 pointer-events-none max-w-sm';
     document.body.appendChild(toast);
   }
-  toast.innerHTML = `<i data-lucide="info" class="w-4 h-4 text-emerald-400"></i><span>${escapeHtml(msg)}</span>`;
+  toast.className = `fixed bottom-20 right-4 z-50 ${isError ? 'bg-rose-950 border border-rose-700' : 'bg-slate-900'} text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 max-w-sm`;
+  toast.innerHTML = `<i data-lucide="${isError ? 'alert-circle' : 'info'}" class="w-4 h-4 shrink-0 ${isError ? 'text-rose-400' : 'text-emerald-400'}"></i><span>${escapeHtml(msg)}</span>`;
   if (window.lucide) window.lucide.createIcons();
-  toast.classList.remove('translate-y-10', 'opacity-0', 'pointer-events-none');
-  setTimeout(() => {
+  if (toastHideTimer) clearTimeout(toastHideTimer);
+  toastHideTimer = setTimeout(() => {
     toast.classList.add('translate-y-10', 'opacity-0', 'pointer-events-none');
-  }, 3500);
+  }, isError ? 5500 : 3500);
 }
 
 function setupEventListeners() {

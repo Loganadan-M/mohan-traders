@@ -80,7 +80,7 @@
         </button>
         <button onclick="switchTab('shops')" data-nav-tab="shops" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="store" class="w-4 h-4"></i>
-          <span>Shops (212)</span>
+          <span id="nav-shops-label">Shops (212)</span>
         </button>
         <button onclick="switchTab('suppliers')" data-nav-tab="suppliers" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="building" class="w-4 h-4"></i>
@@ -152,6 +152,7 @@
 
   <!-- MODAL CONTAINER (FOR POPUPS, DIALOGS & BILL PRINTING) -->
   <div id="modal-container"></div>
+  <dialog id="fresh-list-dialog" closedby="any" aria-labelledby="fresh-dialog-title"></dialog>
 
   <!-- EMBEDDED SEED DATA & APPLICATION LOGIC -->
   <script src="seedData.js"></script>
