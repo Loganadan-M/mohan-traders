@@ -3,7 +3,7 @@
 A fast, lightweight, and zero-cost Single-Page Web Application designed specifically for **Mohana Traders** to manage wholesale beverage & FMCG distribution across delivery routes.
 
 - 🌐 **Live GitHub Pages URL**: [https://loganadan-m.github.io/mohan-traders/](https://loganadan-m.github.io/mohan-traders/)
-- 📊 **Connected Google Spreadsheet**: [Mohana Traders Master Sheet](https://docs.google.com/spreadsheets/d/153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp/edit?usp=sharing)
+- 📊 **Connected Google Spreadsheet**: [Mohana Traders Master Sheet](https://docs.google.com/spreadsheets/d/1u9BbW_vLrfQjLHIAyip1OVaI9PT7qIim5NB2po3pXq0/edit)
 - 💰 **Hosting & Database Cost**: **$0.00 / ₹0.00 (100% Free Forever)** via GitHub Pages & Google Sheets.
 
 ---
@@ -59,7 +59,7 @@ Simply double-click `index.html` in your file explorer to open it in Chrome, Edg
 
 To enable automated two-way synchronization between your web dashboard and your Google Sheet:
 
-1. Open your [Google Sheet](https://docs.google.com/spreadsheets/d/153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp/edit).
+1. Open your [Google Sheet](https://docs.google.com/spreadsheets/d/1u9BbW_vLrfQjLHIAyip1OVaI9PT7qIim5NB2po3pXq0/edit).
 2. Click **Extensions > Apps Script** in the top menu.
 3. Delete any default code in the editor, and paste the entire contents of [`google-apps-script/Code.gs`](./google-apps-script/Code.gs).
 4. Click **Save** (Ctrl + S).

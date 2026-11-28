@@ -4,7 +4,8 @@
  */
 
 // Default Deployed Google Apps Script Web App Endpoint for Mohana Traders
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbw0kfwIfaJHrCfp2tkouZfoajizVHPmqq-qDhAzBy_LNaY4nS47-HZkXWIc9AblBnaxdg/exec';
+const LEGACY_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbw0kfwIfaJHrCfp2tkouZfoajizVHPmqq-qDhAzBy_LNaY4nS47-HZkXWIc9AblBnaxdg/exec';
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec';
 
 // Application State
 const state = {
@@ -120,8 +121,12 @@ function loadFromStorage() {
     console.error('Failed to parse local storage:', err);
   }
 
-  // Ensure default Google Sheet Web App URL is always active
-  if (!state.settings.googleSheetUrl || !state.settings.googleSheetUrl.trim()) {
+  // Ensure default Google Sheet Web App URL is always active (and migrate legacy deployment URL)
+  if (
+    !state.settings.googleSheetUrl ||
+    !state.settings.googleSheetUrl.trim() ||
+    state.settings.googleSheetUrl.trim() === LEGACY_GOOGLE_SHEET_URL
+  ) {
     state.settings.googleSheetUrl = DEFAULT_GOOGLE_SHEET_URL;
   }
   state.settings.shopName = 'Mohana Traders';
@@ -1501,9 +1506,8 @@ function renderSettingsView() {
             <div>
               <h2 class="font-bold text-slate-900 text-base">Google Apps Script Web App Connection</h2>
               <p class="text-xs text-slate-500">
-                ${state.settings.liveSheetUrl
-                  ? `Connected Sheet: <a href="${escapeHtml(state.settings.liveSheetUrl)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-semibold">${escapeHtml(state.settings.liveSheetName || 'Open Live Google Sheet')}</a>`
-                  : 'Connected to deployed Mohana Traders Google Sheet Web App'}
+                Connected Sheet:
+                <a href="${escapeHtml(state.settings.liveSheetUrl || 'https://docs.google.com/spreadsheets/d/1u9BbW_vLrfQjLHIAyip1OVaI9PT7qIim5NB2po3pXq0/edit')}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-semibold">${escapeHtml(state.settings.liveSheetName || 'Mohana traders (Google Sheet)')}</a>
               </p>
             </div>
           </div>

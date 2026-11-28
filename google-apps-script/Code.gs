@@ -2,7 +2,7 @@
  * MOHANA TRADERS - GOOGLE APPS SCRIPT WEB APP API
  * 
  * Attach this script to your Google Spreadsheet:
- * 1. Open your Google Sheet (https://docs.google.com/spreadsheets/d/153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp/edit)
+ * 1. Open your Google Sheet (https://docs.google.com/spreadsheets/d/1u9BbW_vLrfQjLHIAyip1OVaI9PT7qIim5NB2po3pXq0/edit)
  * 2. Click Extensions > Apps Script
  * 3. Delete any default code, paste this entire file, and click Save (Ctrl+S)
  * 4. Click Deploy > Manage deployments > Edit (pencil icon) > Version: "New version" > Deploy
