@@ -28,7 +28,10 @@ const state = {
     phone: '9677353982',
     address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
     lastSync: null,
-    dailyListResetAt: null
+    dailyListResetAt: null,
+    liveSheetUrl: null,
+    liveSheetId: null,
+    liveSheetName: null
   }
 };
 
@@ -1497,7 +1500,11 @@ function renderSettingsView() {
             </div>
             <div>
               <h2 class="font-bold text-slate-900 text-base">Google Apps Script Web App Connection</h2>
-              <p class="text-xs text-slate-500">Live database link to Google Spreadsheet: 153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp</p>
+              <p class="text-xs text-slate-500">
+                ${state.settings.liveSheetUrl
+                  ? `Connected Sheet: <a href="${escapeHtml(state.settings.liveSheetUrl)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-semibold">${escapeHtml(state.settings.liveSheetName || 'Open Live Google Sheet')}</a>`
+                  : 'Connected to deployed Mohana Traders Google Sheet Web App'}
+              </p>
             </div>
           </div>
           <span id="settings-status-pill" class="px-3 py-1 rounded-full text-xs font-bold ${
@@ -1563,7 +1570,7 @@ function renderSettingsView() {
           <span>How to connect or update your Google Sheet script:</span>
         </h3>
         <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600">
-          <li>Open your Google Sheet: <a href="https://docs.google.com/spreadsheets/d/153Y1QbapMUz5MnoBZAN2B0qNMjlByzEp/edit" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-medium">Mohana Traders Sheet</a></li>
+          <li>Open your converted <strong>native Google Sheet</strong> (not the raw <code>Mohana traders.xlsx</code> file — Apps Script only updates the Google Sheet copy it is attached to${state.settings.liveSheetUrl ? `: <a href="${escapeHtml(state.settings.liveSheetUrl)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-medium">Open Connected Sheet</a>` : ''}).</li>
           <li>Click <strong>Extensions &gt; Apps Script</strong> in the top menu.</li>
           <li>Delete any existing code and copy-paste the code from <a href="file:///c:/Users/asus/Documents/Mohan%20traders%20shop/google-apps-script/Code.gs" class="text-blue-600 font-mono font-bold">google-apps-script/Code.gs</a> and press <strong>Save</strong>.</li>
           <li>If already deployed before: click <strong>Deploy &gt; Manage deployments &gt; Edit (pencil) &gt; Version: New version &gt; Deploy</strong> (keeps your existing URL).</li>
@@ -2409,9 +2416,11 @@ async function postToGoogleSheet(payload) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) throw new Error('No Google Sheet Web App URL configured');
 
-  // Send JSON with text/plain to avoid CORS preflight OPTIONS while reading real JSON responses
+  // Send JSON with text/plain and omit credentials to avoid CORS preflight & multi-account cookie issues
   const res = await fetch(url, {
     method: 'POST',
+    mode: 'cors',
+    credentials: 'omit',
     redirect: 'follow',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify(payload)
@@ -2468,7 +2477,11 @@ function enqueueSyncPayload(payload, options = {}) {
 
 async function syncDiffFallbackToSheet() {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
-  const res = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL&_t=' + Date.now(), { cache: 'no-store' });
+  const res = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL&_t=' + Date.now(), {
+    mode: 'cors',
+    credentials: 'omit',
+    cache: 'no-store'
+  });
   const remote = await res.json();
   if (remote.status !== 'success') {
     throw new Error(remote.message || 'Could not fetch sheet state for fallback sync');
@@ -2516,48 +2529,59 @@ async function flushSyncQueue(options = {}) {
   state.syncStatus = 'syncing';
   updateSyncStatusBadge();
 
+  const remaining = [];
+  let lastErrorMsg = null;
+
   try {
-    while (state.pendingSyncQueue.length > 0) {
-      const entry = state.pendingSyncQueue[0];
+    const queueSnapshot = [...state.pendingSyncQueue];
+    for (let idx = 0; idx < queueSnapshot.length; idx++) {
+      const entry = queueSnapshot[idx];
       try {
         await postToGoogleSheet(entry.payload);
+        state.settings.lastSync = new Date().toISOString();
+        if (options.interactive && entry.successMessage) {
+          showToast(entry.successMessage);
+        }
       } catch (err) {
         if (entry.payload.action === 'SYNC_ALL' && /syncAll|Unknown action/i.test(err.message)) {
-          await syncDiffFallbackToSheet();
-          state.pendingSyncQueue.shift();
-          state.lastSyncError = null;
-          state.settings.lastSync = new Date().toISOString();
-          saveToStorage();
-          if (options.interactive) {
-            showToast('Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.');
+          try {
+            await syncDiffFallbackToSheet();
+            state.settings.lastSync = new Date().toISOString();
+            if (options.interactive) {
+              showToast('Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.');
+            }
+            continue;
+          } catch (fallbackErr) {
+            lastErrorMsg = fallbackErr.message || 'Fallback sync failed';
+            remaining.push(entry);
+            continue;
           }
-          continue;
         }
-        throw err;
-      }
-
-      state.pendingSyncQueue.shift();
-      state.lastSyncError = null;
-      state.settings.lastSync = new Date().toISOString();
-      saveToStorage();
-
-      if (options.interactive && entry.successMessage) {
-        showToast(entry.successMessage);
+        console.error('Google Sheet push error:', err);
+        lastErrorMsg = err.message || 'Sync failed';
+        remaining.push(entry);
       }
     }
 
-    state.syncStatus = 'online';
-    saveToStorage();
-    updateSyncStatusBadge();
-    return true;
-  } catch (err) {
-    console.error('Google Sheet push error:', err);
+    // Preserve any new items enqueued while flushing
+    const processedIds = new Set(queueSnapshot.map(q => q.id));
+    const newlyAdded = state.pendingSyncQueue.filter(q => !processedIds.has(q.id));
+    state.pendingSyncQueue = [...remaining, ...newlyAdded];
+
+    if (remaining.length === 0 && !lastErrorMsg) {
+      state.lastSyncError = null;
+      state.syncStatus = 'online';
+      saveToStorage();
+      updateSyncStatusBadge();
+      return true;
+    }
+
+    state.lastSyncError = lastErrorMsg;
     state.syncStatus = 'error';
-    state.lastSyncError = err.message || 'Sync failed';
     saveToStorage();
     updateSyncStatusBadge();
-    if (options.interactive) {
-      showToast(`Google Sheet sync error: ${state.lastSyncError}`, true);
+    if (options.interactive && lastErrorMsg) {
+      showToast(`Google Sheet sync error: ${lastErrorMsg}`, true);
     }
     if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
       renderCurrentTab();
@@ -2589,10 +2613,14 @@ async function saveAndTestConnection() {
 
   try {
     const testUrl = url + (url.includes('?') ? '&' : '?') + 'action=PING&_t=' + Date.now();
-    const res = await fetch(testUrl, { method: 'GET', mode: 'cors', cache: 'no-store' });
+    const res = await fetch(testUrl, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
     const data = await res.json();
 
     if (data.status === 'success') {
+      if (data.sheetUrl) state.settings.liveSheetUrl = data.sheetUrl;
+      if (data.sheetId) state.settings.liveSheetId = data.sheetId;
+      if (data.sheetName) state.settings.liveSheetName = data.sheetName;
+
       let postUpToDate = true;
       try {
         await postToGoogleSheet({ action: 'PING' });
@@ -2655,6 +2683,12 @@ async function retryPendingSync() {
   }
 }
 
+function hasPendingCatalogWrites() {
+  return (state.pendingSyncQueue || []).some(q =>
+    ['ADD_PRODUCT', 'UPDATE_PRODUCT_PRICE', 'ADD_SHOP', 'UPDATE_DAILY_TAKEN', 'SYNC_ALL'].includes(q.payload && q.payload.action)
+  );
+}
+
 async function autoSyncFromSheet(silent = false) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url || isPullingFromSheet) return;
@@ -2662,10 +2696,10 @@ async function autoSyncFromSheet(silent = false) {
   isPullingFromSheet = true;
 
   try {
-    // Never overwrite unsynced local edits; flush pending writes first
+    // Never overwrite unsynced local catalog/price edits; flush pending writes first
     if (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) {
-      const flushed = await flushSyncQueue({ interactive: !silent });
-      if (!flushed || state.pendingSyncQueue.length > 0) {
+      await flushSyncQueue({ interactive: !silent });
+      if (hasPendingCatalogWrites()) {
         if (!silent) {
           alert(`Could not sync ${state.pendingSyncQueue.length} local change(s) to Google Sheet yet.\n${state.lastSyncError || 'Please check your internet connection and Web App deployment.'}`);
         }
@@ -2677,18 +2711,22 @@ async function autoSyncFromSheet(silent = false) {
     updateSyncStatusBadge();
 
     const fetchUrl = url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL&_t=' + Date.now();
-    const res = await fetch(fetchUrl, { cache: 'no-store' });
+    const res = await fetch(fetchUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store' });
     const result = await res.json();
 
     if (result.status === 'success') {
-      if (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0) {
+      if (result.sheetUrl) state.settings.liveSheetUrl = result.sheetUrl;
+      if (result.sheetId) state.settings.liveSheetId = result.sheetId;
+      if (result.sheetName) state.settings.liveSheetName = result.sheetName;
+
+      if (!hasPendingCatalogWrites()) {
         if (result.products && result.products.length > 0) state.products = result.products;
         if (result.shops && result.shops.length > 0) state.shops = result.shops;
         if (result.dailyTaken && result.dailyTaken.length > 0) state.dailyTaken = result.dailyTaken;
       }
 
-      state.syncStatus = 'online';
-      state.lastSyncError = null;
+      state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
+      if (state.syncStatus === 'online') state.lastSyncError = null;
       state.settings.lastSync = new Date().toISOString();
       saveToStorage();
       updateNavCounts();

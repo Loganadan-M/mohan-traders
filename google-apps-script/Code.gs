@@ -19,10 +19,21 @@ function doGet(e) {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
     if (action === 'PING') {
-      output = { status: 'success', message: 'Connected to Mohana Traders Google Sheet', version: 2, timestamp: new Date().toISOString() };
+      output = {
+        status: 'success',
+        message: 'Connected to Mohana Traders Google Sheet',
+        version: 2,
+        sheetId: ss.getId(),
+        sheetName: ss.getName(),
+        sheetUrl: ss.getUrl(),
+        timestamp: new Date().toISOString()
+      };
     } else if (action === 'GET_ALL') {
       output = {
         status: 'success',
+        sheetId: ss.getId(),
+        sheetName: ss.getName(),
+        sheetUrl: ss.getUrl(),
         products: getProducts(ss),
         shops: getShops(ss),
         dailyTaken: getDailyTaken(ss),
