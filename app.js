@@ -7,9 +7,10 @@
 const LEGACY_GOOGLE_SHEET_URLS = [
   'https://script.google.com/macros/s/AKfycbw0kfwIfaJHrCfp2tkouZfoajizVHPmqq-qDhAzBy_LNaY4nS47-HZkXWIc9AblBnaxdg/exec',
   'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec',
-  'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec'
+  'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec',
+  'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec'
 ];
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec';
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec';
 
 // Application State
 const state = {
@@ -47,12 +48,16 @@ const state = {
     dailyListResetAt: null,
     liveSheetUrl: null,
     liveSheetId: null,
-    liveSheetName: null
+    liveSheetName: null,
+    sheetSyncVersion: null
   }
 };
 
 let activeFlushPromise = null;
+let currentAttemptedSyncIds = new Set();
+let lastFlushNeedsFullPull = false;
 let isPullingFromSheet = false;
+let backgroundPollCounter = 0;
 
 const VALID_TABS = new Set(['overview', 'pos', 'daily-goods', 'sales-log', 'products', 'shops', 'suppliers', 'settings']);
 
@@ -3345,10 +3350,42 @@ function enqueueSyncPayload(payload, options = {}) {
     );
   } else if (payload.action === 'UPDATE_DAILY_TAKEN' || payload.action === 'SET_DAILY_GOODS') {
     state.pendingSyncQueue = state.pendingSyncQueue.filter(
-      q => q.payload.action !== 'UPDATE_DAILY_TAKEN' && q.payload.action !== 'SET_DAILY_GOODS'
+      q => currentAttemptedSyncIds.has(q.id) || (q.payload.action !== 'UPDATE_DAILY_TAKEN' && q.payload.action !== 'SET_DAILY_GOODS')
+    );
+  } else if (payload.action === 'ADD_DAILY_GOOD' || payload.action === 'REMOVE_DAILY_GOOD') {
+    const norm = normalizeProductName(payload.productName);
+    const delta = payload.action === 'ADD_DAILY_GOOD' ? (Number(payload.qty) || 0) : -(Number(payload.qty) || 0);
+    const queuedIdx = state.pendingSyncQueue.findIndex(
+      q => !currentAttemptedSyncIds.has(q.id) &&
+        (q.payload.action === 'ADD_DAILY_GOOD' || q.payload.action === 'REMOVE_DAILY_GOOD') &&
+        normalizeProductName(q.payload.productName) === norm
+    );
+    if (queuedIdx !== -1 && delta !== 0) {
+      const existing = state.pendingSyncQueue[queuedIdx];
+      const prevDelta = existing.payload.action === 'ADD_DAILY_GOOD' ? (Number(existing.payload.qty) || 0) : -(Number(existing.payload.qty) || 0);
+      const netDelta = prevDelta + delta;
+      if (netDelta === 0) {
+        state.pendingSyncQueue.splice(queuedIdx, 1);
+      } else {
+        existing.payload = {
+          action: netDelta > 0 ? 'ADD_DAILY_GOOD' : 'REMOVE_DAILY_GOOD',
+          productName: existing.payload.productName || payload.productName,
+          qty: Math.abs(netDelta)
+        };
+        existing.successMessage = options.successMessage || existing.successMessage;
+      }
+      saveToStorage();
+      return;
+    }
+  } else if (payload.action === 'RESET_DAILY_GOODS') {
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(
+      q => currentAttemptedSyncIds.has(q.id) ||
+        !['ADD_DAILY_GOOD', 'REMOVE_DAILY_GOOD', 'SET_DAILY_GOODS', 'UPDATE_DAILY_TAKEN', 'RESET_DAILY_GOODS'].includes(q.payload.action)
     );
   } else if (payload.action === 'SYNC_ALL') {
-    state.pendingSyncQueue = state.pendingSyncQueue.filter(q => q.payload.action !== 'SYNC_ALL');
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(
+      q => currentAttemptedSyncIds.has(q.id) || q.payload.action !== 'SYNC_ALL'
+    );
   }
 
   state.pendingSyncQueue.push({
@@ -3404,6 +3441,60 @@ async function syncDiffFallbackToSheet() {
   }
 }
 
+function applyRemotePayloadToState(result) {
+  if (!result || result.status !== 'success') return;
+  if (result.sheetUrl) state.settings.liveSheetUrl = result.sheetUrl;
+  if (result.sheetId) state.settings.liveSheetId = result.sheetId;
+  if (result.sheetName) state.settings.liveSheetName = result.sheetName;
+  if (result.syncVersion !== undefined && result.syncVersion !== null) {
+    state.settings.sheetSyncVersion = String(result.syncVersion);
+  }
+
+  if (hasPendingCatalogWrites()) return;
+
+  if (Array.isArray(result.products) && result.products.length > 0) {
+    const localProdMap = new Map(
+      (state.products || []).map(p => [normalizeProductName(p.name), p])
+    );
+    state.products = result.products.map(rp => {
+      const lp = localProdMap.get(normalizeProductName(rp.name));
+      return (lp && lp.unit && lp.unit !== 'pkt') ? { ...rp, unit: lp.unit } : rp;
+    });
+  }
+
+  if (Array.isArray(result.shops) && result.shops.length > 0) {
+    const localShopMap = new Map(
+      (state.shops || []).map(s => [normalizeProductName(s.name), s])
+    );
+    state.shops = result.shops.map(rs => {
+      const ls = localShopMap.get(normalizeProductName(rs.name));
+      if (!ls) return rs;
+      const normShop = normalizeProductName(rs.name);
+      const hasLocalLedgerActivity =
+        (Number(ls.totalPurchased) || 0) > 0 ||
+        (Number(ls.totalPaid) || 0) > 0 ||
+        (state.sales || []).some(sale => normalizeProductName(sale.shopName) === normShop) ||
+        (state.payments || []).some(pay => normalizeProductName(pay.shopName) === normShop);
+      return {
+        ...rs,
+        phone: ls.phone || rs.phone || '',
+        previousBalance: (hasLocalLedgerActivity || ls._preserveBalance)
+          ? (Number(ls.previousBalance) || 0)
+          : (Number(rs.previousBalance) || 0),
+        totalPurchased: (Number(ls.totalPurchased) || 0) || (Number(rs.totalPurchased) || 0),
+        totalPaid: (Number(ls.totalPaid) || 0) || (Number(rs.totalPaid) || 0)
+      };
+    });
+  }
+
+  if (Array.isArray(result.dailyTaken) && result.dailyTaken.length > 0) {
+    state.dailyTaken = result.dailyTaken;
+  }
+  if (Array.isArray(result.salesLog)) {
+    state.salesLog = result.salesLog;
+  }
+}
+
 function flushSyncQueue(options = {}) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) return Promise.resolve(false);
@@ -3416,7 +3507,10 @@ function flushSyncQueue(options = {}) {
 
     const failedThisRun = [];
     const attemptedIds = new Set();
+    currentAttemptedSyncIds = attemptedIds;
+    lastFlushNeedsFullPull = false;
     let lastErrorMsg = null;
+    let lastSuccessRes = null;
 
     try {
       while (true) {
@@ -3428,16 +3522,18 @@ function flushSyncQueue(options = {}) {
           attemptedIds.add(entry.id);
           try {
             const res = await postToGoogleSheet(entry.payload);
+            lastSuccessRes = res;
+            if (!res || res.syncVersion === undefined) {
+              lastFlushNeedsFullPull = true;
+            }
             // Fallback for older Code.gs where RECORD_SALE didn't update DAILY TAKEN cells
             if (entry.payload.action === 'RECORD_SALE' && (!res || !Array.isArray(res.dailyTaken))) {
+              lastFlushNeedsFullPull = true;
               try {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
               } catch (dtErr) {
                 console.warn('Legacy Daily Taken follow-up notice:', dtErr);
               }
-            }
-            if (res && Array.isArray(res.salesLog) && idx === queueSnapshot.length - 1) {
-              state.salesLog = res.salesLog;
             }
             state.settings.lastSync = new Date().toISOString();
             if (options.interactive && entry.successMessage) {
@@ -3445,6 +3541,7 @@ function flushSyncQueue(options = {}) {
             }
           } catch (err) {
             if (entry.payload.action === 'SYNC_ALL' && /syncAll|Unknown action/i.test(err.message)) {
+              lastFlushNeedsFullPull = true;
               try {
                 await syncDiffFallbackToSheet();
                 state.settings.lastSync = new Date().toISOString();
@@ -3459,11 +3556,12 @@ function flushSyncQueue(options = {}) {
               }
             }
             if (['ADD_DAILY_GOOD', 'REMOVE_DAILY_GOOD', 'SET_DAILY_GOODS', 'RESET_DAILY_GOODS'].includes(entry.payload.action) && /Unknown action/i.test(err.message)) {
+              lastFlushNeedsFullPull = true;
               try {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
                 state.settings.lastSync = new Date().toISOString();
                 if (options.interactive) {
-                  showToast('Synced Daily Goods via fallback. Re-deploy Code.gs v3 for Warehouse Stock sync.');
+                  showToast('Synced Daily Goods via fallback. Re-deploy Code.gs for Warehouse Stock sync.');
                 }
                 continue;
               } catch (fallbackErr) {
@@ -3473,6 +3571,7 @@ function flushSyncQueue(options = {}) {
               }
             }
             if (entry.payload.action === 'UPDATE_PRODUCT_STOCK' && /Unknown action/i.test(err.message)) {
+              lastFlushNeedsFullPull = true;
               const prod = state.products.find(p => normalizeProductName(p.name) === normalizeProductName(entry.payload.name));
               if (prod) {
                 try {
@@ -3508,8 +3607,16 @@ function flushSyncQueue(options = {}) {
       if (failedThisRun.length === 0 && !lastErrorMsg) {
         state.lastSyncError = null;
         state.syncStatus = 'online';
+        if (lastSuccessRes) {
+          applyRemotePayloadToState(lastSuccessRes);
+        }
         saveToStorage();
+        updateNavCounts();
         updateSyncStatusBadge();
+        if (lastSuccessRes && !lastFlushNeedsFullPull && !isInputFocusedInMain()) {
+          renderCurrentTab();
+          if (window.lucide) window.lucide.createIcons();
+        }
         return true;
       }
 
@@ -3526,6 +3633,7 @@ function flushSyncQueue(options = {}) {
       }
       return false;
     } finally {
+      currentAttemptedSyncIds = new Set();
       activeFlushPromise = null;
     }
   })();
@@ -3560,6 +3668,9 @@ async function saveAndTestConnection() {
       if (data.sheetUrl) state.settings.liveSheetUrl = data.sheetUrl;
       if (data.sheetId) state.settings.liveSheetId = data.sheetId;
       if (data.sheetName) state.settings.liveSheetName = data.sheetName;
+      if (data.syncVersion !== undefined && data.syncVersion !== null) {
+        state.settings.sheetSyncVersion = String(data.syncVersion);
+      }
 
       let postUpToDate = true;
       try {
@@ -3610,7 +3721,7 @@ async function syncWithGoogleSheet(payload, options = {}) {
 
   enqueueSyncPayload(payload, options);
   const ok = await flushSyncQueue({ interactive: options.interactive !== false });
-  if (ok && (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0)) {
+  if (ok && lastFlushNeedsFullPull && (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0)) {
     await autoSyncFromSheet(true);
   }
   return ok;
@@ -3618,7 +3729,7 @@ async function syncWithGoogleSheet(payload, options = {}) {
 
 async function retryPendingSync() {
   const ok = await flushSyncQueue({ interactive: true });
-  if (ok) {
+  if (ok && lastFlushNeedsFullPull) {
     await autoSyncFromSheet(true);
   }
 }
@@ -3663,52 +3774,40 @@ async function autoSyncFromSheet(silent = false) {
     state.syncStatus = 'syncing';
     updateSyncStatusBadge();
 
-    const fetchUrl = url + (url.includes('?') ? '&' : '?') + 'action=GET_ALL&_t=' + Date.now();
-    const res = await fetch(fetchUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store' });
-    const result = await res.json();
+    const hasDeltaBase =
+      silent &&
+      !!state.settings.sheetSyncVersion &&
+      state.products && state.products.length > 0 &&
+      state.shops && state.shops.length > 0;
+    if (hasDeltaBase) backgroundPollCounter++;
+    const canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 6 !== 0);
+
+    const sep = url.includes('?') ? '&' : '?';
+    let fetchUrl = canDeltaCheck
+      ? `${url}${sep}action=GET_IF_CHANGED&since=${encodeURIComponent(state.settings.sheetSyncVersion)}&_t=${Date.now()}`
+      : `${url}${sep}action=GET_ALL${!silent ? '&force=1' : ''}&_t=${Date.now()}`;
+
+    let res = await fetch(fetchUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store' });
+    let result = await res.json();
+
+    // Fall back to GET_ALL if running against older Code.gs without GET_IF_CHANGED
+    if (canDeltaCheck && result && result.status === 'error' && /Unknown action/i.test(result.message || '')) {
+      fetchUrl = `${url}${sep}action=GET_ALL&_t=${Date.now()}`;
+      res = await fetch(fetchUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store' });
+      result = await res.json();
+    }
 
     if (result.status === 'success') {
-      if (result.sheetUrl) state.settings.liveSheetUrl = result.sheetUrl;
-      if (result.sheetId) state.settings.liveSheetId = result.sheetId;
-      if (result.sheetName) state.settings.liveSheetName = result.sheetName;
-
-      if (!hasPendingCatalogWrites()) {
-        if (result.products && result.products.length > 0) {
-          const localProdMap = new Map(
-            (state.products || []).map(p => [normalizeProductName(p.name), p])
-          );
-          state.products = result.products.map(rp => {
-            const lp = localProdMap.get(normalizeProductName(rp.name));
-            return (lp && lp.unit && lp.unit !== 'pkt') ? { ...rp, unit: lp.unit } : rp;
-          });
-        }
-        if (result.shops && result.shops.length > 0) {
-          const localShopMap = new Map(
-            (state.shops || []).map(s => [normalizeProductName(s.name), s])
-          );
-          state.shops = result.shops.map(rs => {
-            const ls = localShopMap.get(normalizeProductName(rs.name));
-            if (!ls) return rs;
-            const normShop = normalizeProductName(rs.name);
-            const hasLocalLedgerActivity =
-              (Number(ls.totalPurchased) || 0) > 0 ||
-              (Number(ls.totalPaid) || 0) > 0 ||
-              (state.sales || []).some(sale => normalizeProductName(sale.shopName) === normShop) ||
-              (state.payments || []).some(pay => normalizeProductName(pay.shopName) === normShop);
-            return {
-              ...rs,
-              phone: ls.phone || rs.phone || '',
-              previousBalance: (hasLocalLedgerActivity || ls._preserveBalance)
-                ? (Number(ls.previousBalance) || 0)
-                : (Number(rs.previousBalance) || 0),
-              totalPurchased: (Number(ls.totalPurchased) || 0) || (Number(rs.totalPurchased) || 0),
-              totalPaid: (Number(ls.totalPaid) || 0) || (Number(rs.totalPaid) || 0)
-            };
-          });
-        }
-        if (result.dailyTaken && result.dailyTaken.length > 0) state.dailyTaken = result.dailyTaken;
-        if (Array.isArray(result.salesLog)) state.salesLog = result.salesLog;
+      if (canDeltaCheck && result.changed === false) {
+        state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
+        if (state.syncStatus === 'online') state.lastSyncError = null;
+        state.settings.lastSync = new Date().toISOString();
+        saveToStorage();
+        updateSyncStatusBadge();
+        return;
       }
+
+      applyRemotePayloadToState(result);
 
       state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
       if (state.syncStatus === 'online') state.lastSyncError = null;
