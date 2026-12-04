@@ -46,6 +46,8 @@ const state = {
     address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
     lastSync: null,
     dailyListResetAt: null,
+    recentListResetAt: null,
+    serverTimeOffsetMs: 0,
     liveSheetUrl: null,
     liveSheetId: null,
     liveSheetName: null,
@@ -57,7 +59,18 @@ let activeFlushPromise = null;
 let currentAttemptedSyncIds = new Set();
 let lastFlushNeedsFullPull = false;
 let isPullingFromSheet = false;
+let activePullPromise = null;
 let backgroundPollCounter = 0;
+let isSubmittingSale = false;
+let isSubmittingPayment = false;
+
+const IS_LOCALE_DAY_FIRST = (() => {
+  try {
+    return new Date(2026, 11, 25).toLocaleDateString().startsWith('25');
+  } catch (e) {
+    return true;
+  }
+})();
 
 const VALID_TABS = new Set(['overview', 'pos', 'daily-goods', 'sales-log', 'products', 'shops', 'suppliers', 'settings']);
 
@@ -129,6 +142,17 @@ function initApp() {
   // Automatically refresh when switching back to tab or unlocking mobile screen
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      autoSyncFromSheet(true);
+    }
+  });
+
+  // Sync automatically when mobile device regains network signal or window refocuses
+  window.addEventListener('online', () => {
+    autoSyncFromSheet(true);
+  });
+  window.addEventListener('focus', () => {
+    const lastMs = state.settings && state.settings.lastSync ? Date.parse(state.settings.lastSync) : 0;
+    if (!lastMs || (Date.now() - lastMs) > 5000) {
       autoSyncFromSheet(true);
     }
   });
@@ -229,9 +253,9 @@ function switchTab(tabName, options = {}) {
   document.querySelectorAll('[data-mobile-tab]').forEach(el => {
     const tab = el.getAttribute('data-mobile-tab');
     if (tab === normalizedTab) {
-      el.className = 'flex-none min-w-[54px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[11px] py-1 px-1';
+      el.className = 'flex-1 min-w-[44px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[10px] leading-tight py-1 px-0.5 rounded-lg';
     } else {
-      el.className = 'flex-none min-w-[54px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900';
+      el.className = 'flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900';
     }
   });
 
@@ -280,17 +304,257 @@ function renderCurrentTab() {
 }
 
 // -------------------------------------------------------------
-// 1. OVERVIEW / DASHBOARD VIEW & DAILY/RECENT BILLS HELPERS
+// 1. OVERVIEW / DASHBOARD VIEW & CROSS-DEVICE BILL MERGE HELPERS
 // -------------------------------------------------------------
-function getDailyFreshBills() {
-  const todayStr = new Date().toDateString();
-  const resetMs = state.settings.dailyListResetAt ? new Date(state.settings.dailyListResetAt).getTime() : 0;
+function syncServerClockFromResponse(result) {
+  if (!result || !result.timestamp) return;
+  const serverMs = Date.parse(result.timestamp);
+  if (!Number.isNaN(serverMs) && state && state.settings) {
+    state.settings.serverTimeOffsetMs = serverMs - Date.now();
+  }
+}
 
-  return state.sales
+function getSyncedNow() {
+  const offset = (state && state.settings && Number(state.settings.serverTimeOffsetMs)) || 0;
+  return new Date(Date.now() + offset);
+}
+
+function parseFlexibleDate(dateVal) {
+  if (!dateVal) return null;
+  if (dateVal instanceof Date) {
+    return Number.isNaN(dateVal.getTime()) ? null : dateVal;
+  }
+  const str = String(dateVal).trim();
+  if (!str) return null;
+
+  // Inspect slash-formatted D/M/YYYY or M/D/YYYY dates before native Date() (which assumes M/D/YYYY)
+  const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s+(.+))?$/);
+  if (slashMatch) {
+    const p1 = Number(slashMatch[1]);
+    const p2 = Number(slashMatch[2]);
+    const yNum = Number(slashMatch[3]);
+    const timeStr = (slashMatch[4] || '').trim();
+
+    let dayFirst = IS_LOCALE_DAY_FIRST;
+    if (p1 > 12) dayFirst = true;
+    else if (p2 > 12) dayFirst = false;
+    else if (/\b(?:am|pm)$/i.test(timeStr) && timeStr === timeStr.toLowerCase()) dayFirst = true;
+
+    const dNum = dayFirst ? p1 : p2;
+    const mNum = dayFirst ? p2 : p1;
+    let hh = 0;
+    let mm = 0;
+    let ss = 0;
+    if (timeStr) {
+      const tm = timeStr.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+      if (tm) {
+        hh = Number(tm[1]);
+        mm = Number(tm[2]);
+        ss = Number(tm[3] || 0);
+        const mer = tm[4] ? tm[4].toLowerCase() : '';
+        if (mer === 'pm' && hh < 12) hh += 12;
+        else if (mer === 'am' && hh === 12) hh = 0;
+      }
+    }
+    const candidate = new Date(yNum, mNum - 1, dNum, hh, mm, ss);
+    if (!Number.isNaN(candidate.getTime())) return candidate;
+  }
+
+  const direct = new Date(str);
+  if (!Number.isNaN(direct.getTime())) return direct;
+  return null;
+}
+
+function isSameCalendarDay(dateA, dateB) {
+  const a = parseFlexibleDate(dateA);
+  const b = parseFlexibleDate(dateB);
+  if (!a || !b) return false;
+  return a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+}
+
+function normalizeAreaName(area) {
+  const s = String(area || '').trim().toUpperCase();
+  if (s.includes('SAMAYA')) return 'Samayapuram';
+  if (s.includes('MANACHA')) return 'Manachanallur';
+  return 'Tollgate';
+}
+
+function resolveMatchingShop(shopName, area) {
+  const normShop = normalizeProductName(shopName);
+  if (!normShop) return null;
+  const matches = (state.shops || []).filter(s => normalizeProductName(s.name) === normShop);
+  if (matches.length === 0) return null;
+  if (matches.length === 1 || !area) return matches[0];
+  const stdArea = normalizeAreaName(area);
+  return matches.find(s => normalizeAreaName(s.area) === stdArea) || matches[0];
+}
+
+function billMatchesShop(sale, shop) {
+  if (!sale || !shop) return false;
+  const normShop = normalizeProductName(shop.name);
+  const normSaleShop = normalizeProductName(sale.shopName);
+  if (normSaleShop && normSaleShop === normShop) {
+    const duplicates = (state.shops || []).filter(s => normalizeProductName(s.name) === normShop);
+    if (duplicates.length > 1 && sale.area) {
+      return normalizeAreaName(sale.area) === normalizeAreaName(shop.area);
+    }
+    return true;
+  }
+  return Boolean(!normSaleShop && sale.shopId && sale.shopId === shop.id);
+}
+
+function inferProductRateByName(productName, fallbackQty, fallbackLineTotal) {
+  const norm = normalizeProductName(productName);
+  const prod = (state.products || []).find(p => normalizeProductName(p.name) === norm);
+  if (prod && Number(prod.rate) > 0) return Number(prod.rate);
+  const dt = (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === norm);
+  if (dt && Number(dt.rate) > 0) return Number(dt.rate);
+  const q = Number(fallbackQty) || 0;
+  return q > 0 ? Number(((Number(fallbackLineTotal) || 0) / q).toFixed(2)) : 0;
+}
+
+function getMergedBills(options = {}) {
+  const localSales = Array.isArray(state.sales) ? state.sales : [];
+  const salesLogRows = Array.isArray(state.salesLog) ? state.salesLog : [];
+
+  const localQueuesById = new Map();
+  localSales.forEach(sale => {
+    if (!sale || !sale.id) return;
+    if (!localQueuesById.has(sale.id)) localQueuesById.set(sale.id, []);
+    localQueuesById.get(sale.id).push(sale);
+  });
+  const consumedLocalRefs = new Set();
+
+  // Group 11-column Google Sheet SALES LOG rows back into discrete bills
+  const sheetGroups = [];
+  let activeGroup = null;
+  salesLogRows.forEach(row => {
+    if (!row || (!row.id && !row.shopName && !row.date)) return;
+    const rowId = String(row.id || '').trim();
+    const rowNormShop = normalizeProductName(row.shopName);
+    const rowDateStr = String(row.date || '').trim();
+    const rowPaid = Number(row.amountPaid) || 0;
+    const rowBal = Number(row.balance) || 0;
+
+    const canAppendToActive = Boolean(
+      activeGroup &&
+      rowId &&
+      activeGroup.id === rowId &&
+      activeGroup._normShop === rowNormShop &&
+      activeGroup.date === rowDateStr &&
+      !(rowPaid > 0 && activeGroup._hasPaidRow) &&
+      !(rowBal > 0 && activeGroup._hasBalanceRow)
+    );
+
+    if (canAppendToActive) {
+      activeGroup.rows.push(row);
+      activeGroup.totalAmount = Number((activeGroup.totalAmount + (Number(row.total) || 0)).toFixed(2));
+      activeGroup.amountPaid = Number((activeGroup.amountPaid + rowPaid).toFixed(2));
+      if (rowPaid > 0) activeGroup._hasPaidRow = true;
+      if (rowBal > 0) {
+        activeGroup.remainingBalance = rowBal;
+        activeGroup._hasBalanceRow = true;
+      }
+      return;
+    }
+
+    activeGroup = {
+      id: rowId || `LOG-${sheetGroups.length + 1}`,
+      date: rowDateStr,
+      shopName: row.shopName || '',
+      _normShop: rowNormShop,
+      area: row.area ? normalizeAreaName(row.area) : 'Tollgate',
+      cashType: row.cashType || 'Cash',
+      totalAmount: Number((Number(row.total) || 0).toFixed(2)),
+      amountPaid: Number(rowPaid.toFixed(2)),
+      remainingBalance: Number(Math.max(0, rowBal).toFixed(2)),
+      _hasPaidRow: rowPaid > 0,
+      _hasBalanceRow: rowBal > 0,
+      rows: [row]
+    };
+    sheetGroups.push(activeGroup);
+  });
+
+  const merged = [];
+  sheetGroups.forEach(g => {
+    const queue = localQueuesById.get(g.id);
+    if (queue && queue.length > 0) {
+      const localMatch = queue.shift();
+      consumedLocalRefs.add(localMatch);
+      merged.push(localMatch);
+      return;
+    }
+
+    const matchedShop = resolveMatchingShop(g.shopName, g.area);
+    const parsedDt = parseFlexibleDate(g.date);
+    merged.push({
+      id: g.id,
+      date: parsedDt ? parsedDt.toISOString() : g.date,
+      displayDate: g.date,
+      shopId: matchedShop ? matchedShop.id : '',
+      shopName: g.shopName || (matchedShop ? matchedShop.name : ''),
+      area: g.area || (matchedShop ? matchedShop.area : 'Tollgate'),
+      items: g.rows.map(r => {
+        const qty = Number(r.qty) || 0;
+        const lineTotal = Number(r.total) || 0;
+        return {
+          name: r.productName || 'Item',
+          qty: qty,
+          rate: inferProductRateByName(r.productName, qty, lineTotal),
+          lineTotal: lineTotal
+        };
+      }),
+      totalAmount: g.totalAmount,
+      amountPaid: g.amountPaid,
+      remainingBalance: g.remainingBalance,
+      paymentMode: g.cashType || 'Cash',
+      _fromSheet: true
+    });
+  });
+
+  // Include local/offline bills not yet present in synced SALES LOG
+  localSales.forEach(sale => {
+    if (!consumedLocalRefs.has(sale)) {
+      merged.push(sale);
+    }
+  });
+
+  // Sort chronologically ascending so .slice().reverse() consistently yields newest first
+  const withOrder = merged.map((sale, idx) => {
+    const parsed = parseFlexibleDate(sale.date);
+    return {
+      sale,
+      idx,
+      ms: parsed ? parsed.getTime() : 0
+    };
+  });
+  withOrder.sort((a, b) => (a.ms !== b.ms ? a.ms - b.ms : a.idx - b.idx));
+
+  let resultList = withOrder.map(x => x.sale);
+  if (options.respectRecentReset && state.settings && state.settings.recentListResetAt) {
+    const recentResetMs = Date.parse(state.settings.recentListResetAt);
+    if (!Number.isNaN(recentResetMs)) {
+      resultList = resultList.filter(s => {
+        const dt = parseFlexibleDate(s.date);
+        return dt ? dt.getTime() >= recentResetMs : true;
+      });
+    }
+  }
+  return resultList;
+}
+
+function getDailyFreshBills() {
+  const syncedToday = getSyncedNow();
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetMs = resetDt ? resetDt.getTime() : 0;
+
+  return getMergedBills({ respectRecentReset: true })
     .filter(s => {
-      const saleDate = new Date(s.date);
-      if (Number.isNaN(saleDate.getTime())) return false;
-      if (saleDate.toDateString() !== todayStr) return false;
+      const saleDate = parseFlexibleDate(s.date);
+      if (!saleDate) return false;
+      if (!isSameCalendarDay(saleDate, syncedToday)) return false;
       if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
       return true;
     })
@@ -299,19 +563,20 @@ function getDailyFreshBills() {
 }
 
 function getEarlierTodayBillsCount() {
-  const todayStr = new Date().toDateString();
-  const resetMs = state.settings.dailyListResetAt ? new Date(state.settings.dailyListResetAt).getTime() : 0;
+  const syncedToday = getSyncedNow();
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetMs = resetDt ? resetDt.getTime() : 0;
   if (!resetMs || Number.isNaN(resetMs)) return 0;
 
-  return state.sales.filter(s => {
-    const saleDate = new Date(s.date);
-    if (Number.isNaN(saleDate.getTime())) return false;
-    return saleDate.toDateString() === todayStr && saleDate.getTime() < resetMs;
+  return getMergedBills({ respectRecentReset: true }).filter(s => {
+    const saleDate = parseFlexibleDate(s.date);
+    if (!saleDate) return false;
+    return isSameCalendarDay(saleDate, syncedToday) && saleDate.getTime() < resetMs;
   }).length;
 }
 
 function getRecentBills() {
-  return state.sales.slice(-50).reverse();
+  return getMergedBills({ respectRecentReset: true }).slice(-50).reverse();
 }
 
 function setHomeBillsView(view) {
@@ -358,7 +623,7 @@ function openFreshListDialog() {
   }
 
   const dailyBills = getDailyFreshBills();
-  const totalSalesCount = state.sales.length;
+  const totalSalesCount = getMergedBills({ respectRecentReset: true }).length;
 
   dialog.innerHTML = `
     <div class="bg-white rounded-2xl p-6 shadow-2xl border border-slate-200 space-y-4 text-slate-900">
@@ -430,7 +695,7 @@ function closeFreshListDialog() {
 }
 
 function confirmMakeFreshDailyList() {
-  state.settings.dailyListResetAt = new Date().toISOString();
+  state.settings.dailyListResetAt = getSyncedNow().toISOString();
   state.homeBillsView = 'daily';
   saveToStorage();
   closeFreshListDialog();
@@ -449,11 +714,12 @@ function restoreTodayBillsInFreshList() {
 }
 
 function confirmClearAllBillsHistory() {
-  if (!confirm('Clear all bills from the Recent List on the home page? Customer shop balances will stay unchanged.')) {
+  if (!confirm('Clear all bills from the Recent List on this device? Customer shop balances and Google Sheet Sales Log will stay unchanged.')) {
     return;
   }
   state.sales = [];
   state.settings.dailyListResetAt = null;
+  state.settings.recentListResetAt = getSyncedNow().toISOString();
   state.homeBillsView = 'daily';
   saveToStorage();
   closeFreshListDialog();
@@ -463,9 +729,12 @@ function confirmClearAllBillsHistory() {
 }
 
 function renderOverviewView() {
-  // Calculate today's sales
-  const today = new Date().toDateString();
-  const todaySalesList = state.sales.filter(s => new Date(s.date).toDateString() === today);
+  // Calculate today's sales using merged Sheet + local unsynced bills on calibrated date
+  const syncedNow = getSyncedNow();
+  const today = syncedNow.toDateString();
+  const allMergedBills = getMergedBills();
+  const recentTotalCount = getMergedBills({ respectRecentReset: true }).length;
+  const todaySalesList = allMergedBills.filter(s => isSameCalendarDay(s.date, syncedNow));
   const todayRevenue = todaySalesList.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0);
   const todayCash = todaySalesList.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0);
   
@@ -487,7 +756,7 @@ function renderOverviewView() {
   });
 
   todaySalesList.forEach(s => {
-    const area = s.area || 'Tollgate';
+    const area = normalizeAreaName(s.area || 'Tollgate');
     if (routeStats[area]) {
       routeStats[area].sales += (Number(s.totalAmount) || 0);
     }
@@ -499,8 +768,9 @@ function renderOverviewView() {
   const earlierTodayCount = getEarlierTodayBillsCount();
   const displayedBills = activeBillsView === 'daily' ? dailyBills : recentBills;
   const displayedTotal = displayedBills.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0);
-  const resetTimeLabel = state.settings.dailyListResetAt && new Date(state.settings.dailyListResetAt).toDateString() === today
-    ? new Date(state.settings.dailyListResetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetTimeLabel = resetDt && isSameCalendarDay(resetDt, syncedNow)
+    ? resetDt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : null;
 
   return `
@@ -628,8 +898,8 @@ function renderOverviewView() {
               ${activeBillsView === 'daily'
                 ? (resetTimeLabel
                     ? `Fresh daily list started at ${resetTimeLabel} • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`
-                    : `Today's daily bills (${new Date().toLocaleDateString()}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
-                : `Showing latest ${displayedBills.length} of ${state.sales.length} recorded bills (₹${formatCurrency(displayedTotal)})`}
+                    : `Today's daily bills (${syncedNow.toLocaleDateString()}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
+                : `Showing latest ${displayedBills.length} of ${recentTotalCount} recorded bills (₹${formatCurrency(displayedTotal)})`}
             </p>
           </div>
 
@@ -641,7 +911,7 @@ function renderOverviewView() {
               </button>
               <button type="button" role="tab" id="tab-bills-recent" class="bills-tab" aria-selected="${activeBillsView === 'recent'}" tabindex="${activeBillsView === 'recent' ? '0' : '-1'}" onclick="setHomeBillsView('recent')" onkeydown="handleBillsTabKeydown(event)">
                 <span>Recent List</span>
-                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${state.sales.length}</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${recentTotalCount}</span>
               </button>
             </div>
 
@@ -662,7 +932,7 @@ function renderOverviewView() {
                   : 'No recent bills recorded yet.'}
               </p>
               <p class="text-xs text-slate-500 mt-1">
-                ${activeBillsView === 'daily' && state.sales.length > 0
+                ${activeBillsView === 'daily' && recentTotalCount > 0
                   ? 'New bills created now will appear here. Earlier bills are still available in Recent List.'
                   : 'Tap New Delivery Bill to create your first bill.'}
               </p>
@@ -675,9 +945,9 @@ function renderOverviewView() {
                     Show Today's Earlier Bills (${earlierTodayCount})
                   </button>
                 ` : ''}
-                ${activeBillsView === 'daily' && state.sales.length > 0 ? `
+                ${activeBillsView === 'daily' && recentTotalCount > 0 ? `
                   <button type="button" onclick="setHomeBillsView('recent')" class="text-xs bg-slate-100 text-slate-700 px-3.5 py-2 rounded-lg font-semibold hover:bg-slate-200">
-                    View Recent List (${state.sales.length})
+                    View Recent List (${recentTotalCount})
                   </button>
                 ` : ''}
               </div>
@@ -702,7 +972,10 @@ function renderOverviewView() {
                   ${displayedBills.map(sale => `
                     <tr>
                       <th scope="row" class="font-semibold text-slate-900">${escapeHtml(sale.shopName)}</th>
-                      <td class="text-slate-500 text-xs">${new Date(sale.date).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</td>
+                      <td class="text-slate-500 text-xs">${(() => {
+                        const dt = parseFlexibleDate(sale.date);
+                        return dt ? dt.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : escapeHtml(sale.displayDate || sale.date || '');
+                      })()}</td>
                       <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
                       <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
                       <td class="font-bold text-slate-900">₹${formatCurrency(sale.totalAmount)}</td>
@@ -711,12 +984,12 @@ function renderOverviewView() {
                         ₹${formatCurrency(sale.remainingBalance)}
                       </td>
                       <td>
-                        <div class="flex items-center gap-1">
-                          <button type="button" onclick="viewReceipt('${sale.id}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-1.5 hover:bg-slate-100 text-blue-600 rounded-lg">
-                            <i data-lucide="printer" class="w-4 h-4"></i>
+                        <div class="flex items-center gap-1.5">
+                          <button type="button" onclick="viewReceipt('${escapeHtml(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
+                            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
                           </button>
-                          <button type="button" onclick="shareViaWhatsApp('${sale.id}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-1.5 hover:bg-emerald-50 text-emerald-600 rounded-lg">
-                            <i data-lucide="share-2" class="w-4 h-4"></i>
+                          <button type="button" onclick="shareViaWhatsApp('${escapeHtml(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
+                            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
                           </button>
                         </div>
                       </td>
@@ -897,9 +1170,9 @@ function renderPOSView() {
                   <div class="text-slate-500">₹${item.rate} / ${item.unit || 'pkt'}</div>
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <button type="button" onclick="updateCartQty('${item.productId}', ${item.qty - 1})" aria-label="Decrease quantity of ${escapeHtml(item.name)}" class="w-7 h-7 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
+                  <button type="button" onclick="updateCartQty('${item.productId}', ${item.qty - 1})" aria-label="Decrease quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
                   <span class="w-8 text-center font-bold text-slate-900 text-sm">${item.qty}</span>
-                  <button type="button" onclick="updateCartQty('${item.productId}', ${item.qty + 1})" aria-label="Increase quantity of ${escapeHtml(item.name)}" class="w-7 h-7 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
+                  <button type="button" onclick="updateCartQty('${item.productId}', ${item.qty + 1})" aria-label="Increase quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
                 </div>
                 <div class="w-20 text-right font-bold text-slate-900 text-sm">
                   ₹${formatCurrency(item.qty * item.rate)}
@@ -1710,41 +1983,55 @@ function filterDailyLoadTable(val) {
 // -------------------------------------------------------------
 // 3B. EXPANDED 11-COLUMN SALES LOG VIEW (#sales-log)
 // -------------------------------------------------------------
+function saleToLogRows(sale) {
+  if (!sale) return [];
+  const dtParsed = parseFlexibleDate(sale.date);
+  const dateStr = dtParsed ? dtParsed.toLocaleString() : String(sale.date || '');
+  const items = (sale.items && sale.items.length) ? sale.items : [{ name: '—', qty: 0, rate: 0 }];
+  const prevBal = Number(sale.previousBalance) || 0;
+  return items.map((it, idx) => {
+    const qty = Number(it.qty) || 0;
+    const rate = Number(it.rate) || 0;
+    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
+    const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
+    const lineTotal = Number((qty * rate).toFixed(2)) + (idx === 0 ? prevBal : 0);
+    return {
+      date: dateStr,
+      id: sale.id,
+      shopName: sale.shopName,
+      area: sale.area || 'Tollgate',
+      productName: it.name,
+      qty: qty,
+      remainingStock: remStock,
+      total: lineTotal,
+      amountPaid: idx === 0 ? (Number(sale.amountPaid) || 0) : 0,
+      balance: idx === 0 ? (Number(sale.remainingBalance) || 0) : 0,
+      cashType: sale.paymentMode || 'Cash'
+    };
+  });
+}
+
 function buildSalesLogRowsFromLocalSales() {
   const rows = [];
   state.sales.forEach(sale => {
-    const dateStr = new Date(sale.date).toLocaleString();
-    const items = (sale.items && sale.items.length) ? sale.items : [{ name: '—', qty: 0, rate: 0 }];
-    const prevBal = Number(sale.previousBalance) || 0;
-    items.forEach((it, idx) => {
-      const qty = Number(it.qty) || 0;
-      const rate = Number(it.rate) || 0;
-      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
-      const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
-      const lineTotal = Number((qty * rate).toFixed(2)) + (idx === 0 ? prevBal : 0);
-      rows.push({
-        date: dateStr,
-        id: sale.id,
-        shopName: sale.shopName,
-        area: sale.area || 'Tollgate',
-        productName: it.name,
-        qty: qty,
-        remainingStock: remStock,
-        total: lineTotal,
-        amountPaid: idx === 0 ? (Number(sale.amountPaid) || 0) : 0,
-        balance: idx === 0 ? (Number(sale.remainingBalance) || 0) : 0,
-        cashType: sale.paymentMode || 'Cash'
-      });
-    });
+    rows.push(...saleToLogRows(sale));
   });
   return rows;
 }
 
 function getConsolidatedSalesLogRows() {
-  if (state.salesLog && state.salesLog.length > 0) {
-    return state.salesLog.slice().reverse();
+  const sheetRows = Array.isArray(state.salesLog) ? state.salesLog : [];
+  if (sheetRows.length === 0) {
+    return buildSalesLogRowsFromLocalSales().slice().reverse();
   }
-  return buildSalesLogRowsFromLocalSales().slice().reverse();
+  const loggedIds = new Set(sheetRows.map(r => r && r.id).filter(Boolean));
+  const unsyncedLocalRows = [];
+  (state.sales || []).forEach(sale => {
+    if (sale && sale.id && !loggedIds.has(sale.id)) {
+      unsyncedLocalRows.push(...saleToLogRows(sale));
+    }
+  });
+  return [...sheetRows, ...unsyncedLocalRows].slice().reverse();
 }
 
 function renderSalesLogView() {
@@ -2340,136 +2627,134 @@ function renderSettingsView() {
 // -------------------------------------------------------------
 // SALE COMPLETION & BILLING HANDLERS
 // -------------------------------------------------------------
+function generateUniqueBillId() {
+  const existingIds = new Set([
+    ...(state.sales || []).map(s => s && s.id),
+    ...(state.salesLog || []).map(r => r && r.id)
+  ]);
+  const base = 'BILL-' + Date.now().toString().slice(-6);
+  if (!existingIds.has(base)) return base;
+  let n = 1;
+  while (existingIds.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+}
+
 function completeSale(actionType) {
-  if (!state.currentShopId) {
-    alert('Please select a customer / shop first!');
-    return;
-  }
-  if (state.cart.length === 0) {
-    alert('Please add at least one product to the bill!');
-    return;
-  }
-
-  // Validate cart items against buyable Daily Goods before recording sale
-  const buyableMap = new Map(
-    getBuyableDailyProducts().map(p => [normalizeProductName(p.name), p])
-  );
-  const requestedQtyByNorm = {};
-  for (const item of state.cart) {
-    const norm = normalizeProductName(item.name);
-    requestedQtyByNorm[norm] = (requestedQtyByNorm[norm] || 0) + (Number(item.qty) || 0);
-  }
-  for (const item of state.cart) {
-    const norm = normalizeProductName(item.name);
-    const dailyProd = buyableMap.get(norm);
-    if (!dailyProd || dailyProd.takenQty <= 0) {
-      alert(`"${item.name}" is not marked as Taken in Daily Goods today and cannot be billed.`);
-      renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
+  if (isSubmittingSale) return;
+  isSubmittingSale = true;
+  try {
+    if (!state.currentShopId) {
+      alert('Please select a customer / shop first!');
       return;
     }
-    if (requestedQtyByNorm[norm] > dailyProd.remainingBeforeCart) {
-      alert(`Insufficient Daily Goods remaining for "${item.name}". Available to sell: ${dailyProd.remainingBeforeCart}, requested: ${requestedQtyByNorm[norm]}.`);
-      renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
+    if (state.cart.length === 0) {
+      alert('Please add at least one product to the bill!');
       return;
     }
-  }
 
-  const shop = state.shops.find(s => s.id === state.currentShopId);
-  const cartSubtotal = Number(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0).toFixed(2));
-  const prevBal = shop ? Number((Number(shop.previousBalance) || 0).toFixed(2)) : 0;
-  const netTotal = Number((cartSubtotal + prevBal).toFixed(2));
-
-  const paidInput = document.getElementById('pos-amount-paid');
-  const amountPaid = Number(Math.max(0, Number(paidInput ? paidInput.value : 0) || 0).toFixed(2));
-  const remainingBalance = Number(Math.max(0, netTotal - amountPaid).toFixed(2));
-
-  const modeRadios = document.getElementsByName('pos-payment-mode');
-  let paymentMode = 'Cash';
-  for (const r of modeRadios) {
-    if (r.checked) paymentMode = r.value;
-  }
-
-  const saleRecord = {
-    id: 'BILL-' + Date.now().toString().slice(-6),
-    date: new Date().toISOString(),
-    shopId: shop.id,
-    shopName: shop.name,
-    area: shop.area,
-    items: [...state.cart],
-    subtotal: cartSubtotal,
-    previousBalance: prevBal,
-    totalAmount: netTotal,
-    amountPaid: amountPaid,
-    remainingBalance: remainingBalance,
-    paymentMode: paymentMode
-  };
-
-  // Update state
-  state.sales.push(saleRecord);
-
-  // Update shop record
-  if (shop) {
-    shop.previousBalance = remainingBalance;
-    shop.totalPurchased = Number(((Number(shop.totalPurchased) || 0) + cartSubtotal).toFixed(2));
-    shop.totalPaid = Number(((Number(shop.totalPaid) || 0) + amountPaid).toFixed(2));
-  }
-
-  // Update daily taken (Warehouse Stock was already deducted when items moved to Daily Goods)
-  state.cart.forEach(item => {
-    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(item.name));
-    if (dt) {
-      dt.sales = (Number(dt.sales) || 0) + item.qty;
-      dt.return = Math.max(0, (Number(dt.taken) || 0) - dt.sales);
-      dt.salesPrice = dt.sales * dt.rate;
+    // Validate cart items against buyable Daily Goods before recording sale
+    const buyableMap = new Map(
+      getBuyableDailyProducts().map(p => [normalizeProductName(p.name), p])
+    );
+    const requestedQtyByNorm = {};
+    for (const item of state.cart) {
+      const norm = normalizeProductName(item.name);
+      requestedQtyByNorm[norm] = (requestedQtyByNorm[norm] || 0) + (Number(item.qty) || 0);
     }
-  });
+    for (const item of state.cart) {
+      const norm = normalizeProductName(item.name);
+      const dailyProd = buyableMap.get(norm);
+      if (!dailyProd || dailyProd.takenQty <= 0) {
+        alert(`"${item.name}" is not marked as Taken in Daily Goods today and cannot be billed.`);
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+        return;
+      }
+      if (requestedQtyByNorm[norm] > dailyProd.remainingBeforeCart) {
+        alert(`Insufficient Daily Goods remaining for "${item.name}". Available to sell: ${dailyProd.remainingBeforeCart}, requested: ${requestedQtyByNorm[norm]}.`);
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+        return;
+      }
+    }
 
-  // Append 11-column item rows into local Sales Log
-  if (!Array.isArray(state.salesLog)) state.salesLog = [];
-  const saleDateStr = new Date(saleRecord.date).toLocaleString();
-  saleRecord.items.forEach((it, idx) => {
-    const qty = Number(it.qty) || 0;
-    const rate = Number(it.rate) || 0;
-    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
-    const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
-    const lineTotal = Number((qty * rate).toFixed(2)) + (idx === 0 ? prevBal : 0);
-    state.salesLog.push({
-      date: saleDateStr,
-      id: saleRecord.id,
-      shopName: saleRecord.shopName,
-      area: saleRecord.area || 'Tollgate',
-      productName: it.name,
-      qty: qty,
-      remainingStock: remStock,
-      total: lineTotal,
-      amountPaid: idx === 0 ? amountPaid : 0,
-      balance: idx === 0 ? remainingBalance : 0,
-      cashType: saleRecord.paymentMode || 'Cash'
+    const shop = state.shops.find(s => s.id === state.currentShopId);
+    const cartSubtotal = Number(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0).toFixed(2));
+    const prevBal = shop ? Number((Number(shop.previousBalance) || 0).toFixed(2)) : 0;
+    const netTotal = Number((cartSubtotal + prevBal).toFixed(2));
+
+    const paidInput = document.getElementById('pos-amount-paid');
+    const amountPaid = Number(Math.max(0, Number(paidInput ? paidInput.value : 0) || 0).toFixed(2));
+    const remainingBalance = Number(Math.max(0, netTotal - amountPaid).toFixed(2));
+
+    const modeRadios = document.getElementsByName('pos-payment-mode');
+    let paymentMode = 'Cash';
+    for (const r of modeRadios) {
+      if (r.checked) paymentMode = r.value;
+    }
+
+    const saleRecord = {
+      id: generateUniqueBillId(),
+      date: getSyncedNow().toISOString(),
+      shopId: shop.id,
+      shopName: shop.name,
+      area: shop.area,
+      items: [...state.cart],
+      subtotal: cartSubtotal,
+      previousBalance: prevBal,
+      totalAmount: netTotal,
+      amountPaid: amountPaid,
+      remainingBalance: remainingBalance,
+      paymentMode: paymentMode
+    };
+
+    // Update state
+    state.sales.push(saleRecord);
+
+    // Update shop record
+    if (shop) {
+      shop.previousBalance = remainingBalance;
+      shop.totalPurchased = Number(((Number(shop.totalPurchased) || 0) + cartSubtotal).toFixed(2));
+      shop.totalPaid = Number(((Number(shop.totalPaid) || 0) + amountPaid).toFixed(2));
+    }
+
+    // Update daily taken (Warehouse Stock was already deducted when items moved to Daily Goods)
+    state.cart.forEach(item => {
+      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(item.name));
+      if (dt) {
+        dt.sales = (Number(dt.sales) || 0) + item.qty;
+        dt.return = Math.max(0, (Number(dt.taken) || 0) - dt.sales);
+        dt.salesPrice = dt.sales * dt.rate;
+      }
     });
-  });
 
-  saveToStorage();
+    // Append 11-column item rows into local Sales Log
+    if (!Array.isArray(state.salesLog)) state.salesLog = [];
+    state.salesLog.push(...saleToLogRows(saleRecord));
 
-  // Clear cart
-  state.cart = [];
+    saveToStorage();
 
-  // Sync to Google Sheet asynchronously
-  syncWithGoogleSheet(
-    { action: 'RECORD_SALE', sale: saleRecord },
-    { successMessage: `Bill ${saleRecord.id} synced to Sales Log & Daily Taken!` }
-  );
+    // Clear cart
+    state.cart = [];
 
-  showToast(`Bill ${saleRecord.id} generated successfully!`);
+    // Sync to Google Sheet asynchronously
+    syncWithGoogleSheet(
+      { action: 'RECORD_SALE', sale: saleRecord },
+      { successMessage: `Bill ${saleRecord.id} synced to Sales Log & Daily Taken!` }
+    );
 
-  if (actionType === 'print') {
-    viewReceipt(saleRecord.id);
-  } else if (actionType === 'whatsapp') {
-    shareViaWhatsApp(saleRecord.id);
-    switchTab('pos');
-  } else {
-    switchTab('pos');
+    showToast(`Bill ${saleRecord.id} generated successfully!`);
+
+    if (actionType === 'print') {
+      viewReceipt(saleRecord.id);
+    } else if (actionType === 'whatsapp') {
+      shareViaWhatsApp(saleRecord.id);
+      switchTab('pos');
+    } else {
+      switchTab('pos');
+    }
+  } finally {
+    isSubmittingSale = false;
   }
 }
 
@@ -2477,18 +2762,23 @@ function completeSale(actionType) {
 // RECEIPT MODAL & WHATSAPP GENERATION
 // -------------------------------------------------------------
 function viewReceipt(saleId) {
-  const sale = state.sales.find(s => s.id === saleId);
+  const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
+    state.sales.find(s => s.id === saleId);
   if (!sale) return;
 
   const modalContainer = document.getElementById('modal-container');
   if (!modalContainer) return;
 
+  const dtParsed = parseFlexibleDate(sale.date);
+  const receiptDateLabel = dtParsed ? dtParsed.toLocaleDateString() : escapeHtml(sale.displayDate || sale.date || '');
+  const hasSeparateSubtotal = sale.subtotal !== undefined && !sale._fromSheet;
+
   modalContainer.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
         <!-- Close Button -->
-        <button onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
         </button>
 
         <!-- Printable Bill Content -->
@@ -2505,8 +2795,8 @@ function viewReceipt(saleId) {
               <span class="text-slate-500">Route: ${escapeHtml(sale.area)}</span>
             </div>
             <div class="text-right">
-              <span class="block">Bill #: ${sale.id}</span>
-              <span class="text-slate-500">${new Date(sale.date).toLocaleDateString()}</span>
+              <span class="block">Bill #: ${escapeHtml(sale.id)}</span>
+              <span class="text-slate-500">${receiptDateLabel}</span>
             </div>
           </div>
 
@@ -2521,35 +2811,44 @@ function viewReceipt(saleId) {
               </tr>
             </thead>
             <tbody>
-              ${(sale.items || []).map(it => `
-                <tr class="border-b border-slate-100">
-                  <td class="py-1">${escapeHtml(it.name)}</td>
-                  <td class="text-center font-bold">${it.qty}</td>
-                  <td class="text-right">₹${it.rate}</td>
-                  <td class="text-right font-bold">₹${formatCurrency(it.qty * it.rate)}</td>
-                </tr>
-              `).join('')}
+              ${(sale.items || []).map(it => {
+                const qty = Number(it.qty) || 0;
+                const lineTotal = it.lineTotal !== undefined ? Number(it.lineTotal) : (qty * (Number(it.rate) || 0));
+                const displayRate = (sale._fromSheet && qty > 0 && it.lineTotal !== undefined)
+                  ? Number((lineTotal / qty).toFixed(2))
+                  : (Number(it.rate) || 0);
+                return `
+                  <tr class="border-b border-slate-100">
+                    <td class="py-1">${escapeHtml(it.name)}</td>
+                    <td class="text-center font-bold">${qty}</td>
+                    <td class="text-right">₹${displayRate}</td>
+                    <td class="text-right font-bold">₹${formatCurrency(lineTotal)}</td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
 
           <!-- Financial Summary -->
           <div class="border-t border-dashed border-slate-300 pt-2 space-y-1 text-[11px]">
-            <div class="flex justify-between">
-              <span>Items Total:</span>
-              <span class="font-bold">₹${formatCurrency(sale.subtotal)}</span>
-            </div>
-            ${Number(sale.previousBalance) > 0 ? `
-              <div class="flex justify-between text-amber-700">
-                <span>Previous Balance:</span>
-                <span>₹${formatCurrency(sale.previousBalance)}</span>
+            ${hasSeparateSubtotal ? `
+              <div class="flex justify-between">
+                <span>Items Total:</span>
+                <span class="font-bold">₹${formatCurrency(sale.subtotal)}</span>
               </div>
+              ${Number(sale.previousBalance) > 0 ? `
+                <div class="flex justify-between text-amber-700">
+                  <span>Previous Balance:</span>
+                  <span>₹${formatCurrency(sale.previousBalance)}</span>
+                </div>
+              ` : ''}
             ` : ''}
             <div class="flex justify-between font-extrabold text-sm border-t border-slate-200 pt-1">
               <span>Net Payable:</span>
               <span>₹${formatCurrency(sale.totalAmount)}</span>
             </div>
             <div class="flex justify-between text-emerald-700 font-bold">
-              <span>Amount Paid (${sale.paymentMode || 'Cash'}):</span>
+              <span>Amount Paid (${escapeHtml(sale.paymentMode || 'Cash')}):</span>
               <span>₹${formatCurrency(sale.amountPaid)}</span>
             </div>
             <div class="flex justify-between font-bold border-t border-dashed border-slate-300 pt-1 text-slate-900">
@@ -2566,12 +2865,12 @@ function viewReceipt(saleId) {
 
         <!-- Dialog Action Buttons -->
         <div class="flex gap-2 pt-2 no-print">
-          <button onclick="window.print()" class="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="printer" class="w-4 h-4"></i>
+          <button type="button" onclick="window.print()" class="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
             <span>Print Receipt</span>
           </button>
-          <button onclick="shareViaWhatsApp('${sale.id}')" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="share-2" class="w-4 h-4"></i>
+          <button type="button" onclick="shareViaWhatsApp('${escapeHtml(sale.id)}')" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
             <span>WhatsApp</span>
           </button>
         </div>
@@ -2583,27 +2882,35 @@ function viewReceipt(saleId) {
 }
 
 function shareViaWhatsApp(saleId) {
-  const sale = state.sales.find(s => s.id === saleId);
+  const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
+    state.sales.find(s => s.id === saleId);
   if (!sale) return;
 
-  const dateStr = new Date(sale.date).toLocaleDateString();
+  const dtParsed = parseFlexibleDate(sale.date);
+  const dateStr = dtParsed ? dtParsed.toLocaleDateString() : String(sale.displayDate || sale.date || '');
+  const hasSeparateSubtotal = sale.subtotal !== undefined && !sale._fromSheet;
   let text = `🧾 *MOHANA TRADERS - DELIVERY BILL*\n`;
   text += `Shop: *${sale.shopName}* (${sale.area})\n`;
   text += `Bill #: ${sale.id} | Date: ${dateStr}\n`;
   text += `------------------------------------\n`;
 
   (sale.items || []).forEach((it, idx) => {
-    text += `${idx + 1}. ${it.name} x ${it.qty} = ₹${(it.qty * it.rate).toFixed(2)}\n`;
+    const lineTotal = it.lineTotal !== undefined ? Number(it.lineTotal) : ((Number(it.qty) || 0) * (Number(it.rate) || 0));
+    text += `${idx + 1}. ${it.name} x ${it.qty} = ₹${lineTotal.toFixed(2)}\n`;
   });
 
   text += `------------------------------------\n`;
-  text += `Today's Bill: ₹${sale.subtotal.toFixed(2)}\n`;
-  if (Number(sale.previousBalance) > 0) {
-    text += `Previous Balance: ₹${sale.previousBalance.toFixed(2)}\n`;
-    text += `*Total Amount:* ₹${sale.totalAmount.toFixed(2)}\n`;
+  if (hasSeparateSubtotal) {
+    text += `Today's Bill: ₹${Number(sale.subtotal || 0).toFixed(2)}\n`;
+    if (Number(sale.previousBalance) > 0) {
+      text += `Previous Balance: ₹${Number(sale.previousBalance).toFixed(2)}\n`;
+      text += `*Total Amount:* ₹${Number(sale.totalAmount || 0).toFixed(2)}\n`;
+    }
+  } else {
+    text += `*Total Amount:* ₹${Number(sale.totalAmount || 0).toFixed(2)}\n`;
   }
-  text += `Amount Paid: ₹${sale.amountPaid.toFixed(2)} (${sale.paymentMode || 'Cash'})\n`;
-  text += `*Remaining Balance: ₹${sale.remainingBalance.toFixed(2)}*\n`;
+  text += `Amount Paid: ₹${Number(sale.amountPaid || 0).toFixed(2)} (${sale.paymentMode || 'Cash'})\n`;
+  text += `*Remaining Balance: ₹${Number(sale.remainingBalance || 0).toFixed(2)}*\n`;
   text += `------------------------------------\n`;
   text += `Thank you for your business!\nMohana Traders - Ph: 9677353982`;
 
@@ -3047,54 +3354,65 @@ function updatePaymentDuePreview(currentDue) {
 
 function handleCollectPaymentSubmit(e, shopId) {
   e.preventDefault();
-  const shop = state.shops.find(s => s.id === shopId);
-  if (!shop) return;
+  if (isSubmittingPayment) return;
+  isSubmittingPayment = true;
+  try {
+    const shop = state.shops.find(s => s.id === shopId);
+    if (!shop) return;
 
-  const amount = Number((Number(document.getElementById('payment-amount').value) || 0).toFixed(2));
-  if (!Number.isFinite(amount) || amount <= 0) {
-    alert('Please enter a valid payment amount greater than 0.');
-    return;
+    const amount = Number((Number(document.getElementById('payment-amount').value) || 0).toFixed(2));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      alert('Please enter a valid payment amount greater than 0.');
+      return;
+    }
+
+    const mode = document.getElementById('payment-mode').value;
+    const notes = document.getElementById('payment-notes').value.trim();
+
+    const remainingDue = Number(Math.max(0, (Number(shop.previousBalance) || 0) - amount).toFixed(2));
+    shop.previousBalance = remainingDue;
+    shop.totalPaid = Number(((Number(shop.totalPaid) || 0) + amount).toFixed(2));
+
+    const paymentRecord = {
+      id: 'PAY-' + Date.now().toString().slice(-6),
+      date: getSyncedNow().toISOString(),
+      shopId: shop.id,
+      shopName: shop.name,
+      amount: amount,
+      remainingBalance: remainingDue,
+      mode: mode,
+      notes: notes
+    };
+
+    state.payments.push(paymentRecord);
+    saveToStorage();
+    closeModal();
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    syncWithGoogleSheet(
+      { action: 'RECORD_PAYMENT', payment: paymentRecord },
+      { successMessage: `Payment ₹${formatCurrency(amount)} saved! Remaining due for "${shop.name}": ₹${formatCurrency(remainingDue)}` }
+    );
+    showToast(remainingDue > 0
+      ? `Collected ₹${formatCurrency(amount)} from ${shop.name}. Remaining due: ₹${formatCurrency(remainingDue)}`
+      : `Collected ₹${formatCurrency(amount)} from ${shop.name}. Dues cleared!`);
+  } finally {
+    isSubmittingPayment = false;
   }
-
-  const mode = document.getElementById('payment-mode').value;
-  const notes = document.getElementById('payment-notes').value.trim();
-
-  const remainingDue = Number(Math.max(0, (Number(shop.previousBalance) || 0) - amount).toFixed(2));
-  shop.previousBalance = remainingDue;
-  shop.totalPaid = Number(((Number(shop.totalPaid) || 0) + amount).toFixed(2));
-
-  const paymentRecord = {
-    id: 'PAY-' + Date.now().toString().slice(-6),
-    date: new Date().toISOString(),
-    shopId: shop.id,
-    shopName: shop.name,
-    amount: amount,
-    remainingBalance: remainingDue,
-    mode: mode,
-    notes: notes
-  };
-
-  state.payments.push(paymentRecord);
-  saveToStorage();
-  closeModal();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
-  syncWithGoogleSheet(
-    { action: 'RECORD_PAYMENT', payment: paymentRecord },
-    { successMessage: `Payment ₹${formatCurrency(amount)} saved! Remaining due for "${shop.name}": ₹${formatCurrency(remainingDue)}` }
-  );
-  showToast(remainingDue > 0
-    ? `Collected ₹${formatCurrency(amount)} from ${shop.name}. Remaining due: ₹${formatCurrency(remainingDue)}`
-    : `Collected ₹${formatCurrency(amount)} from ${shop.name}. Dues cleared!`);
 }
 
 function openShopLedger(shopId) {
   const shop = state.shops.find(s => s.id === shopId);
   if (!shop) return;
 
-  const normShop = normalizeProductName(shop.name);
-  const shopSales = state.sales.filter(s => s.shopId === shop.id || normalizeProductName(s.shopName) === normShop);
-  const shopPayments = state.payments.filter(p => p.shopId === shop.id || normalizeProductName(p.shopName) === normShop);
+  const shopSales = getMergedBills({ ignoreRecentReset: true }).filter(s => billMatchesShop(s, shop));
+  const shopPayments = state.payments.filter(p => billMatchesShop({ shopName: p.shopName, shopId: p.shopId, area: shop.area }, shop));
+
+  const computedPurchases = shopSales.reduce((acc, s) => acc + (Number(s.subtotal !== undefined ? s.subtotal : s.totalAmount) || 0), 0);
+  const computedPaid = shopSales.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0) +
+    shopPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const displayPurchased = Math.max(Number(shop.totalPurchased) || 0, Number(computedPurchases.toFixed(2)));
+  const displayPaid = Math.max(Number(shop.totalPaid) || 0, Number(computedPaid.toFixed(2)));
 
   const container = document.getElementById('modal-container');
   if (!container) return;
@@ -3103,7 +3421,7 @@ function openShopLedger(shopId) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
       <div class="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
         </button>
 
         <div>
@@ -3117,11 +3435,11 @@ function openShopLedger(shopId) {
         <div class="grid grid-cols-3 gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200 text-center">
           <div>
             <span class="text-[10px] text-slate-500 uppercase font-semibold">Total Purchases</span>
-            <div class="font-bold text-slate-900 text-sm mt-0.5">₹${formatCurrency(shop.totalPurchased)}</div>
+            <div class="font-bold text-slate-900 text-sm mt-0.5">₹${formatCurrency(displayPurchased)}</div>
           </div>
           <div>
             <span class="text-[10px] text-slate-500 uppercase font-semibold">Total Paid</span>
-            <div class="font-bold text-emerald-600 text-sm mt-0.5">₹${formatCurrency(shop.totalPaid)}</div>
+            <div class="font-bold text-emerald-600 text-sm mt-0.5">₹${formatCurrency(displayPaid)}</div>
           </div>
           <div>
             <span class="text-[10px] text-slate-500 uppercase font-semibold">Current Due</span>
@@ -3137,21 +3455,28 @@ function openShopLedger(shopId) {
             <p class="text-xs text-slate-400 py-2 text-center">No bills recorded yet.</p>
           ` : `
             <div class="space-y-1.5 max-h-40 overflow-y-auto">
-              ${shopSales.slice().reverse().map(s => `
-                <div class="p-2.5 bg-slate-50 rounded-lg border border-slate-100 flex justify-between items-center text-xs">
-                  <div>
-                    <span class="font-semibold text-slate-900">${escapeHtml(s.id)}</span>
-                    <span class="text-slate-500 text-[10px] block">${new Date(s.date).toLocaleDateString()} • Items: ₹${formatCurrency(s.subtotal)}${Number(s.previousBalance) > 0 ? ` + Prev Due: ₹${formatCurrency(s.previousBalance)}` : ''}</span>
+              ${shopSales.slice().reverse().map(s => {
+                const sDate = parseFlexibleDate(s.date);
+                const sDateStr = sDate ? sDate.toLocaleDateString() : escapeHtml(s.displayDate || s.date || '');
+                const subInfo = (s.subtotal !== undefined && !s._fromSheet)
+                  ? `Items: ₹${formatCurrency(s.subtotal)}${Number(s.previousBalance) > 0 ? ` + Prev Due: ₹${formatCurrency(s.previousBalance)}` : ''}`
+                  : `${s.items ? s.items.length : 0} item(s)`;
+                return `
+                  <div class="p-2.5 bg-slate-50 rounded-lg border border-slate-100 flex justify-between items-center text-xs">
+                    <div>
+                      <span class="font-semibold text-slate-900">${escapeHtml(s.id)}</span>
+                      <span class="text-slate-500 text-[10px] block">${sDateStr} • ${subInfo}</span>
+                    </div>
+                    <div class="text-right">
+                      <span class="font-bold text-slate-900">Net: ₹${formatCurrency(s.totalAmount)}</span>
+                      <span class="text-[10px] block">
+                        <span class="text-emerald-600">Paid: ₹${formatCurrency(s.amountPaid)}</span>
+                        ${Number(s.remainingBalance) > 0 ? ` • <span class="text-amber-600 font-semibold">Due: ₹${formatCurrency(s.remainingBalance)}</span>` : ' • <span class="text-slate-400">Cleared</span>'}
+                      </span>
+                    </div>
                   </div>
-                  <div class="text-right">
-                    <span class="font-bold text-slate-900">Net: ₹${formatCurrency(s.totalAmount)}</span>
-                    <span class="text-[10px] block">
-                      <span class="text-emerald-600">Paid: ₹${formatCurrency(s.amountPaid)}</span>
-                      ${Number(s.remainingBalance) > 0 ? ` • <span class="text-amber-600 font-semibold">Due: ₹${formatCurrency(s.remainingBalance)}</span>` : ' • <span class="text-slate-400">Cleared</span>'}
-                    </span>
-                  </div>
-                </div>
-              `).join('')}
+                `;
+              }).join('')}
             </div>
           `}
         </div>
@@ -3275,19 +3600,26 @@ function closeModal() {
 // -------------------------------------------------------------
 // GOOGLE APPS SCRIPT WEB APP SYNC ENGINE
 // -------------------------------------------------------------
+function applyFetchTimeout(fetchOpts, timeoutMs = 20000) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { ...fetchOpts, signal: AbortSignal.timeout(timeoutMs) };
+  }
+  return fetchOpts;
+}
+
 async function postToGoogleSheet(payload) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) throw new Error('No Google Sheet Web App URL configured');
 
   // Send JSON with text/plain and omit credentials to avoid CORS preflight & multi-account cookie issues
-  const res = await fetch(url, {
+  const res = await fetch(url, applyFetchTimeout({
     method: 'POST',
     mode: 'cors',
     credentials: 'omit',
     redirect: 'follow',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify(payload)
-  });
+  }));
 
   const text = await res.text();
   let result;
@@ -3443,6 +3775,7 @@ async function syncDiffFallbackToSheet() {
 
 function applyRemotePayloadToState(result) {
   if (!result || result.status !== 'success') return;
+  syncServerClockFromResponse(result);
   if (result.sheetUrl) state.settings.liveSheetUrl = result.sheetUrl;
   if (result.sheetId) state.settings.liveSheetId = result.sheetId;
   if (result.sheetName) state.settings.liveSheetName = result.sheetName;
@@ -3462,36 +3795,60 @@ function applyRemotePayloadToState(result) {
     });
   }
 
+  if (Array.isArray(result.dailyTaken) && result.dailyTaken.length > 0) {
+    state.dailyTaken = result.dailyTaken;
+  }
+  if (Array.isArray(result.salesLog)) {
+    state.salesLog = result.salesLog;
+  }
+
   if (Array.isArray(result.shops) && result.shops.length > 0) {
-    const localShopMap = new Map(
-      (state.shops || []).map(s => [normalizeProductName(s.name), s])
-    );
+    const localShopByAreaKey = new Map();
+    const localShopByNorm = new Map();
+    (state.shops || []).forEach(s => {
+      const normName = normalizeProductName(s.name);
+      const areaKey = `${normName}||${normalizeAreaName(s.area)}`;
+      if (!localShopByAreaKey.has(areaKey)) localShopByAreaKey.set(areaKey, s);
+      if (!localShopByNorm.has(normName)) localShopByNorm.set(normName, s);
+    });
+
+    const pendingShopNames = new Set();
+    let hasPendingSyncAll = false;
+    (state.pendingSyncQueue || []).forEach(q => {
+      const p = q && q.payload;
+      if (!p) return;
+      if (p.action === 'SYNC_ALL') hasPendingSyncAll = true;
+      else if (p.action === 'RECORD_SALE' && p.sale && p.sale.shopName) pendingShopNames.add(normalizeProductName(p.sale.shopName));
+      else if (p.action === 'RECORD_PAYMENT' && p.payment && p.payment.shopName) pendingShopNames.add(normalizeProductName(p.payment.shopName));
+      else if (p.action === 'ADD_SHOP' && p.shop && p.shop.name) pendingShopNames.add(normalizeProductName(p.shop.name));
+    });
+
+    const serverSupportsShopBalances = Number(result.version) >= 4;
     state.shops = result.shops.map(rs => {
-      const ls = localShopMap.get(normalizeProductName(rs.name));
-      if (!ls) return rs;
       const normShop = normalizeProductName(rs.name);
+      const areaKey = `${normShop}||${normalizeAreaName(rs.area)}`;
+      const ls = localShopByAreaKey.get(areaKey) || localShopByNorm.get(normShop);
+      if (!ls) return rs;
+
       const hasLocalLedgerActivity =
         (Number(ls.totalPurchased) || 0) > 0 ||
         (Number(ls.totalPaid) || 0) > 0 ||
         (state.sales || []).some(sale => normalizeProductName(sale.shopName) === normShop) ||
         (state.payments || []).some(pay => normalizeProductName(pay.shopName) === normShop);
+
+      const hasPendingShopWrite = hasPendingSyncAll || pendingShopNames.has(normShop);
+      const preserveLegacyOnly = !serverSupportsShopBalances && (hasLocalLedgerActivity || ls._preserveBalance);
+
       return {
         ...rs,
-        phone: ls.phone || rs.phone || '',
-        previousBalance: (hasLocalLedgerActivity || ls._preserveBalance)
+        phone: rs.phone || ls.phone || '',
+        previousBalance: (hasPendingShopWrite || preserveLegacyOnly)
           ? (Number(ls.previousBalance) || 0)
           : (Number(rs.previousBalance) || 0),
         totalPurchased: (Number(ls.totalPurchased) || 0) || (Number(rs.totalPurchased) || 0),
         totalPaid: (Number(ls.totalPaid) || 0) || (Number(rs.totalPaid) || 0)
       };
     });
-  }
-
-  if (Array.isArray(result.dailyTaken) && result.dailyTaken.length > 0) {
-    state.dailyTaken = result.dailyTaken;
-  }
-  if (Array.isArray(result.salesLog)) {
-    state.salesLog = result.salesLog;
   }
 }
 
@@ -3661,10 +4018,11 @@ async function saveAndTestConnection() {
 
   try {
     const testUrl = url + (url.includes('?') ? '&' : '?') + 'action=PING&_t=' + Date.now();
-    const res = await fetch(testUrl, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+    const res = await fetch(testUrl, applyFetchTimeout({ method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' }));
     const data = await res.json();
 
     if (data.status === 'success') {
+      syncServerClockFromResponse(data);
       if (data.sheetUrl) state.settings.liveSheetUrl = data.sheetUrl;
       if (data.sheetId) state.settings.liveSheetId = data.sheetId;
       if (data.sheetName) state.settings.liveSheetName = data.sheetName;
@@ -3755,87 +4113,102 @@ function hasPendingCatalogWrites() {
 
 async function autoSyncFromSheet(silent = false) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
-  if (!url || isPullingFromSheet) return;
+  if (!url) return;
+  if (activePullPromise) {
+    await activePullPromise;
+    if (!silent) {
+      return autoSyncFromSheet(false);
+    }
+    return;
+  }
 
   isPullingFromSheet = true;
-
-  try {
-    // Never overwrite unsynced local catalog/price edits; flush pending writes first
-    if (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) {
-      await flushSyncQueue({ interactive: !silent });
-      if (hasPendingCatalogWrites()) {
-        if (!silent) {
-          alert(`Could not sync ${state.pendingSyncQueue.length} local change(s) to Google Sheet yet.\n${state.lastSyncError || 'Please check your internet connection and Web App deployment.'}`);
+  activePullPromise = (async () => {
+    try {
+      // Never overwrite unsynced local catalog/price edits; flush pending writes first
+      if (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) {
+        await flushSyncQueue({ interactive: !silent });
+        if (hasPendingCatalogWrites()) {
+          if (!silent) {
+            alert(`Could not sync ${state.pendingSyncQueue.length} local change(s) to Google Sheet yet.\n${state.lastSyncError || 'Please check your internet connection and Web App deployment.'}`);
+          }
+          return;
         }
-        return;
       }
-    }
 
-    state.syncStatus = 'syncing';
-    updateSyncStatusBadge();
+      const activeUrl = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
+      if (!activeUrl) return;
 
-    const hasDeltaBase =
-      silent &&
-      !!state.settings.sheetSyncVersion &&
-      state.products && state.products.length > 0 &&
-      state.shops && state.shops.length > 0;
-    if (hasDeltaBase) backgroundPollCounter++;
-    const canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 6 !== 0);
+      state.syncStatus = 'syncing';
+      updateSyncStatusBadge();
 
-    const sep = url.includes('?') ? '&' : '?';
-    let fetchUrl = canDeltaCheck
-      ? `${url}${sep}action=GET_IF_CHANGED&since=${encodeURIComponent(state.settings.sheetSyncVersion)}&_t=${Date.now()}`
-      : `${url}${sep}action=GET_ALL${!silent ? '&force=1' : ''}&_t=${Date.now()}`;
+      const hasDeltaBase =
+        silent &&
+        !!state.settings.sheetSyncVersion &&
+        state.products && state.products.length > 0 &&
+        state.shops && state.shops.length > 0;
+      if (hasDeltaBase) backgroundPollCounter++;
+      const canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 6 !== 0);
 
-    let res = await fetch(fetchUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store' });
-    let result = await res.json();
+      const sep = activeUrl.includes('?') ? '&' : '?';
+      let fetchUrl = canDeltaCheck
+        ? `${activeUrl}${sep}action=GET_IF_CHANGED&since=${encodeURIComponent(state.settings.sheetSyncVersion)}&_t=${Date.now()}`
+        : `${activeUrl}${sep}action=GET_ALL${!silent ? '&force=1' : ''}&_t=${Date.now()}`;
 
-    // Fall back to GET_ALL if running against older Code.gs without GET_IF_CHANGED
-    if (canDeltaCheck && result && result.status === 'error' && /Unknown action/i.test(result.message || '')) {
-      fetchUrl = `${url}${sep}action=GET_ALL&_t=${Date.now()}`;
-      res = await fetch(fetchUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store' });
-      result = await res.json();
-    }
+      let res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
+      let result = await res.json();
 
-    if (result.status === 'success') {
-      if (canDeltaCheck && result.changed === false) {
+      // Fall back to GET_ALL if running against older Code.gs without GET_IF_CHANGED
+      if (canDeltaCheck && result && result.status === 'error' && /Unknown action/i.test(result.message || '')) {
+        fetchUrl = `${activeUrl}${sep}action=GET_ALL&_t=${Date.now()}`;
+        res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
+        result = await res.json();
+      }
+
+      if (result.status === 'success') {
+        if (canDeltaCheck && result.changed === false) {
+          syncServerClockFromResponse(result);
+          state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
+          if (state.syncStatus === 'online') state.lastSyncError = null;
+          state.settings.lastSync = new Date().toISOString();
+          saveToStorage();
+          updateSyncStatusBadge();
+          return;
+        }
+
+        applyRemotePayloadToState(result);
+
         state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
         if (state.syncStatus === 'online') state.lastSyncError = null;
         state.settings.lastSync = new Date().toISOString();
         saveToStorage();
+        updateNavCounts();
         updateSyncStatusBadge();
-        return;
+
+        if (!isInputFocusedInMain()) {
+          renderCurrentTab();
+          if (window.lucide) window.lucide.createIcons();
+        }
+        if (!silent) {
+          showToast('Successfully refreshed latest data from Google Sheet!');
+        }
+      } else {
+        throw new Error(result.message || 'Fetch failed');
       }
-
-      applyRemotePayloadToState(result);
-
-      state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
-      if (state.syncStatus === 'online') state.lastSyncError = null;
-      state.settings.lastSync = new Date().toISOString();
-      saveToStorage();
-      updateNavCounts();
+    } catch (err) {
+      console.warn('Auto-sync notice:', err);
+      state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'offline';
       updateSyncStatusBadge();
-
-      if (!isInputFocusedInMain()) {
-        renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
-      }
       if (!silent) {
-        showToast('Successfully refreshed latest data from Google Sheet!');
+        alert('Could not sync with Google Sheet. Please check internet connection.');
       }
-    } else {
-      throw new Error(result.message || 'Fetch failed');
+    } finally {
+      isPullingFromSheet = false;
+      activePullPromise = null;
     }
-  } catch (err) {
-    console.warn('Auto-sync notice:', err);
-    state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'offline';
-    updateSyncStatusBadge();
-    if (!silent) {
-      alert('Could not sync with Google Sheet. Please check internet connection.');
-    }
-  } finally {
-    isPullingFromSheet = false;
-  }
+  })();
+
+  return activePullPromise;
 }
 
 async function syncAllFromSheet() {
@@ -3983,10 +4356,10 @@ function showToast(msg, isError = false) {
     toast.id = 'toast-notification';
     toast.setAttribute('role', 'status');
     toast.setAttribute('aria-live', 'polite');
-    toast.className = 'fixed bottom-20 right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 translate-y-10 opacity-0 pointer-events-none max-w-sm';
+    toast.className = 'fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 translate-y-10 opacity-0 pointer-events-none sm:max-w-sm';
     document.body.appendChild(toast);
   }
-  toast.className = `fixed bottom-20 right-4 z-50 ${isError ? 'bg-rose-950 border border-rose-700' : 'bg-slate-900'} text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 max-w-sm`;
+  toast.className = `fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 ${isError ? 'bg-rose-950 border border-rose-700' : 'bg-slate-900'} text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 sm:max-w-sm`;
   toast.innerHTML = `<i data-lucide="${isError ? 'alert-circle' : 'info'}" class="w-4 h-4 shrink-0 ${isError ? 'text-rose-400' : 'text-emerald-400'}"></i><span>${escapeHtml(msg)}</span>`;
   if (window.lucide) window.lucide.createIcons();
   if (toastHideTimer) clearTimeout(toastHideTimer);

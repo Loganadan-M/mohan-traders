@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Mohana Traders - Shop & Inventory Management</title>
   
   <!-- Meta tags for PWA & mobile usability -->
@@ -38,7 +38,7 @@
   <!-- Custom Styles -->
   <link rel="stylesheet" href="style.css">
 </head>
-<body class="min-h-screen bg-slate-100/70 text-slate-900 flex flex-col antialiased pb-20 md:pb-6">
+<body class="min-h-screen bg-slate-100/70 text-slate-900 flex flex-col antialiased pb-24 md:pb-6">
 
   <!-- TOP APP HEADER -->
   <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
@@ -105,13 +105,13 @@
               <span class="hidden sm:inline">Offline (Local)</span>
             </span>
           </div>
-          <button onclick="manualRefresh()" title="Refresh live data from Google Sheet" class="p-1 text-slate-500 hover:text-blue-600 hover:bg-slate-200/60 rounded-full transition active:scale-90">
-            <i data-lucide="refresh-cw" id="manual-refresh-icon" class="w-3.5 h-3.5"></i>
+          <button type="button" onclick="manualRefresh()" title="Refresh live data from Google Sheet" aria-label="Refresh live data from Google Sheet" class="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-slate-200/60 rounded-full transition active:scale-90">
+            <i data-lucide="refresh-cw" id="manual-refresh-icon" class="w-4 h-4" aria-hidden="true"></i>
           </button>
         </div>
 
-        <button onclick="openQuickSale()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm transition active:scale-95">
-          <i data-lucide="plus-circle" class="w-4 h-4"></i>
+        <button type="button" onclick="openQuickSale()" aria-label="New Delivery Bill" class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm transition active:scale-95">
+          <i data-lucide="plus-circle" class="w-4 h-4" aria-hidden="true"></i>
           <span class="hidden sm:inline">New Bill</span>
         </button>
       </div>
@@ -127,33 +127,33 @@
   </main>
 
   <!-- MOBILE BOTTOM NAVIGATION BAR -->
-  <nav class="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 z-40 px-1.5 py-1 flex items-center justify-between gap-1 overflow-x-auto shadow-lg" aria-label="Mobile Navigation">
-    <button onclick="switchTab('overview')" data-mobile-tab="overview" class="flex-none min-w-[54px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[11px] py-1 px-1">
-      <i data-lucide="layout-dashboard" class="w-5 h-5 mb-0.5"></i>
+  <nav class="mobile-bottom-nav md:hidden fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur-sm border-t border-slate-200 z-40 px-1 py-1 flex items-center justify-between gap-0.5 overflow-x-auto shadow-lg" aria-label="Mobile Navigation">
+    <button type="button" onclick="switchTab('overview')" data-mobile-tab="overview" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[10px] leading-tight py-1 px-0.5 rounded-lg">
+      <i data-lucide="layout-dashboard" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Overview</span>
     </button>
-    <button onclick="switchTab('daily-goods')" data-mobile-tab="daily-goods" class="flex-none min-w-[60px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
-      <i data-lucide="truck" class="w-5 h-5 mb-0.5"></i>
-      <span>Daily Goods</span>
+    <button type="button" onclick="switchTab('daily-goods')" data-mobile-tab="daily-goods" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+      <i data-lucide="truck" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
+      <span>Daily</span>
     </button>
-    <button onclick="switchTab('pos')" data-mobile-tab="pos" class="flex-none min-w-[48px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
-      <i data-lucide="shopping-cart" class="w-5 h-5 mb-0.5"></i>
+    <button type="button" onclick="switchTab('pos')" data-mobile-tab="pos" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+      <i data-lucide="shopping-cart" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>POS</span>
     </button>
-    <button onclick="switchTab('sales-log')" data-mobile-tab="sales-log" class="flex-none min-w-[54px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
-      <i data-lucide="clipboard-list" class="w-5 h-5 mb-0.5"></i>
-      <span>Sales Log</span>
+    <button type="button" onclick="switchTab('sales-log')" data-mobile-tab="sales-log" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+      <i data-lucide="clipboard-list" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
+      <span>Log</span>
     </button>
-    <button onclick="switchTab('products')" data-mobile-tab="products" class="flex-none min-w-[54px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
-      <i data-lucide="package" class="w-5 h-5 mb-0.5"></i>
-      <span>Products</span>
+    <button type="button" onclick="switchTab('products')" data-mobile-tab="products" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+      <i data-lucide="package" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
+      <span>Items</span>
     </button>
-    <button onclick="switchTab('shops')" data-mobile-tab="shops" class="flex-none min-w-[48px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
-      <i data-lucide="store" class="w-5 h-5 mb-0.5"></i>
+    <button type="button" onclick="switchTab('shops')" data-mobile-tab="shops" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+      <i data-lucide="store" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Shops</span>
     </button>
-    <button onclick="switchTab('settings')" data-mobile-tab="settings" class="flex-none min-w-[48px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
-      <i data-lucide="sheet" class="w-5 h-5 mb-0.5"></i>
+    <button type="button" onclick="switchTab('settings')" data-mobile-tab="settings" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+      <i data-lucide="sheet" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Sheet</span>
     </button>
   </nav>
