@@ -62,31 +62,35 @@
 
       <!-- Center Desktop Navigation Tabs -->
       <nav class="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200/80" aria-label="Main Navigation">
-        <button onclick="switchTab('overview')" data-nav-tab="overview" class="flex items-center gap-2 px-3 py-2 text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm">
+        <button onclick="switchTab('overview')" data-nav-tab="overview" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm">
           <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
           <span>Dashboard</span>
         </button>
-        <button onclick="switchTab('pos')" data-nav-tab="pos" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button onclick="switchTab('daily-goods')" data-nav-tab="daily-goods" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+          <i data-lucide="truck" class="w-4 h-4"></i>
+          <span>Daily Goods</span>
+        </button>
+        <button onclick="switchTab('pos')" data-nav-tab="pos" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="shopping-cart" class="w-4 h-4"></i>
           <span>Route POS</span>
         </button>
-        <button onclick="switchTab('daily-load')" data-nav-tab="daily-load" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
-          <i data-lucide="truck" class="w-4 h-4"></i>
-          <span>Daily Load</span>
+        <button onclick="switchTab('sales-log')" data-nav-tab="sales-log" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+          <i data-lucide="clipboard-list" class="w-4 h-4"></i>
+          <span>Sales Log</span>
         </button>
-        <button onclick="switchTab('products')" data-nav-tab="products" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button onclick="switchTab('products')" data-nav-tab="products" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="package" class="w-4 h-4"></i>
           <span>Products</span>
         </button>
-        <button onclick="switchTab('shops')" data-nav-tab="shops" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button onclick="switchTab('shops')" data-nav-tab="shops" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="store" class="w-4 h-4"></i>
           <span id="nav-shops-label">Shops (212)</span>
         </button>
-        <button onclick="switchTab('suppliers')" data-nav-tab="suppliers" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button onclick="switchTab('suppliers')" data-nav-tab="suppliers" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="building" class="w-4 h-4"></i>
           <span>Suppliers</span>
         </button>
-        <button onclick="switchTab('settings')" data-nav-tab="settings" class="flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button onclick="switchTab('settings')" data-nav-tab="settings" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
           <i data-lucide="sheet" class="w-4 h-4"></i>
           <span>Google Sheet</span>
         </button>
@@ -123,28 +127,32 @@
   </main>
 
   <!-- MOBILE BOTTOM NAVIGATION BAR -->
-  <nav class="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 z-40 px-2 py-1 flex items-center justify-around shadow-lg" aria-label="Mobile Navigation">
-    <button onclick="switchTab('overview')" data-mobile-tab="overview" class="flex flex-col items-center justify-center text-blue-600 font-semibold text-xs py-1">
+  <nav class="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 z-40 px-1.5 py-1 flex items-center justify-between gap-1 overflow-x-auto shadow-lg" aria-label="Mobile Navigation">
+    <button onclick="switchTab('overview')" data-mobile-tab="overview" class="flex-none min-w-[54px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[11px] py-1 px-1">
       <i data-lucide="layout-dashboard" class="w-5 h-5 mb-0.5"></i>
       <span>Overview</span>
     </button>
-    <button onclick="switchTab('pos')" data-mobile-tab="pos" class="flex flex-col items-center justify-center text-slate-500 text-xs py-1 hover:text-slate-900">
+    <button onclick="switchTab('daily-goods')" data-mobile-tab="daily-goods" class="flex-none min-w-[60px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
+      <i data-lucide="truck" class="w-5 h-5 mb-0.5"></i>
+      <span>Daily Goods</span>
+    </button>
+    <button onclick="switchTab('pos')" data-mobile-tab="pos" class="flex-none min-w-[48px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
       <i data-lucide="shopping-cart" class="w-5 h-5 mb-0.5"></i>
       <span>POS</span>
     </button>
-    <button onclick="switchTab('daily-load')" data-mobile-tab="daily-load" class="flex flex-col items-center justify-center text-slate-500 text-xs py-1 hover:text-slate-900">
-      <i data-lucide="truck" class="w-5 h-5 mb-0.5"></i>
-      <span>Van Load</span>
+    <button onclick="switchTab('sales-log')" data-mobile-tab="sales-log" class="flex-none min-w-[54px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
+      <i data-lucide="clipboard-list" class="w-5 h-5 mb-0.5"></i>
+      <span>Sales Log</span>
     </button>
-    <button onclick="switchTab('products')" data-mobile-tab="products" class="flex flex-col items-center justify-center text-slate-500 text-xs py-1 hover:text-slate-900">
+    <button onclick="switchTab('products')" data-mobile-tab="products" class="flex-none min-w-[54px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
       <i data-lucide="package" class="w-5 h-5 mb-0.5"></i>
       <span>Products</span>
     </button>
-    <button onclick="switchTab('shops')" data-mobile-tab="shops" class="flex flex-col items-center justify-center text-slate-500 text-xs py-1 hover:text-slate-900">
+    <button onclick="switchTab('shops')" data-mobile-tab="shops" class="flex-none min-w-[48px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
       <i data-lucide="store" class="w-5 h-5 mb-0.5"></i>
       <span>Shops</span>
     </button>
-    <button onclick="switchTab('settings')" data-mobile-tab="settings" class="flex flex-col items-center justify-center text-slate-500 text-xs py-1 hover:text-slate-900">
+    <button onclick="switchTab('settings')" data-mobile-tab="settings" class="flex-none min-w-[48px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900">
       <i data-lucide="sheet" class="w-5 h-5 mb-0.5"></i>
       <span>Sheet</span>
     </button>

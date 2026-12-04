@@ -4,18 +4,28 @@
  */
 
 // Default Deployed Google Apps Script Web App Endpoint for Mohana Traders
-const LEGACY_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbw0kfwIfaJHrCfp2tkouZfoajizVHPmqq-qDhAzBy_LNaY4nS47-HZkXWIc9AblBnaxdg/exec';
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec';
+const LEGACY_GOOGLE_SHEET_URLS = [
+  'https://script.google.com/macros/s/AKfycbw0kfwIfaJHrCfp2tkouZfoajizVHPmqq-qDhAzBy_LNaY4nS47-HZkXWIc9AblBnaxdg/exec',
+  'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec'
+];
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec';
 
 // Application State
 const state = {
   currentTab: 'overview',
   activeRoute: 'All', // 'All' | 'Tollgate' | 'Samayapuram' | 'Manachanallur'
   homeBillsView: 'daily', // 'daily' (Fresh List) | 'recent' (All Recent Bills)
+  posCategory: 'All',
+  posSearchQuery: '',
+  dailyGoodsCategory: 'All',
+  dailyGoodsQuery: '',
+  salesLogQuery: '',
+  salesLogRoute: 'All',
   products: [],
   shops: [],
   dailyTaken: [],
   sales: [],
+  salesLog: [],
   payments: [],
   suppliers: [],
   cart: [],
@@ -36,8 +46,21 @@ const state = {
   }
 };
 
-let isFlushingSyncQueue = false;
+let activeFlushPromise = null;
 let isPullingFromSheet = false;
+
+const VALID_TABS = new Set(['overview', 'pos', 'daily-goods', 'sales-log', 'products', 'shops', 'suppliers', 'settings']);
+
+function normalizeTabName(tabName) {
+  if (tabName === 'daily-load') return 'daily-goods';
+  return VALID_TABS.has(tabName) ? tabName : 'overview';
+}
+
+function getTabFromHash() {
+  if (typeof window === 'undefined' || !window.location || !window.location.hash) return 'overview';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
+  return normalizeTabName(raw);
+}
 
 function normalizeProductName(name) {
   return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -54,7 +77,8 @@ function isInputFocusedInMain() {
     return true;
   }
   const freshDialog = document.getElementById('fresh-list-dialog');
-  if (freshDialog && freshDialog.open) {
+  const clearDailyDialog = document.getElementById('clear-daily-goods-dialog');
+  if ((freshDialog && freshDialog.open) || (clearDailyDialog && clearDailyDialog.open)) {
     return true;
   }
   return false;
@@ -73,15 +97,14 @@ const STORAGE_KEY = 'mohan_traders_store_v1';
 // Initialize Application
 function initApp() {
   loadFromStorage();
+  const initialHashTab = getTabFromHash();
+  if (window.location && window.location.hash) {
+    state.currentTab = initialHashTab;
+  }
   setupEventListeners();
   updateNavCounts();
-  renderCurrentTab();
+  switchTab(state.currentTab, { skipHashUpdate: !window.location || !window.location.hash });
   updateSyncStatusBadge();
-
-  // Initialize Lucide icons if available
-  if (window.lucide) {
-    window.lucide.createIcons();
-  }
 
   // Automatically fetch latest live data from Google Sheet on startup (after flushing pending writes)
   autoSyncFromSheet(true);
@@ -111,6 +134,7 @@ function loadFromStorage() {
       state.shops = parsed.shops || [];
       state.dailyTaken = parsed.dailyTaken || [];
       state.sales = parsed.sales || [];
+      state.salesLog = Array.isArray(parsed.salesLog) ? parsed.salesLog : [];
       state.payments = parsed.payments || [];
       state.suppliers = parsed.suppliers || [];
       state.homeBillsView = parsed.homeBillsView === 'recent' ? 'recent' : 'daily';
@@ -121,12 +145,9 @@ function loadFromStorage() {
     console.error('Failed to parse local storage:', err);
   }
 
-  // Ensure default Google Sheet Web App URL is always active (and migrate legacy deployment URL)
-  if (
-    !state.settings.googleSheetUrl ||
-    !state.settings.googleSheetUrl.trim() ||
-    state.settings.googleSheetUrl.trim() === LEGACY_GOOGLE_SHEET_URL
-  ) {
+  // Ensure default Google Sheet Web App URL is always active (and migrate legacy deployment URLs)
+  const savedSheetUrl = state.settings.googleSheetUrl ? state.settings.googleSheetUrl.trim() : '';
+  if (!savedSheetUrl || LEGACY_GOOGLE_SHEET_URLS.includes(savedSheetUrl)) {
     state.settings.googleSheetUrl = DEFAULT_GOOGLE_SHEET_URL;
   }
   state.settings.shopName = 'Mohana Traders';
@@ -156,6 +177,7 @@ function saveToStorage() {
       shops: state.shops,
       dailyTaken: state.dailyTaken,
       sales: state.sales,
+      salesLog: state.salesLog,
       payments: state.payments,
       suppliers: state.suppliers,
       pendingSyncQueue: state.pendingSyncQueue,
@@ -168,26 +190,38 @@ function saveToStorage() {
 }
 
 // Navigation Tab Switcher
-function switchTab(tabName) {
-  state.currentTab = tabName;
-  
+function switchTab(tabName, options = {}) {
+  const normalizedTab = normalizeTabName(tabName);
+  state.currentTab = normalizedTab;
+
+  if (!options.skipHashUpdate && typeof window !== 'undefined' && window.location) {
+    const targetHash = '#' + normalizedTab;
+    if (window.location.hash !== targetHash) {
+      try {
+        window.location.hash = targetHash;
+      } catch (e) {
+        // Ignore hash errors in restricted test contexts
+      }
+    }
+  }
+
   // Update desktop nav pills
   document.querySelectorAll('[data-nav-tab]').forEach(el => {
     const tab = el.getAttribute('data-nav-tab');
-    if (tab === tabName) {
-      el.className = 'flex items-center gap-2 px-3 py-2 text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm';
+    if (tab === normalizedTab) {
+      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm';
     } else {
-      el.className = 'flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition';
+      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition';
     }
   });
 
   // Update mobile bottom nav
   document.querySelectorAll('[data-mobile-tab]').forEach(el => {
     const tab = el.getAttribute('data-mobile-tab');
-    if (tab === tabName) {
-      el.className = 'flex flex-col items-center justify-center text-blue-600 font-semibold text-xs py-1';
+    if (tab === normalizedTab) {
+      el.className = 'flex-none min-w-[54px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[11px] py-1 px-1';
     } else {
-      el.className = 'flex flex-col items-center justify-center text-slate-500 text-xs py-1 hover:text-slate-900';
+      el.className = 'flex-none min-w-[54px] flex flex-col items-center justify-center text-slate-500 text-[11px] py-1 px-1 hover:text-slate-900';
     }
   });
 
@@ -211,8 +245,12 @@ function renderCurrentTab() {
       container.innerHTML = renderPOSView();
       setupPOSEvents();
       break;
+    case 'daily-goods':
     case 'daily-load':
-      container.innerHTML = renderDailyLoadView();
+      container.innerHTML = renderDailyGoodsView();
+      break;
+    case 'sales-log':
+      container.innerHTML = renderSalesLogView();
       break;
     case 'products':
       container.innerHTML = renderProductsView();
@@ -466,14 +504,18 @@ function renderOverviewView() {
           <h1 class="text-2xl md:text-3xl font-bold tracking-tight">Mohana Traders Dashboard</h1>
           <p class="text-slate-300 text-sm mt-1">Managing ${state.shops.length} customer shops, ${state.products.length} products &amp; daily vehicle dispatches across Tollgate, Samayapuram &amp; Manachanallur.</p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button onclick="openQuickSale()" class="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl shadow transition transform active:scale-95">
             <i data-lucide="plus-circle" class="w-5 h-5"></i>
             <span>New Delivery Bill</span>
           </button>
-          <button onclick="switchTab('daily-load')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
+          <button onclick="switchTab('daily-goods')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
             <i data-lucide="truck" class="w-5 h-5"></i>
-            <span>Daily Van Load</span>
+            <span>Daily Goods</span>
+          </button>
+          <button onclick="switchTab('sales-log')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
+            <i data-lucide="clipboard-list" class="w-5 h-5"></i>
+            <span>Sales Log</span>
           </button>
         </div>
       </div>
@@ -681,13 +723,56 @@ function renderOverviewView() {
 }
 
 // -------------------------------------------------------------
-// 2. ROUTE DELIVERY POS & BILLING VIEW
+// 2. ROUTE DELIVERY POS & BILLING VIEW (TAKEN PRODUCTS ONLY)
 // -------------------------------------------------------------
+function getBuyableDailyProducts() {
+  const cartQtyByNorm = {};
+  (state.cart || []).forEach(c => {
+    const norm = normalizeProductName(c.name);
+    cartQtyByNorm[norm] = (cartQtyByNorm[norm] || 0) + (Number(c.qty) || 0);
+  });
+
+  return state.products
+    .map(p => {
+      const norm = normalizeProductName(p.name);
+      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
+      const takenQty = dt ? (Number(dt.taken) || 0) : 0;
+      const soldQty = dt ? (Number(dt.sales) || 0) : 0;
+      const remainingBeforeCart = Math.max(0, takenQty - soldQty);
+      const inCart = cartQtyByNorm[norm] || 0;
+      const remainingAfterCart = Math.max(0, remainingBeforeCart - inCart);
+      return {
+        ...p,
+        takenQty,
+        soldQty,
+        remainingBeforeCart,
+        inCart,
+        remainingAfterCart
+      };
+    })
+    .filter(p => p.takenQty > 0);
+}
+
+function getFilteredPOSProducts() {
+  const buyable = getBuyableDailyProducts();
+  const cat = state.posCategory || 'All';
+  const query = (state.posSearchQuery || '').toLowerCase().trim();
+
+  return buyable.filter(p => {
+    const matchCat = cat === 'All' || p.category === cat;
+    const matchQuery = !query || p.name.toLowerCase().includes(query) || (p.category && p.category.toLowerCase().includes(query));
+    return matchCat && matchQuery;
+  });
+}
+
 function renderPOSView() {
   const currentShop = state.shops.find(s => s.id === state.currentShopId);
   const filteredShops = state.activeRoute === 'All'
     ? state.shops
     : state.shops.filter(s => s.area === state.activeRoute);
+
+  const buyableAll = getBuyableDailyProducts();
+  const filteredBuyable = getFilteredPOSProducts();
 
   const cartSubtotal = state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0);
   const shopPrevBalance = currentShop ? (Number(currentShop.previousBalance) || 0) : 0;
@@ -699,15 +784,15 @@ function renderPOSView() {
       <div class="lg:col-span-7 space-y-5">
         <!-- Customer Selection Box -->
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between flex-wrap gap-2">
             <h2 class="font-bold text-slate-900 flex items-center gap-2">
               <i data-lucide="user-check" class="w-5 h-5 text-blue-600"></i>
               <span>Select Customer / Shop</span>
             </h2>
             <!-- Route Filter -->
-            <div class="flex gap-1 text-xs">
+            <div class="flex flex-wrap gap-1 text-xs">
               ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
-                <button onclick="setPOSRoute('${r}')" class="px-2.5 py-1 rounded-lg font-medium transition ${state.activeRoute === r ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+                <button type="button" onclick="setPOSRoute('${r}')" class="px-2.5 py-1 rounded-lg font-medium transition ${state.activeRoute === r ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
                   ${r}
                 </button>
               `).join('')}
@@ -715,12 +800,12 @@ function renderPOSView() {
           </div>
 
           <div class="relative">
-            <label for="pos-shop-search" class="block text-xs font-semibold text-slate-500 mb-1">Search or Choose from ${filteredShops.length} Shops</label>
+            <label for="pos-shop-select" class="block text-xs font-semibold text-slate-500 mb-1">Search or Choose from ${filteredShops.length} Shops</label>
             <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
               <option value="">-- Choose a Shop --</option>
               ${filteredShops.map(s => `
                 <option value="${s.id}" ${s.id === state.currentShopId ? 'selected' : ''}>
-                  ${s.name} (${s.area}) ${Number(s.previousBalance) > 0 ? ' • Due: ₹' + s.previousBalance : ''}
+                  ${escapeHtml(s.name)} (${escapeHtml(s.area)}) ${Number(s.previousBalance) > 0 ? ' • Due: ₹' + s.previousBalance : ''}
                 </option>
               `).join('')}
             </select>
@@ -730,7 +815,7 @@ function renderPOSView() {
             <div class="p-3 bg-blue-50/70 border border-blue-200 rounded-xl flex items-center justify-between text-xs">
               <div>
                 <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
-                <span class="text-slate-500 ml-2">(${currentShop.area})</span>
+                <span class="text-slate-500 ml-2">(${escapeHtml(currentShop.area)})</span>
               </div>
               <div class="text-right">
                 <span class="text-slate-500 block">Previous Balance:</span>
@@ -742,29 +827,34 @@ function renderPOSView() {
           ` : ''}
         </div>
 
-        <!-- Product Picker -->
+        <!-- Daily Goods Picker (Taken Products Only) -->
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
           <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-            <h2 class="font-bold text-slate-900 flex items-center gap-2">
-              <i data-lucide="package" class="w-5 h-5 text-emerald-600"></i>
-              <span>Products Catalog (Tap to Add)</span>
-            </h2>
-            <input type="text" id="pos-product-search" oninput="filterPOSProducts(this.value)" placeholder="Search product..." class="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <div>
+              <h2 class="font-bold text-slate-900 flex items-center gap-2">
+                <i data-lucide="package-check" class="w-5 h-5 text-emerald-600"></i>
+                <span>Daily Goods for Sale (${buyableAll.length} Taken)</span>
+              </h2>
+              <p class="text-[11px] text-slate-500">Only products marked as Taken in Daily Goods appear here.</p>
+            </div>
+            <div class="flex items-center gap-2 w-full sm:w-auto">
+              <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <button type="button" onclick="switchTab('daily-goods')" class="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs whitespace-nowrap">
+                Manage
+              </button>
+            </div>
           </div>
 
           <!-- Product Category Filter -->
           <div class="flex flex-wrap gap-1 text-xs" id="pos-category-filters">
-            <button onclick="filterPOSCategory('All')" class="px-2.5 py-1 rounded-md font-medium bg-slate-900 text-white" data-cat-btn="All">All</button>
-            <button onclick="filterPOSCategory('Tea')" class="px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-cat-btn="Tea">Tea</button>
-            <button onclick="filterPOSCategory('Health Drink')" class="px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-cat-btn="Health Drink">Health Drink</button>
-            <button onclick="filterPOSCategory('Milk Drink')" class="px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-cat-btn="Milk Drink">Milk Drink</button>
-            <button onclick="filterPOSCategory('Coffee')" class="px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-cat-btn="Coffee">Coffee</button>
-            <button onclick="filterPOSCategory('Other')" class="px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-cat-btn="Other">Other</button>
+            ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(cat => `
+              <button type="button" onclick="filterPOSCategory('${cat}')" class="px-2.5 py-1 rounded-md font-medium ${(state.posCategory || 'All') === cat ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}" data-cat-btn="${cat}">${cat}</button>
+            `).join('')}
           </div>
 
           <!-- Product Grid -->
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1" id="pos-product-grid">
-            ${renderPOSProductCards(state.products)}
+            ${renderPOSProductCards(filteredBuyable, buyableAll.length)}
           </div>
         </div>
       </div>
@@ -778,7 +868,7 @@ function renderPOSView() {
               <span>Current Order Bill</span>
             </h2>
             ${state.cart.length > 0 ? `
-              <button onclick="clearCart()" class="text-xs text-rose-600 hover:text-rose-800 font-medium">Clear All</button>
+              <button type="button" onclick="clearCart()" class="text-xs text-rose-600 hover:text-rose-800 font-medium">Clear All</button>
             ` : ''}
           </div>
 
@@ -787,7 +877,7 @@ function renderPOSView() {
             ${state.cart.length === 0 ? `
               <div class="text-center py-10 text-slate-400">
                 <i data-lucide="shopping-bag" class="w-8 h-8 mx-auto mb-2 opacity-40"></i>
-                <p class="text-xs">No items added yet. Click any product to add.</p>
+                <p class="text-xs">No items added yet. Tap any Daily Good to add.</p>
               </div>
             ` : state.cart.map(item => `
               <div class="flex items-center justify-between p-2.5 bg-slate-50 rounded-xl border border-slate-200/60 text-xs">
@@ -796,9 +886,9 @@ function renderPOSView() {
                   <div class="text-slate-500">₹${item.rate} / ${item.unit || 'pkt'}</div>
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <button onclick="updateCartQty('${item.productId}', ${item.qty - 1})" class="w-7 h-7 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
+                  <button type="button" onclick="updateCartQty('${item.productId}', ${item.qty - 1})" aria-label="Decrease quantity of ${escapeHtml(item.name)}" class="w-7 h-7 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
                   <span class="w-8 text-center font-bold text-slate-900 text-sm">${item.qty}</span>
-                  <button onclick="updateCartQty('${item.productId}', ${item.qty + 1})" class="w-7 h-7 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
+                  <button type="button" onclick="updateCartQty('${item.productId}', ${item.qty + 1})" aria-label="Increase quantity of ${escapeHtml(item.name)}" class="w-7 h-7 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
                 </div>
                 <div class="w-20 text-right font-bold text-slate-900 text-sm">
                   ₹${formatCurrency(item.qty * item.rate)}
@@ -828,7 +918,7 @@ function renderPOSView() {
             <div>
               <label for="pos-amount-paid" class="block text-xs font-bold text-slate-700 mb-1">Amount Paid (₹)</label>
               <div class="flex gap-2">
-                <input type="number" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${cartSubtotal > 0 ? cartSubtotal : ''}" class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <input type="number" step="any" min="0" inputmode="decimal" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${cartSubtotal > 0 ? cartSubtotal : ''}" class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
                 <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700">Full</button>
               </div>
             </div>
@@ -861,13 +951,13 @@ function renderPOSView() {
 
           <!-- Action Buttons -->
           <div class="space-y-2 pt-1">
-            <button onclick="completeSale('print')" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2 active:scale-98">
+            <button type="button" onclick="completeSale('print')" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2 active:scale-98">
               <i data-lucide="printer" class="w-5 h-5"></i>
-              <span>Save & Print Bill</span>
+              <span>Save &amp; Print Bill</span>
             </button>
-            <button onclick="completeSale('whatsapp')" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm">
+            <button type="button" onclick="completeSale('whatsapp')" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm">
               <i data-lucide="message-circle" class="w-5 h-5"></i>
-              <span>Save & Share via WhatsApp</span>
+              <span>Save &amp; Share via WhatsApp</span>
             </button>
           </div>
         </div>
@@ -876,22 +966,50 @@ function renderPOSView() {
   `;
 }
 
-function renderPOSProductCards(productsList) {
-  if (!productsList || productsList.length === 0) {
-    return `<div class="col-span-3 text-center py-6 text-slate-400 text-xs">No matching products</div>`;
+function renderPOSProductCards(productsList, totalBuyableCount) {
+  const buyableTotal = totalBuyableCount !== undefined ? totalBuyableCount : getBuyableDailyProducts().length;
+  if (buyableTotal === 0) {
+    return `
+      <div class="col-span-2 sm:col-span-3 text-center py-8 px-4 border border-dashed border-amber-300 bg-amber-50/50 rounded-xl space-y-2.5">
+        <p class="text-xs font-bold text-slate-800">No Daily Goods are marked as "Taken" yet.</p>
+        <p class="text-[11px] text-slate-600">Choose products from Warehouse Stock in the Daily Goods page before creating a bill.</p>
+        <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-xs shadow transition">
+          <i data-lucide="truck" class="w-3.5 h-3.5"></i>
+          <span>Open Daily Goods</span>
+        </button>
+      </div>
+    `;
   }
-  return productsList.map(p => `
-    <div onclick="addToCart('${p.id}')" class="p-3 bg-slate-50 hover:bg-blue-50/60 border border-slate-200/80 hover:border-blue-300 rounded-xl cursor-pointer transition select-none flex flex-col justify-between group">
-      <div>
-        <div class="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">${escapeHtml(p.category)}</div>
-        <div class="font-bold text-slate-900 text-xs mt-0.5 line-clamp-2 group-hover:text-blue-700">${escapeHtml(p.name)}</div>
-      </div>
-      <div class="mt-2 flex items-center justify-between">
-        <span class="text-xs font-extrabold text-blue-600">₹${p.rate}</span>
-        <span class="w-6 h-6 flex items-center justify-center rounded-md bg-white border border-slate-200 group-hover:bg-blue-600 group-hover:text-white transition text-xs font-bold">+</span>
-      </div>
-    </div>
-  `).join('');
+  if (!productsList || productsList.length === 0) {
+    return `<div class="col-span-2 sm:col-span-3 text-center py-6 text-slate-400 text-xs">No matching taken products</div>`;
+  }
+  return productsList.map(p => {
+    const soldOut = p.remainingAfterCart <= 0;
+    return `
+      <button type="button" ${soldOut ? 'disabled' : `onclick="addToCart('${p.id}')"`} class="text-left p-3 rounded-xl border transition select-none flex flex-col justify-between group ${
+        soldOut
+          ? 'bg-slate-100 border-slate-200 opacity-60 cursor-not-allowed'
+          : 'bg-slate-50 hover:bg-blue-50/60 border-slate-200/80 hover:border-blue-300 cursor-pointer'
+      }">
+        <div>
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">${escapeHtml(p.category)}</span>
+            <span class="px-1.5 py-0.5 text-[10px] font-bold rounded-full ${soldOut ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">
+              ${soldOut ? 'Sold Out' : `Left: ${p.remainingAfterCart}`}
+            </span>
+          </div>
+          <div class="font-bold text-slate-900 text-xs mt-1 line-clamp-2 group-hover:text-blue-700">${escapeHtml(p.name)}</div>
+        </div>
+        <div class="mt-2 flex items-center justify-between">
+          <div>
+            <span class="text-xs font-extrabold text-blue-600 block">₹${p.rate}</span>
+            <span class="text-[10px] text-slate-400">Taken: ${p.takenQty}</span>
+          </div>
+          <span class="w-6 h-6 flex items-center justify-center rounded-md bg-white border border-slate-200 ${soldOut ? '' : 'group-hover:bg-blue-600 group-hover:text-white'} transition text-xs font-bold">${soldOut ? '0' : '+'}</span>
+        </div>
+      </button>
+    `;
+  }).join('');
 }
 
 function setupPOSEvents() {
@@ -911,11 +1029,23 @@ function onSelectPOSShop(shopId) {
 }
 
 function addToCart(productId) {
-  const prod = state.products.find(p => p.id === productId);
-  if (!prod) return;
+  const buyable = getBuyableDailyProducts();
+  const prod = buyable.find(p => p.id === productId);
+  if (!prod) {
+    showToast('Only products marked as Taken in Daily Goods can be sold.', true);
+    return;
+  }
+  if (prod.remainingAfterCart <= 0) {
+    showToast(`No remaining Daily Taken stock left for ${prod.name}.`, true);
+    return;
+  }
 
-  const existing = state.cart.find(c => c.productId === productId);
+  const existing = state.cart.find(c => c.productId === productId || normalizeProductName(c.name) === normalizeProductName(prod.name));
   if (existing) {
+    if (existing.qty + 1 > prod.remainingBeforeCart) {
+      showToast(`Only ${prod.remainingBeforeCart} unit(s) of ${prod.name} available in Daily Goods.`, true);
+      return;
+    }
     existing.qty += 1;
   } else {
     state.cart.push({
@@ -935,7 +1065,15 @@ function updateCartQty(productId, qty) {
     state.cart = state.cart.filter(c => c.productId !== productId);
   } else {
     const item = state.cart.find(c => c.productId === productId);
-    if (item) item.qty = qty;
+    if (!item) return;
+    const buyable = getBuyableDailyProducts();
+    const prod = buyable.find(p => p.id === productId || normalizeProductName(p.name) === normalizeProductName(item.name));
+    const maxAvail = prod ? prod.remainingBeforeCart : 0;
+    if (qty > maxAvail) {
+      showToast(`Maximum ${maxAvail} available for ${item.name} in Daily Goods.`, true);
+      return;
+    }
+    item.qty = qty;
   }
   renderCurrentTab();
   if (window.lucide) window.lucide.createIcons();
@@ -972,137 +1110,255 @@ function updateChangeCalculation() {
 }
 
 function filterPOSCategory(cat) {
+  state.posCategory = cat || 'All';
   document.querySelectorAll('[data-cat-btn]').forEach(btn => {
-    if (btn.getAttribute('data-cat-btn') === cat) {
+    if (btn.getAttribute('data-cat-btn') === state.posCategory) {
       btn.className = 'px-2.5 py-1 rounded-md font-medium bg-slate-900 text-white';
     } else {
       btn.className = 'px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200';
     }
   });
 
-  const list = cat === 'All' ? state.products : state.products.filter(p => p.category === cat);
   const grid = document.getElementById('pos-product-grid');
   if (grid) {
-    grid.innerHTML = renderPOSProductCards(list);
+    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
+    if (window.lucide) window.lucide.createIcons();
   }
 }
 
 function filterPOSProducts(searchStr) {
-  const query = searchStr.toLowerCase().trim();
-  const list = state.products.filter(p => 
-    p.name.toLowerCase().includes(query) || (p.category && p.category.toLowerCase().includes(query))
-  );
+  state.posSearchQuery = searchStr || '';
   const grid = document.getElementById('pos-product-grid');
   if (grid) {
-    grid.innerHTML = renderPOSProductCards(list);
+    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
+    if (window.lucide) window.lucide.createIcons();
   }
 }
 
 // -------------------------------------------------------------
-// 3. DAILY LOAD SHEET ("DAILY TAKEN" & RECONCILIATION)
+// 3. DAILY GOODS SELECTION & WAREHOUSE RECONCILIATION (#daily-goods)
 // -------------------------------------------------------------
 function renderDailyLoadView() {
-  // Aggregate sales by product from today's sales
-  const today = new Date().toDateString();
-  const todaySales = state.sales.filter(s => new Date(s.date).toDateString() === today);
-  const soldMap = {};
+  return renderDailyGoodsView();
+}
 
-  todaySales.forEach(s => {
-    if (s.items) {
-      s.items.forEach(it => {
-        soldMap[it.name] = (soldMap[it.name] || 0) + it.qty;
-      });
-    }
+function getDailyGoodsSummaryList() {
+  return state.products.map(p => {
+    const norm = normalizeProductName(p.name);
+    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
+    const taken = dt ? (Number(dt.taken) || 0) : 0;
+    const sales = dt ? (Number(dt.sales) || 0) : 0;
+    const ret = Math.max(0, taken - sales);
+    const salesPrice = sales * (Number(p.rate) || (dt ? Number(dt.rate) || 0 : 0));
+    return {
+      product: p,
+      taken,
+      sales,
+      return: ret,
+      salesPrice,
+      warehouseStock: Number(p.stock) || 0
+    };
+  });
+}
+
+function renderDailyGoodsView() {
+  const allEntries = getDailyGoodsSummaryList();
+  const chosenEntries = allEntries.filter(e => e.taken > 0 || e.sales > 0);
+  const cat = state.dailyGoodsCategory || 'All';
+  const query = (state.dailyGoodsQuery || '').toLowerCase().trim();
+
+  const warehouseFiltered = allEntries.filter(e => {
+    const matchCat = cat === 'All' || e.product.category === cat;
+    const matchQuery = !query || e.product.name.toLowerCase().includes(query) || (e.product.category && e.product.category.toLowerCase().includes(query));
+    return matchCat && matchQuery;
   });
 
-  let totalTakenValue = 0;
-  let totalSoldValue = 0;
+  const totalTakenQty = chosenEntries.reduce((a, e) => a + e.taken, 0);
+  const totalSoldQty = chosenEntries.reduce((a, e) => a + e.sales, 0);
+  const totalReturnQty = chosenEntries.reduce((a, e) => a + e.return, 0);
+  const totalSalesPrice = chosenEntries.reduce((a, e) => a + e.salesPrice, 0);
+  const totalWarehouseUnits = allEntries.reduce((a, e) => a + e.warehouseStock, 0);
 
   return `
     <div class="space-y-6">
       <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">Daily Van Load (Taken & Returns)</h1>
-          <p class="text-sm text-slate-500">Record morning vehicle loading, track live dispatches on route, and reconcile end-of-day returns.</p>
+          <h1 class="text-2xl font-bold text-slate-900">Daily Goods &amp; Warehouse Dispatch</h1>
+          <p class="text-sm text-slate-500">Choose products from Warehouse Stock for today's sales. Only chosen Daily Goods appear in Route POS.</p>
         </div>
-        <div class="flex items-center gap-2">
-          <button onclick="saveDailyLoadSheet()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm shadow transition">
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" onclick="switchTab('pos')" class="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3.5 py-2 rounded-xl text-sm shadow transition">
+            <i data-lucide="shopping-cart" class="w-4 h-4"></i>
+            <span>Go to Billing (${chosenEntries.filter(e => e.taken > 0).length})</span>
+          </button>
+          <button type="button" onclick="saveDailyGoodsSheet()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm shadow transition">
             <i data-lucide="save" class="w-4 h-4"></i>
-            <span>Save & Sync Load</span>
+            <span>Save &amp; Sync</span>
           </button>
-          <button onclick="resetDailyLoad()" class="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium px-3 py-2 rounded-xl text-sm transition">
-            <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
-            <span>Reset for Tomorrow</span>
+          <button type="button" onclick="openClearDailyGoodsDialog()" class="inline-flex items-center gap-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold px-3.5 py-2 rounded-xl text-sm transition">
+            <i data-lucide="trash-2" class="w-4 h-4"></i>
+            <span>Clear &amp; Make Fresh</span>
           </button>
         </div>
       </div>
 
-      <!-- Quick summary cards -->
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <!-- Summary KPI Cards -->
+      <div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Total Products</div>
-          <div class="text-xl font-bold text-slate-900 mt-1">${state.products.length} Items</div>
+          <div class="text-xs text-slate-500 font-semibold uppercase">Chosen Daily Goods</div>
+          <div class="text-xl font-bold text-blue-600 mt-1">${chosenEntries.filter(e => e.taken > 0).length} Products</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Total Items Dispatched</div>
-          <div class="text-xl font-bold text-emerald-600 mt-1" id="daily-total-sold-count">
-            ${Object.values(soldMap).reduce((a, b) => a + b, 0)} Units
-          </div>
+          <div class="text-xs text-slate-500 font-semibold uppercase">Taken Today</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">${totalTakenQty} Units</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Today's Sales Revenue</div>
-          <div class="text-xl font-bold text-blue-600 mt-1">
-            ₹${formatCurrency(todaySales.reduce((a, s) => a + (Number(s.totalAmount) || 0), 0))}
-          </div>
+          <div class="text-xs text-slate-500 font-semibold uppercase">Sold Today</div>
+          <div class="text-xl font-bold text-emerald-600 mt-1">${totalSoldQty} Units</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Active Route</div>
-          <div class="text-xl font-bold text-purple-600 mt-1">Tollgate & Samayapuram</div>
+          <div class="text-xs text-slate-500 font-semibold uppercase">Return / Left</div>
+          <div class="text-xl font-bold text-amber-600 mt-1">${totalReturnQty} Units</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Sales Price Total</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">₹${formatCurrency(totalSalesPrice)}</div>
         </div>
       </div>
 
-      <!-- Main Daily Taken Table -->
+      <!-- Chosen Daily Goods Table -->
       <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
         <div class="p-4 border-b border-slate-100 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-          <div class="text-sm font-bold text-slate-900">Van Inventory Reconciliation Table</div>
-          <input type="text" oninput="filterDailyLoadTable(this.value)" placeholder="Filter brand/product..." class="bg-slate-50 border border-slate-200 rounded-lg px-3 py-1 text-xs w-full sm:w-64">
+          <div>
+            <h2 id="chosen-daily-goods-heading" class="text-sm font-bold text-slate-900">Chosen Daily Goods (Active in Billing / POS)</h2>
+            <p class="text-xs text-slate-500">Adjust Taken quantities or Remove unsold items back to Warehouse Stock.</p>
+          </div>
+          <div class="flex items-center gap-3">
+            <span class="text-xs font-semibold text-slate-500">Warehouse Total: ${totalWarehouseUnits} units</span>
+            ${chosenEntries.length > 0 ? `
+              <button type="button" onclick="openClearDailyGoodsDialog()" class="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-lg text-xs transition">
+                <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                <span>Clear Taken</span>
+              </button>
+            ` : ''}
+          </div>
         </div>
 
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Daily Load Reconciliation">
+        ${chosenEntries.length === 0 ? `
+          <div class="text-center py-10 px-4 text-slate-500 text-xs">
+            <p class="font-semibold text-slate-700 text-sm">No products chosen for Daily Goods yet.</p>
+            <p class="mt-1">Add products from the Warehouse Stock picker below to make them available in Route POS billing.</p>
+          </div>
+        ` : `
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="chosen-daily-goods-heading">
+            <table id="daily-goods-table">
+              <thead>
+                <tr>
+                  <th scope="col">Sl.</th>
+                  <th scope="col">Brand / Product</th>
+                  <th scope="col">Rate (₹)</th>
+                  <th scope="col">Warehouse</th>
+                  <th scope="col">Daily Taken</th>
+                  <th scope="col">Sales</th>
+                  <th scope="col">Return</th>
+                  <th scope="col">Sales Price (₹)</th>
+                  <th scope="col">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${chosenEntries.map((e, idx) => {
+                  const p = e.product;
+                  const canRemove = e.taken > e.sales;
+                  return `
+                    <tr>
+                      <td class="text-slate-400 text-xs">${idx + 1}</td>
+                      <th scope="row" class="font-bold text-slate-900">${escapeHtml(p.name)}</th>
+                      <td class="text-slate-700">₹${p.rate}</td>
+                      <td class="font-semibold ${e.warehouseStock < 10 ? 'text-amber-600' : 'text-slate-600'}">${e.warehouseStock}</td>
+                      <td>
+                        <div class="flex items-center gap-1">
+                          <button type="button" onclick="adjustDailyGoodQty('${p.id}', ${e.taken - 1})" aria-label="Decrease taken quantity for ${escapeHtml(p.name)}" class="w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-slate-200 rounded-lg font-bold text-slate-700">-</button>
+                          <input type="number" min="${e.sales}" max="${e.taken + e.warehouseStock}" value="${e.taken}" aria-label="Daily taken quantity for ${escapeHtml(p.name)}" onchange="adjustDailyGoodQty('${p.id}', this.value)" class="w-16 px-2 py-1 text-center text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+                          <button type="button" onclick="adjustDailyGoodQty('${p.id}', ${e.taken + 1})" aria-label="Increase taken quantity for ${escapeHtml(p.name)}" class="w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-slate-200 rounded-lg font-bold text-slate-700">+</button>
+                        </div>
+                      </td>
+                      <td class="font-bold text-emerald-600">${e.sales}</td>
+                      <td class="font-semibold ${e.return > 0 ? 'text-amber-600' : 'text-slate-400'}">${e.return}</td>
+                      <td class="font-bold text-slate-900">₹${formatCurrency(e.salesPrice)}</td>
+                      <td>
+                        <button type="button" ${canRemove ? `onclick="removeDailyGood('${p.id}')"` : 'disabled'} class="px-2.5 py-1.5 text-xs font-semibold rounded-lg transition ${
+                          canRemove
+                            ? 'bg-rose-50 hover:bg-rose-100 text-rose-700'
+                            : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                        }">
+                          ${e.sales > 0 && canRemove ? 'Return Unsold' : 'Remove'}
+                        </button>
+                      </td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        `}
+      </div>
+
+      <!-- Warehouse Picker: Add Products to Daily Goods -->
+      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        <div class="p-4 border-b border-slate-100 space-y-3">
+          <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+            <div>
+              <h2 id="warehouse-picker-heading" class="text-sm font-bold text-slate-900">Add Products from Warehouse Stock</h2>
+              <p class="text-xs text-slate-500">Adding to Daily Goods deducts from Warehouse Stock automatically.</p>
+            </div>
+            <input type="text" id="daily-warehouse-search" value="${escapeHtml(state.dailyGoodsQuery || '')}" oninput="filterDailyGoodsCatalog(this.value)" placeholder="Search warehouse product..." aria-label="Search warehouse product" class="bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-xs w-full sm:w-64">
+          </div>
+          <div class="flex flex-wrap gap-1 text-xs">
+            ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(c => `
+              <button type="button" onclick="setDailyGoodsCategory('${c}')" class="px-2.5 py-1 rounded-lg font-medium ${cat === c ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+                ${c}
+              </button>
+            `).join('')}
+          </div>
+        </div>
+
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="warehouse-picker-heading">
           <table id="daily-load-table">
             <thead>
               <tr>
-                <th>Sl.</th>
-                <th>Brand / Product</th>
-                <th>Rate (₹)</th>
-                <th>Morning Taken (Qty)</th>
-                <th>Today's Sold (Qty)</th>
-                <th>Remaining / Return</th>
-                <th>Sales Value (₹)</th>
+                <th scope="col">Sl.</th>
+                <th scope="col">Brand / Product</th>
+                <th scope="col">Category</th>
+                <th scope="col">Rate (₹)</th>
+                <th scope="col">Warehouse Stock</th>
+                <th scope="col">Currently Taken</th>
+                <th scope="col">Add Qty</th>
               </tr>
             </thead>
             <tbody>
-              ${state.products.map((p, idx) => {
-                const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(p.name)) || { taken: 0, sales: 0, return: 0 };
-                const actualSold = soldMap[p.name] !== undefined ? soldMap[p.name] : (dt.sales || 0);
-                const morningTaken = dt.taken || 0;
-                const remReturn = Math.max(0, morningTaken - actualSold);
-                const salesValue = actualSold * p.rate;
-
-                totalTakenValue += morningTaken * p.rate;
-                totalSoldValue += salesValue;
-
+              ${warehouseFiltered.map((e, idx) => {
+                const p = e.product;
+                const noStock = e.warehouseStock <= 0;
                 return `
                   <tr data-brand="${escapeHtml(p.name.toLowerCase())}">
                     <td class="text-slate-400 text-xs">${idx + 1}</td>
-                    <td class="font-bold text-slate-900">${escapeHtml(p.name)}</td>
+                    <th scope="row" class="font-bold text-slate-900">${escapeHtml(p.name)}</th>
+                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
                     <td class="text-slate-700">₹${p.rate}</td>
+                    <td class="font-bold ${noStock ? 'text-rose-600' : e.warehouseStock < 15 ? 'text-amber-600' : 'text-slate-900'}">${e.warehouseStock}</td>
+                    <td class="font-semibold ${e.taken > 0 ? 'text-blue-600' : 'text-slate-400'}">${e.taken}</td>
                     <td>
-                      <input type="number" min="0" value="${morningTaken}" aria-label="Morning taken quantity for ${escapeHtml(p.name)}" onchange="updateDailyTakenItem('${p.id}', this.value, ${actualSold})" class="w-20 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+                      <div class="flex items-center gap-1.5">
+                        <input type="number" min="1" max="${Math.max(1, e.warehouseStock)}" value="1" id="wh-take-qty-${p.id}" ${noStock ? 'disabled' : ''} aria-label="Quantity of ${escapeHtml(p.name)} to add to Daily Goods" class="w-16 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white">
+                        <button type="button" ${noStock ? 'disabled' : `onclick="addProductToDailyGoods('${p.id}')"`} class="px-3 py-1.5 text-xs font-semibold rounded-lg transition whitespace-nowrap ${
+                          noStock
+                            ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                            : 'bg-blue-600 hover:bg-blue-700 text-white shadow-sm'
+                        }">
+                          ${noStock ? 'Out of Stock' : '+ Add'}
+                        </button>
+                      </div>
                     </td>
-                    <td class="font-bold text-emerald-600">${actualSold}</td>
-                    <td id="daily-rem-${p.id}" class="font-semibold ${remReturn > 0 ? 'text-amber-600' : 'text-slate-400'}">${remReturn}</td>
-                    <td class="font-bold text-slate-900">₹${formatCurrency(salesValue)}</td>
                   </tr>
                 `;
               }).join('')}
@@ -1114,46 +1370,161 @@ function renderDailyLoadView() {
   `;
 }
 
-function updateDailyTakenItem(productIdOrName, val, actualSold = 0) {
-  const takenQty = Math.max(0, Number(val) || 0);
-  const prod = state.products.find(p => p.id === productIdOrName || normalizeProductName(p.name) === normalizeProductName(productIdOrName));
-  const brandName = prod ? prod.name : productIdOrName;
-  const normBrand = normalizeProductName(brandName);
-
-  let item = state.dailyTaken.find(d => normalizeProductName(d.productName) === normBrand);
-  const soldQty = Number(actualSold) || (item ? Number(item.sales) || 0 : 0);
-  const remQty = Math.max(0, takenQty - soldQty);
-  const rate = prod ? Number(prod.rate) || 0 : (item ? Number(item.rate) || 0 : 0);
-
-  if (item) {
-    item.taken = takenQty;
-    item.rate = rate;
-    item.sales = soldQty;
-    item.return = remQty;
-    item.salesPrice = soldQty * rate;
-  } else {
-    state.dailyTaken.push({
-      productName: brandName,
-      rate: rate,
-      taken: takenQty,
-      sales: soldQty,
-      return: remQty,
-      salesPrice: soldQty * rate
-    });
+function ensureDailyTakenEntry(prod) {
+  const norm = normalizeProductName(prod.name);
+  let item = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
+  if (!item) {
+    item = {
+      productName: prod.name,
+      rate: Number(prod.rate) || 0,
+      taken: 0,
+      sales: 0,
+      return: 0,
+      salesPrice: 0
+    };
+    state.dailyTaken.push(item);
   }
-
-  if (prod) {
-    const remCell = document.getElementById(`daily-rem-${prod.id}`);
-    if (remCell) {
-      remCell.textContent = String(remQty);
-      remCell.className = `font-semibold ${remQty > 0 ? 'text-amber-600' : 'text-slate-400'}`;
-    }
-  }
-
-  saveToStorage();
+  return item;
 }
 
-function saveDailyLoadSheet() {
+function addProductToDailyGoods(productId, qtyOverride) {
+  const prod = state.products.find(p => p.id === productId);
+  if (!prod) return;
+
+  const inputEl = document.getElementById(`wh-take-qty-${productId}`);
+  const qty = qtyOverride !== undefined ? Number(qtyOverride) : Number(inputEl ? inputEl.value : 1);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    showToast('Please enter a valid positive quantity.', true);
+    return;
+  }
+
+  const avail = Number(prod.stock) || 0;
+  if (qty > avail) {
+    showToast(`Insufficient warehouse stock for ${prod.name} (Available: ${avail}).`, true);
+    return;
+  }
+
+  const item = ensureDailyTakenEntry(prod);
+  prod.stock = avail - qty;
+  item.taken = (Number(item.taken) || 0) + qty;
+  item.rate = Number(prod.rate) || item.rate || 0;
+  item.sales = Number(item.sales) || 0;
+  item.return = Math.max(0, item.taken - item.sales);
+  item.salesPrice = item.sales * item.rate;
+
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  syncWithGoogleSheet(
+    { action: 'ADD_DAILY_GOOD', productName: prod.name, qty: qty },
+    { successMessage: `Added ${qty} of "${prod.name}" to Daily Goods & updated Warehouse Stock!` }
+  );
+  showToast(`Added ${qty} of ${prod.name} to Daily Goods.`);
+}
+
+function adjustDailyGoodQty(productId, rawNextTaken) {
+  const prod = state.products.find(p => p.id === productId);
+  if (!prod) return;
+
+  const nextTaken = Math.max(0, Number(rawNextTaken) || 0);
+  const item = ensureDailyTakenEntry(prod);
+  const prevTaken = Number(item.taken) || 0;
+  const soldQty = Number(item.sales) || 0;
+
+  if (nextTaken < soldQty) {
+    showToast(`Cannot reduce Taken below already sold quantity (${soldQty}).`, true);
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    return;
+  }
+
+  const delta = nextTaken - prevTaken;
+  if (delta === 0) return;
+
+  const availWarehouse = Number(prod.stock) || 0;
+  if (delta > availWarehouse) {
+    showToast(`Only ${availWarehouse} unit(s) left in Warehouse Stock for ${prod.name}.`, true);
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    return;
+  }
+
+  prod.stock = availWarehouse - delta;
+  item.taken = nextTaken;
+  item.rate = Number(prod.rate) || item.rate || 0;
+  item.return = Math.max(0, nextTaken - soldQty);
+  item.salesPrice = soldQty * item.rate;
+
+  // Cap any cart items if taken quantity shrunk below cart qty
+  const norm = normalizeProductName(prod.name);
+  const maxForCart = Math.max(0, nextTaken - soldQty);
+  state.cart = state.cart
+    .map(c => {
+      if (c.productId === prod.id || normalizeProductName(c.name) === norm) {
+        return { ...c, qty: Math.min(c.qty, maxForCart) };
+      }
+      return c;
+    })
+    .filter(c => c.qty > 0);
+
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  if (delta > 0) {
+    syncWithGoogleSheet(
+      { action: 'ADD_DAILY_GOOD', productName: prod.name, qty: delta },
+      { successMessage: `Updated "${prod.name}" Daily Goods (+${delta}) in Google Sheet!` }
+    );
+  } else {
+    syncWithGoogleSheet(
+      { action: 'REMOVE_DAILY_GOOD', productName: prod.name, qty: Math.abs(delta) },
+      { successMessage: `Returned ${Math.abs(delta)} of "${prod.name}" to Warehouse Stock!` }
+    );
+  }
+}
+
+function removeDailyGood(productId) {
+  const prod = state.products.find(p => p.id === productId);
+  if (!prod) return;
+  const item = ensureDailyTakenEntry(prod);
+  const soldQty = Number(item.sales) || 0;
+  const removable = Math.max(0, (Number(item.taken) || 0) - soldQty);
+
+  if (removable === 0) {
+    showToast(`All taken units of ${prod.name} are already sold today.`, true);
+    return;
+  }
+
+  prod.stock = (Number(prod.stock) || 0) + removable;
+  item.taken = soldQty;
+  item.return = 0;
+  item.salesPrice = soldQty * (Number(prod.rate) || item.rate || 0);
+
+  // Remove from cart since unsold taken stock was returned to warehouse
+  const norm = normalizeProductName(prod.name);
+  state.cart = state.cart.filter(c => c.productId !== prod.id && normalizeProductName(c.name) !== norm);
+
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  syncWithGoogleSheet(
+    { action: 'REMOVE_DAILY_GOOD', productName: prod.name, qty: removable },
+    { successMessage: `Removed ${removable} of "${prod.name}" back to Warehouse Stock!` }
+  );
+  showToast(`Returned ${removable} of ${prod.name} to Warehouse Stock.`);
+}
+
+function updateDailyTakenItem(productIdOrName, val, actualSold = 0) {
+  const prod = state.products.find(p => p.id === productIdOrName || normalizeProductName(p.name) === normalizeProductName(productIdOrName));
+  if (prod) {
+    adjustDailyGoodQty(prod.id, val);
+  }
+}
+
+function saveDailyGoodsSheet() {
   const today = new Date().toDateString();
   const todaySales = state.sales.filter(s => new Date(s.date).toDateString() === today);
   const soldMap = {};
@@ -1181,32 +1552,327 @@ function saveDailyLoadSheet() {
   });
 
   saveToStorage();
-  syncWithGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken }, { successMessage: 'Daily load saved & synced to Google Sheet!' });
-  showToast('Daily load saved locally — syncing with Google Sheet...');
+  syncWithGoogleSheet({ action: 'SET_DAILY_GOODS', items: state.dailyTaken }, { successMessage: 'Daily Goods saved & synced to Google Sheet!' });
+  showToast('Daily Goods saved locally — syncing with Google Sheet...');
 }
 
-function resetDailyLoad() {
-  if (confirm('Reset all Morning Taken quantities to 0 for tomorrow?')) {
-    state.dailyTaken.forEach(d => {
-      d.taken = 0;
-      d.sales = 0;
-      d.return = 0;
-      d.salesPrice = 0;
+function saveDailyLoadSheet() {
+  saveDailyGoodsSheet();
+}
+
+function openClearDailyGoodsDialog() {
+  let dialog = document.getElementById('clear-daily-goods-dialog');
+  if (!dialog) {
+    dialog = document.createElement('dialog');
+    dialog.id = 'clear-daily-goods-dialog';
+    dialog.setAttribute('closedby', 'any');
+    dialog.setAttribute('aria-labelledby', 'clear-dg-dialog-title');
+    document.body.appendChild(dialog);
+  }
+
+  const activeItems = state.dailyTaken.filter(d => (Number(d.taken) || 0) > 0 || (Number(d.sales) || 0) > 0);
+  const totalTaken = activeItems.reduce((a, d) => a + (Number(d.taken) || 0), 0);
+  const totalUnsold = activeItems.reduce((a, d) => a + Math.max(0, (Number(d.taken) || 0) - (Number(d.sales) || 0)), 0);
+  const cartCount = (state.cart || []).length;
+
+  dialog.innerHTML = `
+    <div class="bg-white rounded-2xl p-6 shadow-2xl border border-slate-200 space-y-4 text-slate-900">
+      <div class="flex items-start justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="p-2 bg-amber-50 text-amber-600 rounded-xl border border-amber-200">
+            <i data-lucide="alert-triangle" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h1 id="clear-dg-dialog-title" class="text-base font-bold text-slate-900">Clear All Daily Taken &amp; Make Fresh?</h1>
+            <p class="text-xs text-slate-500">Would you like to clear it and start a fresh Daily Goods list?</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeClearDailyGoodsDialog()" aria-label="Close dialog" class="text-slate-400 hover:text-slate-600 p-1 rounded-lg">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 text-xs text-slate-700 space-y-1.5">
+        <p class="font-semibold text-amber-900">Warning: This will clear all Taken items and make the Daily Goods list fresh.</p>
+        <ul class="list-disc pl-4 space-y-1 text-slate-600">
+          <li><strong>${activeItems.length} product(s)</strong> (${totalTaken} Taken units) will be reset to <strong>0 Taken / 0 Sales / 0 Return</strong>.</li>
+          <li><strong>${totalUnsold} unsold unit(s)</strong> will be returned back to Warehouse Stock automatically.</li>
+          ${cartCount > 0 ? `<li class="text-rose-700 font-medium">${cartCount} pending item(s) in Route POS cart will be cleared.</li>` : ''}
+        </ul>
+      </div>
+
+      <form method="dialog" class="flex flex-col-reverse sm:flex-row gap-2 pt-1">
+        <button type="submit" value="cancel" autofocus class="flex-1 py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl text-xs transition">
+          Cancel
+        </button>
+        <button type="submit" value="confirm" class="flex-1 py-2.5 px-4 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl text-xs shadow transition inline-flex items-center justify-center gap-1.5">
+          <i data-lucide="trash-2" class="w-4 h-4"></i>
+          <span>Yes, Clear &amp; Make Fresh</span>
+        </button>
+      </form>
+    </div>
+  `;
+
+  if (!dialog.dataset.boundClose) {
+    dialog.addEventListener('close', () => {
+      const choice = dialog.returnValue;
+      dialog.returnValue = '';
+      if (choice === 'confirm') {
+        performClearDailyGoods();
+      }
     });
-    saveToStorage();
-    renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
-    showToast('Daily load reset for new day.');
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const outside = (ev) => {
+        const r = dialog.getBoundingClientRect();
+        return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+      };
+      dialog.addEventListener('pointerdown', (ev) => { pressedOutside = outside(ev); });
+      dialog.addEventListener('pointerup', (ev) => { if (pressedOutside && outside(ev)) dialog.close('backdrop'); });
+    }
+    dialog.dataset.boundClose = 'true';
+  }
+
+  if (window.lucide) window.lucide.createIcons();
+  dialog.showModal();
+}
+
+function closeClearDailyGoodsDialog() {
+  const dialog = document.getElementById('clear-daily-goods-dialog');
+  if (dialog && dialog.open) {
+    dialog.close('cancel');
   }
 }
 
-function filterDailyLoadTable(val) {
-  const query = val.toLowerCase().trim();
+function performClearDailyGoods() {
+  state.dailyTaken.forEach(d => {
+    const unsold = Math.max(0, (Number(d.taken) || 0) - (Number(d.sales) || 0));
+    if (unsold > 0) {
+      const prod = state.products.find(p => normalizeProductName(p.name) === normalizeProductName(d.productName));
+      if (prod) {
+        prod.stock = (Number(prod.stock) || 0) + unsold;
+      }
+    }
+    d.taken = 0;
+    d.sales = 0;
+    d.return = 0;
+    d.salesPrice = 0;
+  });
+
+  state.cart = [];
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  syncWithGoogleSheet(
+    { action: 'RESET_DAILY_GOODS' },
+    { successMessage: 'All Daily Taken cleared & unsold stock returned to Warehouse Stock!' }
+  );
+  showToast('Daily Goods cleared & made fresh! Unsold stock returned to Warehouse.');
+}
+
+function resetDailyGoods() {
+  if (!confirm('Would you like to clear all Taken daily goods, return unsold stock to Warehouse, and make it fresh?')) {
+    return;
+  }
+  performClearDailyGoods();
+}
+
+function resetDailyLoad() {
+  resetDailyGoods();
+}
+
+function setDailyGoodsCategory(cat) {
+  state.dailyGoodsCategory = cat || 'All';
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function filterDailyGoodsCatalog(val) {
+  state.dailyGoodsQuery = val || '';
+  const query = state.dailyGoodsQuery.toLowerCase().trim();
   const rows = document.querySelectorAll('#daily-load-table tbody tr');
   rows.forEach(r => {
     const brand = r.getAttribute('data-brand') || '';
     r.style.display = brand.includes(query) ? '' : 'none';
   });
+}
+
+function filterDailyLoadTable(val) {
+  filterDailyGoodsCatalog(val);
+}
+
+// -------------------------------------------------------------
+// 3B. EXPANDED 11-COLUMN SALES LOG VIEW (#sales-log)
+// -------------------------------------------------------------
+function buildSalesLogRowsFromLocalSales() {
+  const rows = [];
+  state.sales.forEach(sale => {
+    const dateStr = new Date(sale.date).toLocaleString();
+    const items = (sale.items && sale.items.length) ? sale.items : [{ name: '—', qty: 0, rate: 0 }];
+    const prevBal = Number(sale.previousBalance) || 0;
+    items.forEach((it, idx) => {
+      const qty = Number(it.qty) || 0;
+      const rate = Number(it.rate) || 0;
+      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
+      const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
+      const lineTotal = Number((qty * rate).toFixed(2)) + (idx === 0 ? prevBal : 0);
+      rows.push({
+        date: dateStr,
+        id: sale.id,
+        shopName: sale.shopName,
+        area: sale.area || 'Tollgate',
+        productName: it.name,
+        qty: qty,
+        remainingStock: remStock,
+        total: lineTotal,
+        amountPaid: idx === 0 ? (Number(sale.amountPaid) || 0) : 0,
+        balance: idx === 0 ? (Number(sale.remainingBalance) || 0) : 0,
+        cashType: sale.paymentMode || 'Cash'
+      });
+    });
+  });
+  return rows;
+}
+
+function getConsolidatedSalesLogRows() {
+  if (state.salesLog && state.salesLog.length > 0) {
+    return state.salesLog.slice().reverse();
+  }
+  return buildSalesLogRowsFromLocalSales().slice().reverse();
+}
+
+function renderSalesLogView() {
+  const allRows = getConsolidatedSalesLogRows();
+  const route = state.salesLogRoute || 'All';
+  const query = (state.salesLogQuery || '').toLowerCase().trim();
+
+  const filteredRows = allRows.filter(r => {
+    const matchRoute = route === 'All' || r.area === route;
+    const matchQuery = !query ||
+      String(r.shopName || '').toLowerCase().includes(query) ||
+      String(r.id || '').toLowerCase().includes(query) ||
+      String(r.productName || '').toLowerCase().includes(query) ||
+      String(r.cashType || '').toLowerCase().includes(query);
+    return matchRoute && matchQuery;
+  });
+
+  const totalQty = filteredRows.reduce((a, r) => a + (Number(r.qty) || 0), 0);
+  const totalAmount = filteredRows.reduce((a, r) => a + (Number(r.total) || 0), 0);
+  const totalPaid = filteredRows.reduce((a, r) => a + (Number(r.amountPaid) || 0), 0);
+  const totalBalance = filteredRows.reduce((a, r) => a + (Number(r.balance) || 0), 0);
+
+  return `
+    <div class="space-y-6">
+      <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+        <div>
+          <h1 class="text-2xl font-bold text-slate-900">Sales Log (Detailed 11-Column Register)</h1>
+          <p class="text-sm text-slate-500">Complete product-level breakdown synced with the Google Sheet <code>SALES LOG</code>.</p>
+        </div>
+        <button type="button" onclick="exportSalesCSV()" class="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+          <i data-lucide="download" class="w-4 h-4"></i>
+          <span>Export 11-Col CSV</span>
+        </button>
+      </div>
+
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Log Entries</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Qty Purchased</div>
+          <div class="text-xl font-bold text-blue-600 mt-1">${totalQty} Units</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total / Paid</div>
+          <div class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total Balance</div>
+          <div class="text-xl font-bold text-amber-600 mt-1">₹${formatCurrency(totalBalance)}</div>
+        </div>
+      </div>
+
+      <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
+        <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
+          ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
+            <button type="button" onclick="setSalesLogRoute('${r}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${route === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+              ${r}
+            </button>
+          `).join('')}
+        </div>
+        <div class="relative w-full md:w-80">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
+          <input type="text" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, ID, product, cash type..." aria-label="Search sales log" class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+      </div>
+
+      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        ${filteredRows.length === 0 ? `
+          <div class="text-center py-10 px-4 text-slate-500 text-xs">
+            <p class="font-semibold text-slate-700 text-sm">No matching Sales Log entries yet.</p>
+            <p class="mt-1">Complete a delivery bill in Route POS to record detailed product sales.</p>
+          </div>
+        ` : `
+          <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
+            <table id="sales-log-table">
+              <caption class="visually-hidden">Detailed 11-column Sales Log</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Date</th>
+                  <th scope="col">ID</th>
+                  <th scope="col">Shop</th>
+                  <th scope="col">Area</th>
+                  <th scope="col">Product Name</th>
+                  <th scope="col">Quantity Purchased</th>
+                  <th scope="col">Remaining in Stock</th>
+                  <th scope="col">Total (₹)</th>
+                  <th scope="col">Amount Paid (₹)</th>
+                  <th scope="col">Balance (₹)</th>
+                  <th scope="col">Cash Type</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filteredRows.map(r => `
+                  <tr>
+                    <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
+                    <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
+                    <th scope="row" class="font-bold text-slate-900">${escapeHtml(r.shopName)}</th>
+                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
+                    <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
+                    <td class="font-bold text-blue-600">${r.qty}</td>
+                    <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : r.remainingStock}</td>
+                    <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
+                    <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
+                    <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
+                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+}
+
+function setSalesLogRoute(route) {
+  state.salesLogRoute = route || 'All';
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function filterSalesLog(val) {
+  state.salesLogQuery = val || '';
+  renderCurrentTab();
+  const input = document.querySelector('#main-content input[aria-label="Search sales log"]');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  if (window.lucide) window.lucide.createIcons();
 }
 
 // -------------------------------------------------------------
@@ -1217,10 +1883,10 @@ function renderProductsView() {
     <div class="space-y-6">
       <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">Products & Pricing Catalog</h1>
-          <p class="text-sm text-slate-500">Manage ${state.products.length} beverages, FMCG brands, wholesale prices and stock inventory.</p>
+          <h1 class="text-2xl font-bold text-slate-900">Products &amp; Warehouse Inventory</h1>
+          <p class="text-sm text-slate-500">Manage ${state.products.length} beverages, FMCG brands, wholesale prices and warehouse stock.</p>
         </div>
-        <button onclick="openAddProductModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+        <button type="button" onclick="openAddProductModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
           <i data-lucide="plus-circle" class="w-4 h-4"></i>
           <span>Add New Product</span>
         </button>
@@ -1267,12 +1933,12 @@ function renderProductsView() {
                   <td class="text-slate-500 text-xs">${p.unit || 'pkt'}</td>
                   <td>
                     <span class="font-semibold ${(Number(p.stock) || 0) < 15 ? 'text-amber-600' : 'text-slate-700'}">
-                      ${p.stock || 50}
+                      ${p.stock !== undefined ? p.stock : 50}
                     </span>
                   </td>
                   <td>
-                    <button onclick="openEditPriceModal('${p.id}')" class="px-2.5 py-1 text-xs font-semibold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg transition">
-                      Edit Rate
+                    <button type="button" onclick="openEditPriceModal('${p.id}')" class="px-2.5 py-1 text-xs font-semibold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg transition">
+                      Edit Rate / Stock
                     </button>
                   </td>
                 </tr>
@@ -1621,6 +2287,32 @@ function completeSale(actionType) {
     return;
   }
 
+  // Validate cart items against buyable Daily Goods before recording sale
+  const buyableMap = new Map(
+    getBuyableDailyProducts().map(p => [normalizeProductName(p.name), p])
+  );
+  const requestedQtyByNorm = {};
+  for (const item of state.cart) {
+    const norm = normalizeProductName(item.name);
+    requestedQtyByNorm[norm] = (requestedQtyByNorm[norm] || 0) + (Number(item.qty) || 0);
+  }
+  for (const item of state.cart) {
+    const norm = normalizeProductName(item.name);
+    const dailyProd = buyableMap.get(norm);
+    if (!dailyProd || dailyProd.takenQty <= 0) {
+      alert(`"${item.name}" is not marked as Taken in Daily Goods today and cannot be billed.`);
+      renderCurrentTab();
+      if (window.lucide) window.lucide.createIcons();
+      return;
+    }
+    if (requestedQtyByNorm[norm] > dailyProd.remainingBeforeCart) {
+      alert(`Insufficient Daily Goods remaining for "${item.name}". Available to sell: ${dailyProd.remainingBeforeCart}, requested: ${requestedQtyByNorm[norm]}.`);
+      renderCurrentTab();
+      if (window.lucide) window.lucide.createIcons();
+      return;
+    }
+  }
+
   const shop = state.shops.find(s => s.id === state.currentShopId);
   const cartSubtotal = state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0);
   const prevBal = shop ? (Number(shop.previousBalance) || 0) : 0;
@@ -1661,12 +2353,8 @@ function completeSale(actionType) {
     shop.totalPaid = (Number(shop.totalPaid) || 0) + amountPaid;
   }
 
-  // Update product warehouse stock & daily taken
+  // Update daily taken (Warehouse Stock was already deducted when items moved to Daily Goods)
   state.cart.forEach(item => {
-    const prod = state.products.find(p => p.id === item.productId);
-    if (prod) {
-      prod.stock = Math.max(0, (Number(prod.stock) || 50) - item.qty);
-    }
     const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(item.name));
     if (dt) {
       dt.sales = (Number(dt.sales) || 0) + item.qty;
@@ -1675,13 +2363,40 @@ function completeSale(actionType) {
     }
   });
 
+  // Append 11-column item rows into local Sales Log
+  if (!Array.isArray(state.salesLog)) state.salesLog = [];
+  const saleDateStr = new Date(saleRecord.date).toLocaleString();
+  saleRecord.items.forEach((it, idx) => {
+    const qty = Number(it.qty) || 0;
+    const rate = Number(it.rate) || 0;
+    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
+    const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
+    const lineTotal = Number((qty * rate).toFixed(2)) + (idx === 0 ? prevBal : 0);
+    state.salesLog.push({
+      date: saleDateStr,
+      id: saleRecord.id,
+      shopName: saleRecord.shopName,
+      area: saleRecord.area || 'Tollgate',
+      productName: it.name,
+      qty: qty,
+      remainingStock: remStock,
+      total: lineTotal,
+      amountPaid: idx === 0 ? amountPaid : 0,
+      balance: idx === 0 ? remainingBalance : 0,
+      cashType: saleRecord.paymentMode || 'Cash'
+    });
+  });
+
   saveToStorage();
 
   // Clear cart
   state.cart = [];
 
   // Sync to Google Sheet asynchronously
-  syncWithGoogleSheet({ action: 'RECORD_SALE', sale: saleRecord });
+  syncWithGoogleSheet(
+    { action: 'RECORD_SALE', sale: saleRecord },
+    { successMessage: `Bill ${saleRecord.id} synced to Sales Log & Daily Taken!` }
+  );
 
   showToast(`Bill ${saleRecord.id} generated successfully!`);
 
@@ -1946,7 +2661,7 @@ function handleAddProductSubmit(e) {
     renderCurrentTab();
     if (window.lucide) window.lucide.createIcons();
     syncWithGoogleSheet(
-      { action: 'UPDATE_PRODUCT_PRICE', productId: existingProd.id, name: existingProd.name, rate: rate, category: category },
+      { action: 'UPDATE_PRODUCT_PRICE', productId: existingProd.id, name: existingProd.name, rate: rate, category: category, stock: stock },
       { successMessage: `Product "${existingProd.name}" price updated in Google Sheet (₹${rate})!` }
     );
     showToast(`Product "${existingProd.name}" updated to ₹${rate} locally — syncing to sheet...`);
@@ -2004,7 +2719,7 @@ function openEditPriceModal(productId) {
 
         <h2 id="edit-price-modal-title" class="text-base font-bold text-slate-900 flex items-center gap-2">
           <i data-lucide="edit-3" class="w-5 h-5 text-blue-600"></i>
-          <span>Update Wholesale Rate</span>
+          <span>Update Rate &amp; Warehouse Stock</span>
         </h2>
 
         <div>
@@ -2018,9 +2733,14 @@ function openEditPriceModal(productId) {
             <input type="number" step="any" min="0" inputmode="decimal" id="edit-prod-rate" name="rate" value="${prod.rate}" required autofocus class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
+          <div>
+            <label for="edit-prod-stock" class="block font-semibold text-slate-700 mb-1">Warehouse Stock *</label>
+            <input type="number" step="1" min="0" inputmode="numeric" id="edit-prod-stock" name="stock" value="${prod.stock !== undefined ? prod.stock : 50}" required class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
           <div class="pt-3 flex gap-2">
             <button type="button" onclick="closeModal()" class="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition">Cancel</button>
-            <button type="submit" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow transition">Update Rate</button>
+            <button type="submit" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow transition">Save Changes</button>
           </div>
         </form>
       </div>
@@ -2041,7 +2761,16 @@ function handleEditPriceSubmit(e, productId) {
     return;
   }
 
+  const rawStockEl = document.getElementById('edit-prod-stock');
+  const rawStock = rawStockEl ? rawStockEl.value : String(prod.stock !== undefined ? prod.stock : 50);
+  const newStock = Number(rawStock);
+  if (rawStock === '' || !Number.isFinite(newStock) || newStock < 0) {
+    alert('Please enter a valid non-negative warehouse stock quantity.');
+    return;
+  }
+
   prod.rate = newRate;
+  prod.stock = Math.round(newStock);
 
   // Update in dailyTaken as well
   const normName = normalizeProductName(prod.name);
@@ -2072,10 +2801,10 @@ function handleEditPriceSubmit(e, productId) {
   renderCurrentTab();
   if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
-    { action: 'UPDATE_PRODUCT_PRICE', productId: prod.id, name: prod.name, rate: newRate, category: prod.category },
-    { successMessage: `Rate for "${prod.name}" updated to ₹${newRate} in Google Sheet!` }
+    { action: 'UPDATE_PRODUCT_PRICE', productId: prod.id, name: prod.name, rate: newRate, category: prod.category, stock: prod.stock },
+    { successMessage: `Rate (₹${newRate}) & stock (${prod.stock}) for "${prod.name}" updated in Google Sheet!` }
   );
-  showToast(`Rate for "${prod.name}" updated to ₹${newRate} locally — syncing to sheet...`);
+  showToast(`Updated "${prod.name}" to ₹${newRate} & ${prod.stock} warehouse stock — syncing...`);
 }
 
 function openAddShopModal() {
@@ -2458,6 +3187,7 @@ function enqueueSyncPayload(payload, options = {}) {
     if (queuedAdd) {
       queuedAdd.payload.product.rate = payload.rate;
       if (payload.category) queuedAdd.payload.product.category = payload.category;
+      if (payload.stock !== undefined) queuedAdd.payload.product.stock = payload.stock;
       queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
       saveToStorage();
       return;
@@ -2465,8 +3195,33 @@ function enqueueSyncPayload(payload, options = {}) {
     state.pendingSyncQueue = state.pendingSyncQueue.filter(
       q => !(q.payload.action === 'UPDATE_PRODUCT_PRICE' && normalizeProductName(q.payload.name) === norm)
     );
-  } else if (payload.action === 'UPDATE_DAILY_TAKEN') {
-    state.pendingSyncQueue = state.pendingSyncQueue.filter(q => q.payload.action !== 'UPDATE_DAILY_TAKEN');
+  } else if (payload.action === 'UPDATE_PRODUCT_STOCK') {
+    const norm = normalizeProductName(payload.name);
+    const queuedAdd = state.pendingSyncQueue.find(
+      q => q.payload.action === 'ADD_PRODUCT' && normalizeProductName(q.payload.product && q.payload.product.name) === norm
+    );
+    if (queuedAdd) {
+      queuedAdd.payload.product.stock = payload.stock;
+      queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
+      saveToStorage();
+      return;
+    }
+    const queuedPrice = state.pendingSyncQueue.find(
+      q => q.payload.action === 'UPDATE_PRODUCT_PRICE' && normalizeProductName(q.payload.name) === norm
+    );
+    if (queuedPrice) {
+      queuedPrice.payload.stock = payload.stock;
+      queuedPrice.successMessage = options.successMessage || queuedPrice.successMessage;
+      saveToStorage();
+      return;
+    }
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(
+      q => !(q.payload.action === 'UPDATE_PRODUCT_STOCK' && normalizeProductName(q.payload.name) === norm)
+    );
+  } else if (payload.action === 'UPDATE_DAILY_TAKEN' || payload.action === 'SET_DAILY_GOODS') {
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(
+      q => q.payload.action !== 'UPDATE_DAILY_TAKEN' && q.payload.action !== 'SET_DAILY_GOODS'
+    );
   } else if (payload.action === 'SYNC_ALL') {
     state.pendingSyncQueue = state.pendingSyncQueue.filter(q => q.payload.action !== 'SYNC_ALL');
   }
@@ -2524,77 +3279,133 @@ async function syncDiffFallbackToSheet() {
   }
 }
 
-async function flushSyncQueue(options = {}) {
+function flushSyncQueue(options = {}) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
-  if (!url || isFlushingSyncQueue) return false;
-  if (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0) return true;
+  if (!url) return Promise.resolve(false);
+  if (activeFlushPromise) return activeFlushPromise;
+  if (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0) return Promise.resolve(true);
 
-  isFlushingSyncQueue = true;
-  state.syncStatus = 'syncing';
-  updateSyncStatusBadge();
+  activeFlushPromise = (async () => {
+    state.syncStatus = 'syncing';
+    updateSyncStatusBadge();
 
-  const remaining = [];
-  let lastErrorMsg = null;
+    const failedThisRun = [];
+    const attemptedIds = new Set();
+    let lastErrorMsg = null;
 
-  try {
-    const queueSnapshot = [...state.pendingSyncQueue];
-    for (let idx = 0; idx < queueSnapshot.length; idx++) {
-      const entry = queueSnapshot[idx];
-      try {
-        await postToGoogleSheet(entry.payload);
-        state.settings.lastSync = new Date().toISOString();
-        if (options.interactive && entry.successMessage) {
-          showToast(entry.successMessage);
-        }
-      } catch (err) {
-        if (entry.payload.action === 'SYNC_ALL' && /syncAll|Unknown action/i.test(err.message)) {
+    try {
+      while (true) {
+        const queueSnapshot = (state.pendingSyncQueue || []).filter(q => !attemptedIds.has(q.id));
+        if (queueSnapshot.length === 0) break;
+
+        for (let idx = 0; idx < queueSnapshot.length; idx++) {
+          const entry = queueSnapshot[idx];
+          attemptedIds.add(entry.id);
           try {
-            await syncDiffFallbackToSheet();
-            state.settings.lastSync = new Date().toISOString();
-            if (options.interactive) {
-              showToast('Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.');
+            const res = await postToGoogleSheet(entry.payload);
+            // Fallback for older Code.gs where RECORD_SALE didn't update DAILY TAKEN cells
+            if (entry.payload.action === 'RECORD_SALE' && (!res || !Array.isArray(res.dailyTaken))) {
+              try {
+                await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
+              } catch (dtErr) {
+                console.warn('Legacy Daily Taken follow-up notice:', dtErr);
+              }
             }
-            continue;
-          } catch (fallbackErr) {
-            lastErrorMsg = fallbackErr.message || 'Fallback sync failed';
-            remaining.push(entry);
-            continue;
+            if (res && Array.isArray(res.salesLog) && idx === queueSnapshot.length - 1) {
+              state.salesLog = res.salesLog;
+            }
+            state.settings.lastSync = new Date().toISOString();
+            if (options.interactive && entry.successMessage) {
+              showToast(entry.successMessage);
+            }
+          } catch (err) {
+            if (entry.payload.action === 'SYNC_ALL' && /syncAll|Unknown action/i.test(err.message)) {
+              try {
+                await syncDiffFallbackToSheet();
+                state.settings.lastSync = new Date().toISOString();
+                if (options.interactive) {
+                  showToast('Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.');
+                }
+                continue;
+              } catch (fallbackErr) {
+                lastErrorMsg = fallbackErr.message || 'Fallback sync failed';
+                failedThisRun.push(entry);
+                continue;
+              }
+            }
+            if (['ADD_DAILY_GOOD', 'REMOVE_DAILY_GOOD', 'SET_DAILY_GOODS', 'RESET_DAILY_GOODS'].includes(entry.payload.action) && /Unknown action/i.test(err.message)) {
+              try {
+                await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
+                state.settings.lastSync = new Date().toISOString();
+                if (options.interactive) {
+                  showToast('Synced Daily Goods via fallback. Re-deploy Code.gs v3 for Warehouse Stock sync.');
+                }
+                continue;
+              } catch (fallbackErr) {
+                lastErrorMsg = fallbackErr.message || 'Daily Goods fallback sync failed';
+                failedThisRun.push(entry);
+                continue;
+              }
+            }
+            if (entry.payload.action === 'UPDATE_PRODUCT_STOCK' && /Unknown action/i.test(err.message)) {
+              const prod = state.products.find(p => normalizeProductName(p.name) === normalizeProductName(entry.payload.name));
+              if (prod) {
+                try {
+                  await postToGoogleSheet({
+                    action: 'UPDATE_PRODUCT_PRICE',
+                    productId: prod.id,
+                    name: prod.name,
+                    rate: prod.rate,
+                    category: prod.category,
+                    stock: entry.payload.stock
+                  });
+                  state.settings.lastSync = new Date().toISOString();
+                  continue;
+                } catch (fallbackErr) {
+                  lastErrorMsg = fallbackErr.message || 'Stock fallback sync failed';
+                  failedThisRun.push(entry);
+                  continue;
+                }
+              }
+            }
+            console.error('Google Sheet push error:', err);
+            lastErrorMsg = err.message || 'Sync failed';
+            failedThisRun.push(entry);
           }
         }
-        console.error('Google Sheet push error:', err);
-        lastErrorMsg = err.message || 'Sync failed';
-        remaining.push(entry);
+
+        // Preserve failed items from this run plus any new items enqueued while flushing
+        const newlyAdded = (state.pendingSyncQueue || []).filter(q => !attemptedIds.has(q.id));
+        state.pendingSyncQueue = [...failedThisRun, ...newlyAdded];
+        if (newlyAdded.length === 0) break;
       }
-    }
 
-    // Preserve any new items enqueued while flushing
-    const processedIds = new Set(queueSnapshot.map(q => q.id));
-    const newlyAdded = state.pendingSyncQueue.filter(q => !processedIds.has(q.id));
-    state.pendingSyncQueue = [...remaining, ...newlyAdded];
+      if (failedThisRun.length === 0 && !lastErrorMsg) {
+        state.lastSyncError = null;
+        state.syncStatus = 'online';
+        saveToStorage();
+        updateSyncStatusBadge();
+        return true;
+      }
 
-    if (remaining.length === 0 && !lastErrorMsg) {
-      state.lastSyncError = null;
-      state.syncStatus = 'online';
+      state.lastSyncError = lastErrorMsg;
+      state.syncStatus = 'error';
       saveToStorage();
       updateSyncStatusBadge();
-      return true;
+      if (options.interactive && lastErrorMsg) {
+        showToast(`Google Sheet sync error: ${lastErrorMsg}`, true);
+      }
+      if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+      }
+      return false;
+    } finally {
+      activeFlushPromise = null;
     }
+  })();
 
-    state.lastSyncError = lastErrorMsg;
-    state.syncStatus = 'error';
-    saveToStorage();
-    updateSyncStatusBadge();
-    if (options.interactive && lastErrorMsg) {
-      showToast(`Google Sheet sync error: ${lastErrorMsg}`, true);
-    }
-    if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
-      renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
-    }
-    return false;
-  } finally {
-    isFlushingSyncQueue = false;
-  }
+  return activeFlushPromise;
 }
 
 async function saveAndTestConnection() {
@@ -2689,7 +3500,19 @@ async function retryPendingSync() {
 
 function hasPendingCatalogWrites() {
   return (state.pendingSyncQueue || []).some(q =>
-    ['ADD_PRODUCT', 'UPDATE_PRODUCT_PRICE', 'ADD_SHOP', 'UPDATE_DAILY_TAKEN', 'SYNC_ALL'].includes(q.payload && q.payload.action)
+    [
+      'ADD_PRODUCT',
+      'UPDATE_PRODUCT_PRICE',
+      'UPDATE_PRODUCT_STOCK',
+      'ADD_SHOP',
+      'ADD_DAILY_GOOD',
+      'REMOVE_DAILY_GOOD',
+      'SET_DAILY_GOODS',
+      'RESET_DAILY_GOODS',
+      'UPDATE_DAILY_TAKEN',
+      'RECORD_SALE',
+      'SYNC_ALL'
+    ].includes(q.payload && q.payload.action)
   );
 }
 
@@ -2727,6 +3550,7 @@ async function autoSyncFromSheet(silent = false) {
         if (result.products && result.products.length > 0) state.products = result.products;
         if (result.shops && result.shops.length > 0) state.shops = result.shops;
         if (result.dailyTaken && result.dailyTaken.length > 0) state.dailyTaken = result.dailyTaken;
+        if (Array.isArray(result.salesLog)) state.salesLog = result.salesLog;
       }
 
       state.syncStatus = (state.pendingSyncQueue && state.pendingSyncQueue.length > 0) ? 'error' : 'online';
@@ -2818,11 +3642,25 @@ function exportJSONBackup() {
 }
 
 function exportSalesCSV() {
-  let csv = 'Sale ID,Date,Shop Name,Route,Total (INR),Paid (INR),Balance (INR),Payment Mode\n';
-  state.sales.forEach(s => {
-    csv += `"${s.id}","${s.date}","${s.shopName.replace(/"/g, '""')}","${s.area}","${s.totalAmount}","${s.amountPaid}","${s.remainingBalance}","${s.paymentMode || 'Cash'}"\n`;
+  const csvCell = (val) => `"${String(val === undefined || val === null ? '' : val).replace(/"/g, '""')}"`;
+  const rows = getConsolidatedSalesLogRows().slice().reverse();
+  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type\n';
+  rows.forEach(r => {
+    csv += [
+      csvCell(r.date),
+      csvCell(r.id),
+      csvCell(r.shopName),
+      csvCell(r.area),
+      csvCell(r.productName),
+      csvCell(r.qty),
+      csvCell(r.remainingStock),
+      csvCell(r.total),
+      csvCell(r.amountPaid),
+      csvCell(r.balance),
+      csvCell(r.cashType || 'Cash')
+    ].join(',') + '\n';
   });
-  downloadCSV(csv, 'mohan_traders_sales.csv');
+  downloadCSV(csv, 'mohan_traders_sales_log.csv');
 }
 
 function exportShopsCSV() {
@@ -2882,6 +3720,13 @@ function setupEventListeners() {
   // ESC to close modal
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeModal();
+  });
+
+  window.addEventListener('hashchange', () => {
+    const targetTab = getTabFromHash();
+    if (targetTab && targetTab !== state.currentTab) {
+      switchTab(targetTab, { skipHashUpdate: true });
+    }
   });
 }
 
