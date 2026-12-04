@@ -21,6 +21,8 @@ const state = {
   dailyGoodsQuery: '',
   prodCategory: 'All',
   prodQuery: '',
+  shopsDueOnly: false,
+  shopSearchQuery: '',
   salesLogQuery: '',
   salesLogRoute: 'All',
   products: [],
@@ -814,15 +816,16 @@ function renderPOSView() {
           </div>
 
           ${currentShop ? `
-            <div class="p-3 bg-blue-50/70 border border-blue-200 rounded-xl flex items-center justify-between text-xs">
+            <div class="p-3 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex items-center justify-between text-xs">
               <div>
                 <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
                 <span class="text-slate-500 ml-2">(${escapeHtml(currentShop.area)})</span>
+                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-700 mt-0.5">Pending Due will be added to today's bill</span>` : ''}
               </div>
               <div class="text-right">
-                <span class="text-slate-500 block">Previous Balance:</span>
-                <span class="font-bold text-sm ${Number(currentShop.previousBalance) > 0 ? 'text-amber-600' : 'text-emerald-600'}">
-                  ₹${formatCurrency(currentShop.previousBalance)}
+                <span class="text-slate-600 block">Previous Balance Due:</span>
+                <span class="font-extrabold text-sm ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
+                  ₹${formatCurrency(shopPrevBalance)}
                 </span>
               </div>
             </div>
@@ -907,10 +910,10 @@ function renderPOSView() {
             </div>
             <div class="flex justify-between text-slate-600">
               <span>Shop Previous Due:</span>
-              <span class="font-bold text-amber-600 text-sm">₹${formatCurrency(shopPrevBalance)}</span>
+              <span class="font-bold ${shopPrevBalance > 0 ? 'text-amber-600' : 'text-slate-500'} text-sm">₹${formatCurrency(shopPrevBalance)}</span>
             </div>
             <div class="flex justify-between text-slate-900 font-extrabold text-base border-t border-slate-100 pt-2">
-              <span>Total Payable:</span>
+              <span>Total Payable (Bill + Due):</span>
               <span class="text-blue-600">₹${formatCurrency(netTotalPayable)}</span>
             </div>
           </div>
@@ -921,7 +924,7 @@ function renderPOSView() {
               <label for="pos-amount-paid" class="block text-xs font-bold text-slate-700 mb-1">Amount Paid (₹)</label>
               <div class="flex gap-2">
                 <input type="number" step="any" min="0" inputmode="decimal" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${cartSubtotal > 0 ? cartSubtotal : ''}" class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
-                <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700">Full</button>
+                <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700 whitespace-nowrap">Full (₹${formatCurrency(netTotalPayable)})</button>
               </div>
             </div>
 
@@ -944,7 +947,7 @@ function renderPOSView() {
             </div>
 
             <div class="flex justify-between items-center text-xs pt-1 border-t border-slate-200" id="pos-balance-display">
-              <span class="text-slate-600">Remaining Balance:</span>
+              <span class="text-slate-600 font-medium">New Remaining Due (Added to Shop):</span>
               <span class="font-bold text-amber-600 text-sm" id="pos-remaining-bal-text">
                 ₹${formatCurrency(Math.max(0, netTotalPayable - (cartSubtotal > 0 ? cartSubtotal : 0)))}
               </span>
@@ -1994,36 +1997,66 @@ function renderShopsView() {
   };
 
   const currentRoute = state.activeRoute;
-  const list = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
+  const routeFiltered = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
+  const dueShopsInRoute = routeFiltered.filter(s => (Number(s.previousBalance) || 0) > 0);
+  const totalRouteDue = dueShopsInRoute.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0);
+
+  const query = (state.shopSearchQuery || '').toLowerCase().trim();
+  const list = routeFiltered.filter(s => {
+    const matchDue = !state.shopsDueOnly || (Number(s.previousBalance) || 0) > 0;
+    const matchQuery = !query ||
+      String(s.name || '').toLowerCase().includes(query) ||
+      String(s.phone || '').toLowerCase().includes(query);
+    return matchDue && matchQuery;
+  });
 
   return `
     <div class="space-y-6">
       <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
           <h1 class="text-2xl font-bold text-slate-900">Customer Shops Directory (${state.shops.length} Shops)</h1>
-          <p class="text-sm text-slate-500">Tea stalls, bakeries, and coffee bars across delivery routes.</p>
+          <p class="text-sm text-slate-500">Tea stalls, bakeries, and coffee bars across delivery routes with live due balances.</p>
         </div>
-        <button onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+        <button type="button" onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
           <i data-lucide="plus-circle" class="w-4 h-4"></i>
           <span>Add New Shop</span>
         </button>
       </div>
 
+      <!-- Shops Dues Summary -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Shops (${currentRoute})</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">${routeFiltered.length}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Shops with Pending Due</div>
+          <div class="text-xl font-bold text-amber-600 mt-1">${dueShopsInRoute.length} Shops</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total Outstanding Dues</div>
+          <div class="text-xl font-bold ${totalRouteDue > 0 ? 'text-rose-600' : 'text-emerald-600'} mt-1">₹${formatCurrency(totalRouteDue)}</div>
+        </div>
+      </div>
+
       <!-- Route Tabs & Search -->
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
-        <!-- Route Tabs -->
-        <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
+        <!-- Route Tabs + Dues Filter -->
+        <div class="flex flex-wrap gap-1.5 text-xs w-full md:w-auto items-center">
           ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
-            <button onclick="setShopTabRoute('${r}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${currentRoute === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+            <button type="button" onclick="setShopTabRoute('${r}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${currentRoute === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
               ${r} (${counts[r]})
             </button>
           `).join('')}
+          <button type="button" onclick="toggleShopsDueFilter()" class="px-3 py-1.5 rounded-lg font-semibold transition ${state.shopsDueOnly ? 'bg-amber-600 text-white shadow-sm' : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'}">
+            With Due Only (${dueShopsInRoute.length})
+          </button>
         </div>
 
         <!-- Search Input -->
         <div class="relative w-full md:w-80">
           <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name or phone..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name or phone..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
         </div>
       </div>
 
@@ -2042,32 +2075,39 @@ function renderShopsView() {
               </tr>
             </thead>
             <tbody>
-              ${list.map((s, idx) => `
-                <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}">
-                  <td class="text-slate-400 text-xs">${s.slNo || idx + 1}</td>
-                  <td class="font-bold text-slate-900">${escapeHtml(s.name)}</td>
-                  <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(s.area)}</span></td>
-                  <td class="text-slate-500 text-xs">${s.phone ? escapeHtml(s.phone) : '—'}</td>
-                  <td>
-                    <span class="font-bold ${(Number(s.previousBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
-                      ₹${formatCurrency(s.previousBalance)}
-                    </span>
-                  </td>
-                  <td>
-                    <div class="flex items-center gap-1.5">
-                      <button onclick="startSaleForShop('${s.id}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
-                        Bill
-                      </button>
-                      <button onclick="openCollectPaymentModal('${s.id}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
-                        Pay Dues
-                      </button>
-                      <button onclick="openShopLedger('${s.id}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History">
-                        <i data-lucide="eye" class="w-4 h-4"></i>
-                      </button>
-                    </div>
-                  </td>
+              ${list.length === 0 ? `
+                <tr>
+                  <td colspan="6" class="text-center py-8 text-slate-400 text-xs">No matching shops found.</td>
                 </tr>
-              `).join('')}
+              ` : list.map((s, idx) => {
+                const due = Number(s.previousBalance) || 0;
+                return `
+                  <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}">
+                    <td class="text-slate-400 text-xs">${s.slNo || idx + 1}</td>
+                    <td class="font-bold text-slate-900">${escapeHtml(s.name)}</td>
+                    <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(s.area)}</span></td>
+                    <td class="text-slate-500 text-xs">${s.phone ? escapeHtml(s.phone) : '—'}</td>
+                    <td>
+                      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${due > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700'}">
+                        ${due > 0 ? `Due: ₹${formatCurrency(due)}` : '₹0.00 Cleared'}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="flex items-center gap-1.5">
+                        <button type="button" onclick="startSaleForShop('${s.id}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
+                          Bill
+                        </button>
+                        <button type="button" onclick="openCollectPaymentModal('${s.id}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
+                          Pay Dues
+                        </button>
+                        <button type="button" onclick="openShopLedger('${s.id}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History">
+                          <i data-lucide="eye" class="w-4 h-4"></i>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -2082,13 +2122,21 @@ function setShopTabRoute(route) {
   if (window.lucide) window.lucide.createIcons();
 }
 
+function toggleShopsDueFilter() {
+  state.shopsDueOnly = !state.shopsDueOnly;
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
 function filterShopsDirectory(val) {
-  const query = val.toLowerCase().trim();
-  const rows = document.querySelectorAll('#shops-directory-table tbody tr');
-  rows.forEach(r => {
-    const name = r.getAttribute('data-shop-name') || '';
-    r.style.display = name.includes(query) ? '' : 'none';
-  });
+  state.shopSearchQuery = val || '';
+  renderCurrentTab();
+  const input = document.getElementById('shops-search-input');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  if (window.lucide) window.lucide.createIcons();
 }
 
 function startSaleForShop(shopId) {
@@ -2235,6 +2283,10 @@ function renderSettingsView() {
             <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
             <span>Push All Local Data to Sheet</span>
           </button>
+          <button type="button" onclick="setupSheetHeadersInGoogleSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-purple-50 text-purple-700 font-semibold rounded-lg text-xs hover:bg-purple-100 transition">
+            <i data-lucide="columns-3" class="w-3.5 h-3.5"></i>
+            <span>Fix / Setup Sheet Column Names</span>
+          </button>
         </div>
       </div>
 
@@ -2319,13 +2371,13 @@ function completeSale(actionType) {
   }
 
   const shop = state.shops.find(s => s.id === state.currentShopId);
-  const cartSubtotal = state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0);
-  const prevBal = shop ? (Number(shop.previousBalance) || 0) : 0;
-  const netTotal = cartSubtotal + prevBal;
+  const cartSubtotal = Number(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0).toFixed(2));
+  const prevBal = shop ? Number((Number(shop.previousBalance) || 0).toFixed(2)) : 0;
+  const netTotal = Number((cartSubtotal + prevBal).toFixed(2));
 
   const paidInput = document.getElementById('pos-amount-paid');
-  const amountPaid = Number(paidInput ? paidInput.value : 0) || 0;
-  const remainingBalance = Math.max(0, netTotal - amountPaid);
+  const amountPaid = Number(Math.max(0, Number(paidInput ? paidInput.value : 0) || 0).toFixed(2));
+  const remainingBalance = Number(Math.max(0, netTotal - amountPaid).toFixed(2));
 
   const modeRadios = document.getElementsByName('pos-payment-mode');
   let paymentMode = 'Cash';
@@ -2354,8 +2406,8 @@ function completeSale(actionType) {
   // Update shop record
   if (shop) {
     shop.previousBalance = remainingBalance;
-    shop.totalPurchased = (Number(shop.totalPurchased) || 0) + cartSubtotal;
-    shop.totalPaid = (Number(shop.totalPaid) || 0) + amountPaid;
+    shop.totalPurchased = Number(((Number(shop.totalPurchased) || 0) + cartSubtotal).toFixed(2));
+    shop.totalPaid = Number(((Number(shop.totalPaid) || 0) + amountPaid).toFixed(2));
   }
 
   // Update daily taken (Warehouse Stock was already deducted when items moved to Daily Goods)
@@ -2906,35 +2958,46 @@ function openCollectPaymentModal(shopId) {
   const container = document.getElementById('modal-container');
   if (!container) return;
 
+  const currentDue = Number(shop.previousBalance) || 0;
+
   container.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
       <div class="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl relative space-y-4">
-        <button onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
         </button>
 
         <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
           <i data-lucide="wallet" class="w-5 h-5 text-emerald-600"></i>
-          <span>Collect Outstanding Payment</span>
+          <span>Collect Outstanding Dues</span>
         </h2>
 
         <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
           <div class="font-bold text-slate-900 text-sm">${escapeHtml(shop.name)}</div>
           <div class="text-slate-500">${escapeHtml(shop.area)}</div>
           <div class="mt-2 flex justify-between font-bold">
-            <span class="text-slate-600">Current Outstanding:</span>
-            <span class="text-amber-600 text-sm">₹${formatCurrency(shop.previousBalance)}</span>
+            <span class="text-slate-600">Current Outstanding Due:</span>
+            <span class="${currentDue > 0 ? 'text-amber-600' : 'text-emerald-600'} text-sm">₹${formatCurrency(currentDue)}</span>
           </div>
         </div>
 
         <form id="collect-payment-form" onsubmit="handleCollectPaymentSubmit(event, '${shop.id}')" class="space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Amount Collected (₹) *</label>
-            <input type="number" step="0.01" id="payment-amount" required placeholder="Enter amount" value="${shop.previousBalance > 0 ? shop.previousBalance : ''}" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <label for="payment-amount" class="block font-semibold text-slate-700 mb-1">Amount Collected (₹) *</label>
+            <div class="flex gap-1.5">
+              <input type="number" step="any" min="0.01" inputmode="decimal" id="payment-amount" required placeholder="Enter amount paid" value="${currentDue > 0 ? currentDue : ''}" oninput="updatePaymentDuePreview(${currentDue})" class="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              ${currentDue > 0 ? `
+                <button type="button" onclick="setPaymentQuickAmount(${currentDue}, ${currentDue})" class="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold rounded-lg text-[11px] whitespace-nowrap">Clear Full</button>
+              ` : ''}
+            </div>
+            <div id="payment-due-preview" class="mt-1.5 flex justify-between text-[11px] px-1">
+              <span class="text-slate-500">Remaining Due After Payment:</span>
+              <span id="payment-due-preview-text" class="font-bold text-emerald-600">₹0.00 (All Cleared)</span>
+            </div>
           </div>
 
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Payment Mode</label>
+            <label for="payment-mode" class="block font-semibold text-slate-700 mb-1">Payment Mode</label>
             <select id="payment-mode" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <option value="Cash">Cash</option>
               <option value="UPI">UPI / GPay</option>
@@ -2943,8 +3006,8 @@ function openCollectPaymentModal(shopId) {
           </div>
 
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Notes / Remark</label>
-            <input type="text" id="payment-notes" placeholder="e.g. Cleared past week balance" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <label for="payment-notes" class="block font-semibold text-slate-700 mb-1">Notes / Remark</label>
+            <input type="text" id="payment-notes" placeholder="e.g. Partial payment, ₹500 balance remaining" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
           <div class="pt-3 flex gap-2">
@@ -2958,17 +3021,41 @@ function openCollectPaymentModal(shopId) {
   if (window.lucide) window.lucide.createIcons();
 }
 
+function setPaymentQuickAmount(amount, currentDue) {
+  const input = document.getElementById('payment-amount');
+  if (input) {
+    input.value = amount;
+    updatePaymentDuePreview(currentDue);
+  }
+}
+
+function updatePaymentDuePreview(currentDue) {
+  const input = document.getElementById('payment-amount');
+  const preview = document.getElementById('payment-due-preview-text');
+  if (!preview) return;
+  const paid = Math.max(0, Number(input ? input.value : 0) || 0);
+  const rem = Number(Math.max(0, (Number(currentDue) || 0) - paid).toFixed(2));
+  preview.textContent = rem > 0 ? `₹${formatCurrency(rem)} Still Due` : '₹0.00 (All Cleared)';
+  preview.className = rem > 0 ? 'font-bold text-amber-600' : 'font-bold text-emerald-600';
+}
+
 function handleCollectPaymentSubmit(e, shopId) {
   e.preventDefault();
   const shop = state.shops.find(s => s.id === shopId);
   if (!shop) return;
 
-  const amount = Number(document.getElementById('payment-amount').value) || 0;
+  const amount = Number((Number(document.getElementById('payment-amount').value) || 0).toFixed(2));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    alert('Please enter a valid payment amount greater than 0.');
+    return;
+  }
+
   const mode = document.getElementById('payment-mode').value;
   const notes = document.getElementById('payment-notes').value.trim();
 
-  shop.previousBalance = Math.max(0, (Number(shop.previousBalance) || 0) - amount);
-  shop.totalPaid = (Number(shop.totalPaid) || 0) + amount;
+  const remainingDue = Number(Math.max(0, (Number(shop.previousBalance) || 0) - amount).toFixed(2));
+  shop.previousBalance = remainingDue;
+  shop.totalPaid = Number(((Number(shop.totalPaid) || 0) + amount).toFixed(2));
 
   const paymentRecord = {
     id: 'PAY-' + Date.now().toString().slice(-6),
@@ -2976,6 +3063,7 @@ function handleCollectPaymentSubmit(e, shopId) {
     shopId: shop.id,
     shopName: shop.name,
     amount: amount,
+    remainingBalance: remainingDue,
     mode: mode,
     notes: notes
   };
@@ -2987,17 +3075,20 @@ function handleCollectPaymentSubmit(e, shopId) {
   if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'RECORD_PAYMENT', payment: paymentRecord },
-    { successMessage: `Payment of ₹${amount} for "${shop.name}" synced to sheet!` }
+    { successMessage: `Payment ₹${formatCurrency(amount)} saved! Remaining due for "${shop.name}": ₹${formatCurrency(remainingDue)}` }
   );
-  showToast(`Payment of ₹${amount} recorded for ${shop.name}!`);
+  showToast(remainingDue > 0
+    ? `Collected ₹${formatCurrency(amount)} from ${shop.name}. Remaining due: ₹${formatCurrency(remainingDue)}`
+    : `Collected ₹${formatCurrency(amount)} from ${shop.name}. Dues cleared!`);
 }
 
 function openShopLedger(shopId) {
   const shop = state.shops.find(s => s.id === shopId);
   if (!shop) return;
 
-  const shopSales = state.sales.filter(s => s.shopId === shop.id);
-  const shopPayments = state.payments.filter(p => p.shopId === shop.id);
+  const normShop = normalizeProductName(shop.name);
+  const shopSales = state.sales.filter(s => s.shopId === shop.id || normalizeProductName(s.shopName) === normShop);
+  const shopPayments = state.payments.filter(p => p.shopId === shop.id || normalizeProductName(p.shopName) === normShop);
 
   const container = document.getElementById('modal-container');
   if (!container) return;
@@ -3005,7 +3096,7 @@ function openShopLedger(shopId) {
   container.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
       <div class="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
-        <button onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
         </button>
 
@@ -3028,7 +3119,7 @@ function openShopLedger(shopId) {
           </div>
           <div>
             <span class="text-[10px] text-slate-500 uppercase font-semibold">Current Due</span>
-            <div class="font-bold ${(Number(shop.previousBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'} text-sm mt-0.5">
+            <div class="font-bold ${(Number(shop.previousBalance) || 0) > 0 ? 'text-amber-600' : 'text-emerald-600'} text-sm mt-0.5">
               ₹${formatCurrency(shop.previousBalance)}
             </div>
           </div>
@@ -3037,18 +3128,43 @@ function openShopLedger(shopId) {
         <div class="space-y-2">
           <h3 class="font-bold text-slate-900 text-xs">Past Delivery Bills (${shopSales.length})</h3>
           ${shopSales.length === 0 ? `
-            <p class="text-xs text-slate-400 py-3 text-center">No bills recorded yet.</p>
+            <p class="text-xs text-slate-400 py-2 text-center">No bills recorded yet.</p>
           ` : `
-            <div class="space-y-1.5 max-h-48 overflow-y-auto">
+            <div class="space-y-1.5 max-h-40 overflow-y-auto">
               ${shopSales.slice().reverse().map(s => `
                 <div class="p-2.5 bg-slate-50 rounded-lg border border-slate-100 flex justify-between items-center text-xs">
                   <div>
-                    <span class="font-semibold text-slate-900">${s.id}</span>
-                    <span class="text-slate-500 text-[10px] block">${new Date(s.date).toLocaleDateString()}</span>
+                    <span class="font-semibold text-slate-900">${escapeHtml(s.id)}</span>
+                    <span class="text-slate-500 text-[10px] block">${new Date(s.date).toLocaleDateString()} • Items: ₹${formatCurrency(s.subtotal)}${Number(s.previousBalance) > 0 ? ` + Prev Due: ₹${formatCurrency(s.previousBalance)}` : ''}</span>
                   </div>
                   <div class="text-right">
-                    <span class="font-bold text-slate-900">₹${formatCurrency(s.totalAmount)}</span>
-                    <span class="text-emerald-600 text-[10px] block">Paid: ₹${formatCurrency(s.amountPaid)}</span>
+                    <span class="font-bold text-slate-900">Net: ₹${formatCurrency(s.totalAmount)}</span>
+                    <span class="text-[10px] block">
+                      <span class="text-emerald-600">Paid: ₹${formatCurrency(s.amountPaid)}</span>
+                      ${Number(s.remainingBalance) > 0 ? ` • <span class="text-amber-600 font-semibold">Due: ₹${formatCurrency(s.remainingBalance)}</span>` : ' • <span class="text-slate-400">Cleared</span>'}
+                    </span>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="font-bold text-slate-900 text-xs">Due Payments Collected (${shopPayments.length})</h3>
+          ${shopPayments.length === 0 ? `
+            <p class="text-xs text-slate-400 py-2 text-center">No separate due payments collected yet.</p>
+          ` : `
+            <div class="space-y-1.5 max-h-36 overflow-y-auto">
+              ${shopPayments.slice().reverse().map(p => `
+                <div class="p-2.5 bg-emerald-50/50 rounded-lg border border-emerald-100 flex justify-between items-center text-xs">
+                  <div>
+                    <span class="font-semibold text-slate-900">${escapeHtml(p.id)}</span>
+                    <span class="text-slate-500 text-[10px] block">${new Date(p.date).toLocaleDateString()} • ${escapeHtml(p.mode || 'Cash')}${p.notes ? ' • ' + escapeHtml(p.notes) : ''}</span>
+                  </div>
+                  <div class="text-right">
+                    <span class="font-bold text-emerald-700">+ Paid ₹${formatCurrency(p.amount)}</span>
+                    ${p.remainingBalance !== undefined ? `<span class="text-[10px] block ${Number(p.remainingBalance) > 0 ? 'text-amber-600' : 'text-emerald-600'}">${Number(p.remainingBalance) > 0 ? `Rem Due: ₹${formatCurrency(p.remainingBalance)}` : 'Cleared'}</span>` : ''}
                   </div>
                 </div>
               `).join('')}
@@ -3057,11 +3173,11 @@ function openShopLedger(shopId) {
         </div>
 
         <div class="pt-3 flex gap-2 border-t border-slate-100">
-          <button onclick="startSaleForShop('${shop.id}'); closeModal();" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition">
+          <button type="button" onclick="startSaleForShop('${shop.id}'); closeModal();" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition">
             Create New Bill
           </button>
-          <button onclick="openCollectPaymentModal('${shop.id}')" class="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs transition">
-            Record Payment
+          <button type="button" onclick="openCollectPaymentModal('${shop.id}')" class="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs transition">
+            Pay Dues
           </button>
         </div>
       </div>
@@ -3519,6 +3635,7 @@ function hasPendingCatalogWrites() {
       'RESET_DAILY_GOODS',
       'UPDATE_DAILY_TAKEN',
       'RECORD_SALE',
+      'RECORD_PAYMENT',
       'SYNC_ALL'
     ].includes(q.payload && q.payload.action)
   );
@@ -3646,6 +3763,29 @@ function pushAllToSheet() {
     },
     { successMessage: 'All local data synced to Google Sheet!' }
   );
+}
+
+async function setupSheetHeadersInGoogleSheet() {
+  const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
+  if (!url) {
+    showToast('Configure your Google Sheet Web App URL first.', true);
+    return;
+  }
+  showToast('Setting proper column names across all Google Sheet tabs...');
+  try {
+    const res = await postToGoogleSheet({ action: 'SETUP_HEADERS' });
+    state.settings.lastSync = new Date().toISOString();
+    state.syncStatus = 'online';
+    state.lastSyncError = null;
+    saveToStorage();
+    updateSyncStatusBadge();
+    const tabCount = Array.isArray(res.sheets) ? res.sheets.length : 5;
+    showToast(`All ${tabCount} sheet tab headers verified & updated!`);
+    await autoSyncFromSheet(true);
+  } catch (err) {
+    console.warn('SETUP_HEADERS notice:', err);
+    showToast(`Could not setup headers: ${err.message}. Re-deploy Code.gs in Apps Script first.`, true);
+  }
 }
 
 function updateSyncStatusBadge() {

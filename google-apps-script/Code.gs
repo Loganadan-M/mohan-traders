@@ -11,6 +11,10 @@
  * 6. Paste the Web app URL in the Mohana Traders Dashboard under "Google Sheet" tab
  */
 
+var PRODUCT_RATE_HEADERS = ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'];
+var DAILY_TAKEN_HEADERS = ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'];
+var SHOPS_HEADERS = ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE'];
+var PAYMENTS_LOG_HEADERS = ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode'];
 var SALES_LOG_HEADERS = [
   'Date',
   'ID',
@@ -25,6 +29,12 @@ var SALES_LOG_HEADERS = [
   'Cash Type'
 ];
 
+// Standalone helper: can be run directly in Apps Script editor to label all sheet columns
+function setupSheetHeaders() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  return ensureAllSheetHeaders_(ss, true);
+}
+
 function doGet(e) {
   var action = (e && e.parameter && e.parameter.action) ? e.parameter.action : 'GET_ALL';
   var output = {};
@@ -36,16 +46,26 @@ function doGet(e) {
       output = {
         status: 'success',
         message: 'Connected to Mohana Traders Google Sheet',
-        version: 3,
+        version: 4,
         sheetId: ss.getId(),
         sheetName: ss.getName(),
         sheetUrl: ss.getUrl(),
         timestamp: new Date().toISOString()
       };
-    } else if (action === 'GET_ALL') {
+    } else if (action === 'SETUP_HEADERS') {
+      output = ensureAllSheetHeaders_(ss, true);
+    } else if (action === 'GET_HEADERS') {
       output = {
         status: 'success',
-        version: 3,
+        version: 4,
+        sheets: getHeadersReport_(ss),
+        timestamp: new Date().toISOString()
+      };
+    } else if (action === 'GET_ALL') {
+      ensureAllSheetHeaders_(ss, false);
+      output = {
+        status: 'success',
+        version: 4,
         sheetId: ss.getId(),
         sheetName: ss.getName(),
         sheetUrl: ss.getUrl(),
@@ -103,11 +123,13 @@ function doPost(e) {
       output = {
         status: 'success',
         message: 'POST to Mohana Traders Sheet succeeded!',
-        version: 3,
+        version: 4,
         sheetId: ss.getId(),
         sheetName: ss.getName(),
         sheetUrl: ss.getUrl()
       };
+    } else if (action === 'SETUP_HEADERS') {
+      output = ensureAllSheetHeaders_(ss, true);
     } else if (action === 'ADD_PRODUCT') {
       output = addProduct(ss, data.product);
     } else if (action === 'UPDATE_PRODUCT_PRICE') {
@@ -173,12 +195,114 @@ function findTotalRow_(data) {
   return 0;
 }
 
-function ensureProductStockHeader_(sheet) {
-  if (!sheet) return;
-  var headerVal = sheet.getRange(1, 5).getValue();
-  if (headerVal === null || headerVal === undefined || String(headerVal).trim() === '') {
-    sheet.getRange(1, 5).setValue('WAREHOUSE STOCK');
+function styleHeaderRange_(range) {
+  if (!range) return;
+  if (typeof range.setFontWeight === 'function') {
+    range.setFontWeight('bold');
   }
+}
+
+function ensureRowHeaders_(sheet, expectedHeaders, forceCanonical) {
+  if (!sheet || !expectedHeaders || !expectedHeaders.length) return false;
+  var len = expectedHeaders.length;
+  var lastRow = sheet.getLastRow();
+  var headerRange = sheet.getRange(1, 1, 1, len);
+
+  if (lastRow === 0) {
+    headerRange.setValues([expectedHeaders]);
+    styleHeaderRange_(headerRange);
+    return true;
+  }
+
+  var current = headerRange.getValues()[0];
+  var nextRow = [];
+  var changed = false;
+  for (var i = 0; i < len; i++) {
+    var existing = current[i];
+    var trimmed = (existing === null || existing === undefined) ? '' : String(existing).trim();
+    if (trimmed === '' || (forceCanonical && trimmed !== expectedHeaders[i])) {
+      nextRow.push(expectedHeaders[i]);
+      changed = true;
+    } else {
+      nextRow.push(existing);
+    }
+  }
+  if (changed) {
+    headerRange.setValues([nextRow]);
+    styleHeaderRange_(headerRange);
+  }
+  return changed;
+}
+
+function ensureProductStockHeader_(sheet, forceCanonical) {
+  return ensureRowHeaders_(sheet, PRODUCT_RATE_HEADERS, forceCanonical);
+}
+
+function ensureDailyTakenHeaders_(sheet, forceCanonical) {
+  return ensureRowHeaders_(sheet, DAILY_TAKEN_HEADERS, forceCanonical);
+}
+
+function ensureShopsHeaders_(sheet, forceCanonical) {
+  return ensureRowHeaders_(sheet, SHOPS_HEADERS, forceCanonical);
+}
+
+function ensurePaymentsLogSheet_(ss, createIfMissing, forceCanonical) {
+  var paySheet = ss.getSheetByName('PAYMENTS LOG');
+  if (!paySheet) {
+    if (!createIfMissing) return null;
+    paySheet = ss.insertSheet('PAYMENTS LOG');
+  }
+  ensureRowHeaders_(paySheet, PAYMENTS_LOG_HEADERS, forceCanonical);
+  return paySheet;
+}
+
+function getHeadersReport_(ss) {
+  var report = [];
+  var sheets = (typeof ss.getSheets === 'function') ? ss.getSheets() : [];
+  for (var i = 0; i < sheets.length; i++) {
+    var sh = sheets[i];
+    var lastRow = sh.getLastRow();
+    var lastCol = Math.max(sh.getLastColumn(), 1);
+    var row1 = lastRow > 0 ? sh.getRange(1, 1, 1, lastCol).getValues()[0] : [];
+    report.push({
+      name: typeof sh.getName === 'function' ? sh.getName() : (sh._name || ''),
+      gid: typeof sh.getSheetId === 'function' ? sh.getSheetId() : null,
+      lastRow: lastRow,
+      headers: row1
+    });
+  }
+  return report;
+}
+
+function ensureAllSheetHeaders_(ss, forceCanonical) {
+  var prodSheet = ss.getSheetByName('PRODUCT RATE');
+  if (!prodSheet && forceCanonical) prodSheet = ss.insertSheet('PRODUCT RATE');
+  if (prodSheet) ensureProductStockHeader_(prodSheet, forceCanonical);
+
+  var dtSheet = ss.getSheetByName('DAILY TAKEN');
+  if (!dtSheet && forceCanonical) dtSheet = ss.insertSheet('DAILY TAKEN');
+  if (dtSheet) ensureDailyTakenHeaders_(dtSheet, forceCanonical);
+
+  var shopsSheet = ss.getSheetByName('SHOPS');
+  if (!shopsSheet && forceCanonical) shopsSheet = ss.insertSheet('SHOPS');
+  if (shopsSheet) ensureShopsHeaders_(shopsSheet, forceCanonical);
+
+  var logSheet = ss.getSheetByName('SALES LOG');
+  if (logSheet || forceCanonical) {
+    ensureSalesLogSheet_(ss);
+  }
+
+  ensurePaymentsLogSheet_(ss, !!forceCanonical, forceCanonical);
+
+  if (forceCanonical) {
+    SpreadsheetApp.flush();
+  }
+  return {
+    status: 'success',
+    version: 4,
+    message: 'All sheet column headers ensured cleanly',
+    sheets: getHeadersReport_(ss)
+  };
 }
 
 function parseStockCell_(val) {
@@ -190,6 +314,7 @@ function parseStockCell_(val) {
 function getProducts(ss) {
   var sheet = ss.getSheetByName('PRODUCT RATE');
   if (!sheet) return [];
+  ensureProductStockHeader_(sheet, false);
   var data = sheet.getDataRange().getValues();
   var products = [];
 
@@ -218,33 +343,40 @@ function getProducts(ss) {
 function getShops(ss) {
   var sheet = ss.getSheetByName('SHOPS');
   if (!sheet) return [];
+  ensureShopsHeaders_(sheet, false);
   var data = sheet.getDataRange().getValues();
   var shops = [];
+  var hasExplicitBal = {};
 
   for (var r = 1; r < data.length; r++) {
     var sl = data[r][0];
     var name = data[r][1];
     var area = data[r][2];
+    var phone = data[r].length > 3 && data[r][3] ? String(data[r][3]).trim() : '';
+    var balCell = data[r].length > 4 ? data[r][4] : '';
+    var hasBal = balCell !== '' && balCell !== null && balCell !== undefined && !isNaN(Number(balCell));
     if (name && String(name).trim() && normalizeName_(name) !== 'total') {
       var areaStr = area ? String(area).trim() : 'TOLGATE';
       var stdArea = 'Tollgate';
       if (areaStr.toUpperCase().indexOf('SAMAYA') !== -1) stdArea = 'Samayapuram';
       else if (areaStr.toUpperCase().indexOf('MANACHA') !== -1) stdArea = 'Manachanallur';
 
+      var shopIdx = shops.length;
+      if (hasBal) hasExplicitBal[shopIdx] = true;
       shops.push({
-        id: 'SHP-' + pad(shops.length + 1, 3),
-        slNo: sl || (shops.length + 1),
+        id: 'SHP-' + pad(shopIdx + 1, 3),
+        slNo: sl || (shopIdx + 1),
         name: String(name).trim(),
         area: stdArea,
-        phone: '',
-        previousBalance: 0,
+        phone: phone,
+        previousBalance: hasBal ? Math.max(0, Number(balCell)) : 0,
         totalPurchased: 0,
         totalPaid: 0
       });
     }
   }
 
-  // Check balances from TOLLGATE sheet
+  // Fallback balances from TOLLGATE sheet when SHOPS col 5 is empty
   var tgSheet = ss.getSheetByName('TOLLGATE');
   if (tgSheet) {
     var tgData = tgSheet.getDataRange().getValues();
@@ -254,7 +386,7 @@ function getShops(ss) {
       if (sName && prevBal) {
         var cleanSName = normalizeName_(sName);
         for (var i = 0; i < shops.length; i++) {
-          if (normalizeName_(shops[i].name) === cleanSName) {
+          if (!hasExplicitBal[i] && normalizeName_(shops[i].name) === cleanSName) {
             shops[i].previousBalance = Number(prevBal) || 0;
             break;
           }
@@ -269,6 +401,7 @@ function getShops(ss) {
 function getDailyTaken(ss) {
   var sheet = ss.getSheetByName('DAILY TAKEN');
   if (!sheet) return [];
+  ensureDailyTakenHeaders_(sheet, false);
   var data = sheet.getDataRange().getValues();
   var items = [];
 
@@ -613,6 +746,7 @@ function removeDailyGood(ss, productName, qty) {
 function resetDailyGoods(ss) {
   var dtSheet = ss.getSheetByName('DAILY TAKEN');
   if (!dtSheet) throw new Error('DAILY TAKEN sheet not found');
+  ensureDailyTakenHeaders_(dtSheet, false);
   var prodSheet = ss.getSheetByName('PRODUCT RATE');
   if (prodSheet) ensureProductStockHeader_(prodSheet);
 
@@ -646,6 +780,7 @@ function resetDailyGoods(ss) {
 function addShop(ss, shop) {
   var sheet = ss.getSheetByName('SHOPS');
   if (!sheet) throw new Error('Sheet SHOPS not found');
+  ensureShopsHeaders_(sheet, false);
 
   var name = String((shop && shop.name) || '').trim();
   if (!name) throw new Error('Shop name is required');
@@ -653,6 +788,9 @@ function addShop(ss, shop) {
   var areaCode = 'TOLGATE';
   if (shop.area === 'Samayapuram') areaCode = 'SAMAYAPURAM';
   else if (shop.area === 'Manachanallur') areaCode = 'MANACHANALLUR';
+
+  var phoneStr = (shop && shop.phone) ? String(shop.phone).trim() : '';
+  var balNum = (shop && shop.previousBalance !== undefined && shop.previousBalance !== '') ? Math.max(0, Number(shop.previousBalance) || 0) : 0;
 
   var data = sheet.getDataRange().getValues();
   var targetNorm = normalizeName_(name);
@@ -664,8 +802,12 @@ function addShop(ss, shop) {
       count++;
       if (normalizeName_(existing) === targetNorm) {
         sheet.getRange(r + 1, 3).setValue(areaCode);
+        if (phoneStr) sheet.getRange(r + 1, 4).setValue(phoneStr);
+        if (shop.previousBalance !== undefined && shop.previousBalance !== '') {
+          sheet.getRange(r + 1, 5).setValue(balNum);
+        }
         SpreadsheetApp.flush();
-        return { status: 'success', message: 'Shop already existed; area updated', updated: true };
+        return { status: 'success', message: 'Shop already existed; updated', updated: true };
       }
     }
   }
@@ -676,9 +818,31 @@ function addShop(ss, shop) {
     sheet.insertRowAfter(sheet.getMaxRows());
   }
 
-  sheet.getRange(targetRow, 1, 1, 3).setValues([[count + 1, name, areaCode]]);
+  sheet.getRange(targetRow, 1, 1, 5).setValues([[count + 1, name, areaCode, phoneStr, balNum]]);
   SpreadsheetApp.flush();
   return { status: 'success', message: 'Shop added successfully' };
+}
+
+function updateShopBalanceInSheet_(ss, shopName, nextBalance, deltaPaid) {
+  var shopSheet = ss.getSheetByName('SHOPS');
+  if (!shopSheet || !shopName) return;
+  ensureShopsHeaders_(shopSheet, false);
+  var data = shopSheet.getDataRange().getValues();
+  var targetNorm = normalizeName_(shopName);
+  for (var r = 1; r < data.length; r++) {
+    var existing = data[r][1];
+    if (existing && normalizeName_(existing) === targetNorm) {
+      var val;
+      if (nextBalance !== null && nextBalance !== undefined) {
+        val = Math.max(0, Number(nextBalance) || 0);
+      } else {
+        var cur = Number(data[r].length > 4 ? data[r][4] : 0) || 0;
+        val = Math.max(0, cur - (Number(deltaPaid) || 0));
+      }
+      shopSheet.getRange(r + 1, 5).setValue(Number(val.toFixed(2)));
+      return;
+    }
+  }
 }
 
 function ensureSalesLogSheet_(ss) {
@@ -686,12 +850,14 @@ function ensureSalesLogSheet_(ss) {
   if (!logSheet) {
     logSheet = ss.insertSheet('SALES LOG');
     logSheet.appendRow(SALES_LOG_HEADERS);
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
     return logSheet;
   }
 
   var lastRow = logSheet.getLastRow();
   if (lastRow === 0) {
     logSheet.appendRow(SALES_LOG_HEADERS);
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
     return logSheet;
   }
 
@@ -726,9 +892,11 @@ function ensureSalesLogSheet_(ss) {
       }
       logSheet.clearContents();
       logSheet.getRange(1, 1, 1, 11).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
       logSheet.getRange(2, 1, migrated.length, 11).setValues(migrated);
     } else {
       logSheet.getRange(1, 1, 1, 11).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
     }
   }
   return logSheet;
@@ -865,40 +1033,53 @@ function recordSale(ss, sale) {
     }
   }
 
+  if (dtSheet) {
+    ensureDailyTakenHeaders_(dtSheet, false);
+  }
+  updateShopBalanceInSheet_(ss, sale.shopName, remainingBalance, null);
+
   SpreadsheetApp.flush();
   return {
     status: 'success',
     message: 'Sale recorded and Daily Taken updated successfully',
     saleId: sale.id,
     products: getProducts(ss),
+    shops: getShops(ss),
     dailyTaken: getDailyTaken(ss),
     salesLog: getSalesLog(ss)
   };
 }
 
 function recordPayment(ss, payment) {
-  var paySheet = ss.getSheetByName('PAYMENTS LOG');
-  if (!paySheet) {
-    paySheet = ss.insertSheet('PAYMENTS LOG');
-    paySheet.appendRow(['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode']);
-  }
+  var paySheet = ensurePaymentsLogSheet_(ss, true, false);
+  var amt = Number(payment.amount) || 0;
 
   paySheet.appendRow([
     new Date().toLocaleString(),
     payment.id || ('PAY-' + Date.now()),
     payment.shopName,
-    Number(payment.amount) || 0,
+    amt,
     payment.notes || '',
     payment.mode || 'Cash'
   ]);
 
+  var nextBal = (payment && payment.remainingBalance !== undefined && payment.remainingBalance !== '' && !isNaN(Number(payment.remainingBalance)))
+    ? Math.max(0, Number(Number(payment.remainingBalance).toFixed(2)))
+    : null;
+  updateShopBalanceInSheet_(ss, payment.shopName, nextBal, amt);
+
   SpreadsheetApp.flush();
-  return { status: 'success', message: 'Payment recorded successfully' };
+  return {
+    status: 'success',
+    message: 'Payment recorded successfully',
+    shops: getShops(ss)
+  };
 }
 
 function updateDailyTaken(ss, items, reconcileWarehouse) {
   var sheet = ss.getSheetByName('DAILY TAKEN');
   if (!sheet) throw new Error('DAILY TAKEN sheet not found');
+  ensureDailyTakenHeaders_(sheet, false);
   if (!items || !items.length) {
     return { status: 'success', message: 'No daily taken items to update' };
   }
@@ -1042,6 +1223,7 @@ function syncAll(ss, data) {
   if (data.shops && data.shops.length) {
     var shopSheet = ss.getSheetByName('SHOPS');
     if (shopSheet) {
+      ensureShopsHeaders_(shopSheet, false);
       var shopData = shopSheet.getDataRange().getValues();
       var existingShops = {};
       for (var r = 1; r < shopData.length; r++) {
