@@ -19,6 +19,8 @@ const state = {
   posSearchQuery: '',
   dailyGoodsCategory: 'All',
   dailyGoodsQuery: '',
+  prodCategory: 'All',
+  prodQuery: '',
   salesLogQuery: '',
   salesLogRoute: 'All',
   products: [],
@@ -1340,7 +1342,7 @@ function renderDailyGoodsView() {
                 const p = e.product;
                 const noStock = e.warehouseStock <= 0;
                 return `
-                  <tr data-brand="${escapeHtml(p.name.toLowerCase())}">
+                  <tr data-brand="${escapeHtml((p.name + ' ' + p.category).toLowerCase())}">
                     <td class="text-slate-400 text-xs">${idx + 1}</td>
                     <th scope="row" class="font-bold text-slate-900">${escapeHtml(p.name)}</th>
                     <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
@@ -1427,7 +1429,13 @@ function adjustDailyGoodQty(productId, rawNextTaken) {
   const prod = state.products.find(p => p.id === productId);
   if (!prod) return;
 
-  const nextTaken = Math.max(0, Number(rawNextTaken) || 0);
+  if (rawNextTaken === '' || rawNextTaken === null || rawNextTaken === undefined || !Number.isFinite(Number(rawNextTaken))) {
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    return;
+  }
+
+  const nextTaken = Math.max(0, Math.round(Number(rawNextTaken)));
   const item = ensureDailyTakenEntry(prod);
   const prevTaken = Number(item.taken) || 0;
   const soldQty = Number(item.sales) || 0;
@@ -1525,18 +1533,6 @@ function updateDailyTakenItem(productIdOrName, val, actualSold = 0) {
 }
 
 function saveDailyGoodsSheet() {
-  const today = new Date().toDateString();
-  const todaySales = state.sales.filter(s => new Date(s.date).toDateString() === today);
-  const soldMap = {};
-  todaySales.forEach(s => {
-    if (s.items) {
-      s.items.forEach(it => {
-        const key = normalizeProductName(it.name);
-        soldMap[key] = (soldMap[key] || 0) + (Number(it.qty) || 0);
-      });
-    }
-  });
-
   state.products.forEach(p => {
     const norm = normalizeProductName(p.name);
     let dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
@@ -1544,11 +1540,11 @@ function saveDailyGoodsSheet() {
       dt = { productName: p.name, rate: p.rate, taken: 0, sales: 0, return: 0, salesPrice: 0 };
       state.dailyTaken.push(dt);
     }
-    const actualSold = soldMap[norm] !== undefined ? soldMap[norm] : (Number(dt.sales) || 0);
+    const soldQty = Number(dt.sales) || 0;
     dt.rate = Number(p.rate) || 0;
-    dt.sales = actualSold;
-    dt.return = Math.max(0, (Number(dt.taken) || 0) - actualSold);
-    dt.salesPrice = actualSold * dt.rate;
+    dt.sales = soldQty;
+    dt.return = Math.max(0, (Number(dt.taken) || 0) - soldQty);
+    dt.salesPrice = soldQty * dt.rate;
   });
 
   saveToStorage();
@@ -1879,6 +1875,14 @@ function filterSalesLog(val) {
 // 4. PRODUCTS & PRICING CATALOG VIEW
 // -------------------------------------------------------------
 function renderProductsView() {
+  const prodCat = state.prodCategory || 'All';
+  const prodQuery = (state.prodQuery || '').toLowerCase().trim();
+  const visibleProducts = state.products.filter(p => {
+    const matchCat = prodCat === 'All' || p.category === prodCat;
+    const matchQ = !prodQuery || p.name.toLowerCase().includes(prodQuery) || (p.category && p.category.toLowerCase().includes(prodQuery));
+    return matchCat && matchQ;
+  });
+
   return `
     <div class="space-y-6">
       <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
@@ -1896,15 +1900,12 @@ function renderProductsView() {
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
         <div class="relative w-full md:w-80">
           <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" id="product-search-input" oninput="filterProductCatalog(this.value)" placeholder="Search product name or category..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <input type="text" id="product-search-input" value="${escapeHtml(state.prodQuery || '')}" oninput="filterProductCatalog(this.value)" placeholder="Search product name or category..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
         </div>
         <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
-          <button onclick="filterProductCatPill('All')" class="px-3 py-1.5 rounded-lg font-medium bg-slate-900 text-white" data-prod-pill="All">All</button>
-          <button onclick="filterProductCatPill('Tea')" class="px-3 py-1.5 rounded-lg font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-prod-pill="Tea">Tea</button>
-          <button onclick="filterProductCatPill('Health Drink')" class="px-3 py-1.5 rounded-lg font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-prod-pill="Health Drink">Health Drink</button>
-          <button onclick="filterProductCatPill('Milk Drink')" class="px-3 py-1.5 rounded-lg font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-prod-pill="Milk Drink">Milk Drink</button>
-          <button onclick="filterProductCatPill('Coffee')" class="px-3 py-1.5 rounded-lg font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-prod-pill="Coffee">Coffee</button>
-          <button onclick="filterProductCatPill('Other')" class="px-3 py-1.5 rounded-lg font-medium bg-slate-100 text-slate-600 hover:bg-slate-200" data-prod-pill="Other">Other</button>
+          ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(c => `
+            <button type="button" onclick="filterProductCatPill('${c}')" class="px-3 py-1.5 rounded-lg font-medium ${prodCat === c ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}" data-prod-pill="${c}">${c}</button>
+          `).join('')}
         </div>
       </div>
 
@@ -1924,9 +1925,9 @@ function renderProductsView() {
               </tr>
             </thead>
             <tbody>
-              ${state.products.map((p, idx) => `
+              ${visibleProducts.map((p, idx) => `
                 <tr data-prod-name="${escapeHtml(p.name.toLowerCase())}" data-prod-cat="${escapeHtml(p.category)}">
-                  <td class="text-slate-400 text-xs">${idx + 1}</td>
+                  <td class="text-slate-400 text-xs">${p.slNo || idx + 1}</td>
                   <td class="font-bold text-slate-900">${escapeHtml(p.name)}</td>
                   <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
                   <td class="font-extrabold text-blue-600 text-sm">₹${p.rate}</td>
@@ -1951,30 +1952,34 @@ function renderProductsView() {
   `;
 }
 
-function filterProductCatalog(query) {
-  const q = query.toLowerCase().trim();
+function applyProductCatalogDOMFilter() {
+  const q = (state.prodQuery || '').toLowerCase().trim();
+  const cat = state.prodCategory || 'All';
   const rows = document.querySelectorAll('#products-catalog-table tbody tr');
   rows.forEach(r => {
     const name = r.getAttribute('data-prod-name') || '';
-    const cat = r.getAttribute('data-prod-cat') || '';
-    r.style.display = (name.includes(q) || cat.toLowerCase().includes(q)) ? '' : 'none';
+    const c = r.getAttribute('data-prod-cat') || '';
+    const matchQ = !q || name.includes(q) || c.toLowerCase().includes(q);
+    const matchCat = cat === 'All' || c === cat;
+    r.style.display = (matchQ && matchCat) ? '' : 'none';
   });
 }
 
-function filterProductCatPill(cat) {
-  document.querySelectorAll('[data-prod-pill]').forEach(btn => {
-    if (btn.getAttribute('data-prod-pill') === cat) {
-      btn.className = 'px-3 py-1.5 rounded-lg font-medium bg-slate-900 text-white';
-    } else {
-      btn.className = 'px-3 py-1.5 rounded-lg font-medium bg-slate-100 text-slate-600 hover:bg-slate-200';
-    }
-  });
+function filterProductCatalog(query) {
+  state.prodQuery = query || '';
+  renderCurrentTab();
+  const input = document.getElementById('product-search-input');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  if (window.lucide) window.lucide.createIcons();
+}
 
-  const rows = document.querySelectorAll('#products-catalog-table tbody tr');
-  rows.forEach(r => {
-    const c = r.getAttribute('data-prod-cat') || '';
-    r.style.display = (cat === 'All' || c === cat) ? '' : 'none';
-  });
+function filterProductCatPill(cat) {
+  state.prodCategory = cat || 'All';
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
 }
 
 // -------------------------------------------------------------
@@ -2629,7 +2634,9 @@ function handleAddProductSubmit(e) {
   const rawRate = document.getElementById('new-prod-rate').value;
   const rate = Number(rawRate);
   const unit = document.getElementById('new-prod-unit').value.trim() || 'pkt';
-  const stock = Number(document.getElementById('new-prod-stock').value) || 50;
+  const rawStockEl = document.getElementById('new-prod-stock');
+  const rawStock = rawStockEl ? rawStockEl.value : '';
+  const stock = (rawStock !== '' && Number.isFinite(Number(rawStock))) ? Math.max(0, Math.round(Number(rawStock))) : 50;
 
   if (!name || rawRate === '' || !Number.isFinite(rate) || rate < 0) {
     alert('Please enter a valid product name and rate.');
@@ -2874,6 +2881,7 @@ function handleAddShopSubmit(e) {
     area: area,
     phone: phone,
     previousBalance: balance,
+    _preserveBalance: balance > 0,
     totalPurchased: 0,
     totalPaid: 0
   };
@@ -3547,8 +3555,39 @@ async function autoSyncFromSheet(silent = false) {
       if (result.sheetName) state.settings.liveSheetName = result.sheetName;
 
       if (!hasPendingCatalogWrites()) {
-        if (result.products && result.products.length > 0) state.products = result.products;
-        if (result.shops && result.shops.length > 0) state.shops = result.shops;
+        if (result.products && result.products.length > 0) {
+          const localProdMap = new Map(
+            (state.products || []).map(p => [normalizeProductName(p.name), p])
+          );
+          state.products = result.products.map(rp => {
+            const lp = localProdMap.get(normalizeProductName(rp.name));
+            return (lp && lp.unit && lp.unit !== 'pkt') ? { ...rp, unit: lp.unit } : rp;
+          });
+        }
+        if (result.shops && result.shops.length > 0) {
+          const localShopMap = new Map(
+            (state.shops || []).map(s => [normalizeProductName(s.name), s])
+          );
+          state.shops = result.shops.map(rs => {
+            const ls = localShopMap.get(normalizeProductName(rs.name));
+            if (!ls) return rs;
+            const normShop = normalizeProductName(rs.name);
+            const hasLocalLedgerActivity =
+              (Number(ls.totalPurchased) || 0) > 0 ||
+              (Number(ls.totalPaid) || 0) > 0 ||
+              (state.sales || []).some(sale => normalizeProductName(sale.shopName) === normShop) ||
+              (state.payments || []).some(pay => normalizeProductName(pay.shopName) === normShop);
+            return {
+              ...rs,
+              phone: ls.phone || rs.phone || '',
+              previousBalance: (hasLocalLedgerActivity || ls._preserveBalance)
+                ? (Number(ls.previousBalance) || 0)
+                : (Number(rs.previousBalance) || 0),
+              totalPurchased: (Number(ls.totalPurchased) || 0) || (Number(rs.totalPurchased) || 0),
+              totalPaid: (Number(ls.totalPaid) || 0) || (Number(rs.totalPaid) || 0)
+            };
+          });
+        }
         if (result.dailyTaken && result.dailyTaken.length > 0) state.dailyTaken = result.dailyTaken;
         if (Array.isArray(result.salesLog)) state.salesLog = result.salesLog;
       }
