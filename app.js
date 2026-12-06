@@ -12,6 +12,9 @@ const LEGACY_GOOGLE_SHEET_URLS = [
 ];
 const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec';
 
+const DEFAULT_SHOP_PHONE = '9092941154';
+const LEGACY_SHOP_PHONES = ['9677353982'];
+
 // Application State
 const state = {
   currentTab: 'overview',
@@ -42,7 +45,7 @@ const state = {
   settings: {
     googleSheetUrl: DEFAULT_GOOGLE_SHEET_URL,
     shopName: 'Mohana Traders',
-    phone: '9677353982',
+    phone: DEFAULT_SHOP_PHONE,
     address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
     lastSync: null,
     dailyListResetAt: null,
@@ -129,8 +132,8 @@ function initApp() {
   switchTab(state.currentTab, { skipHashUpdate: !window.location || !window.location.hash });
   updateSyncStatusBadge();
 
-  // Automatically fetch latest live data from Google Sheet on startup (after flushing pending writes)
-  autoSyncFromSheet(true);
+  // Automatically fetch latest live data from Google Sheet on startup (bypassing cache so manual Sheet edits appear right away)
+  autoSyncFromSheet(true, { forceFresh: true });
 
   // Background auto-refresh every 30 seconds for all users & devices
   setInterval(() => {
@@ -142,18 +145,18 @@ function initApp() {
   // Automatically refresh when switching back to tab or unlocking mobile screen
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-      autoSyncFromSheet(true);
+      autoSyncFromSheet(true, { forceFresh: true });
     }
   });
 
   // Sync automatically when mobile device regains network signal or window refocuses
   window.addEventListener('online', () => {
-    autoSyncFromSheet(true);
+    autoSyncFromSheet(true, { forceFresh: true });
   });
   window.addEventListener('focus', () => {
     const lastMs = state.settings && state.settings.lastSync ? Date.parse(state.settings.lastSync) : 0;
-    if (!lastMs || (Date.now() - lastMs) > 5000) {
-      autoSyncFromSheet(true);
+    if (!lastMs || (Date.now() - lastMs) > 2000) {
+      autoSyncFromSheet(true, { forceFresh: true });
     }
   });
 }
@@ -185,6 +188,10 @@ function loadFromStorage() {
     state.settings.googleSheetUrl = DEFAULT_GOOGLE_SHEET_URL;
   }
   state.settings.shopName = 'Mohana Traders';
+  const savedPhone = state.settings.phone ? String(state.settings.phone).trim() : '';
+  if (!savedPhone || LEGACY_SHOP_PHONES.includes(savedPhone)) {
+    state.settings.phone = DEFAULT_SHOP_PHONE;
+  }
 
   // Fallback to seedData if empty
   if (!state.shops || state.shops.length === 0) {
@@ -477,14 +484,31 @@ function getMergedBills(options = {}) {
     sheetGroups.push(activeGroup);
   });
 
+  const pendingSaleIds = new Set(
+    (state.pendingSyncQueue || [])
+      .filter(q => q && q.payload && q.payload.action === 'RECORD_SALE' && q.payload.sale && q.payload.sale.id)
+      .map(q => q.payload.sale.id)
+  );
+
   const merged = [];
   sheetGroups.forEach(g => {
     const queue = localQueuesById.get(g.id);
     if (queue && queue.length > 0) {
       const localMatch = queue.shift();
       consumedLocalRefs.add(localMatch);
-      merged.push(localMatch);
-      return;
+      const isPending = pendingSaleIds.has(g.id);
+      const sheetDiffers =
+        Math.abs(g.totalAmount - (Number(localMatch.totalAmount) || 0)) > 0.01 ||
+        Math.abs(g.amountPaid - (Number(localMatch.amountPaid) || 0)) > 0.01 ||
+        Math.abs(g.remainingBalance - (Number(localMatch.remainingBalance) || 0)) > 0.01 ||
+        normalizeProductName(g.shopName) !== normalizeProductName(localMatch.shopName) ||
+        normalizeAreaName(g.area) !== normalizeAreaName(localMatch.area) ||
+        String(g.cashType || 'Cash') !== String(localMatch.paymentMode || 'Cash') ||
+        (Array.isArray(localMatch.items) && g.rows.length !== localMatch.items.length);
+      if (isPending || !sheetDiffers) {
+        merged.push(localMatch);
+        return;
+      }
     }
 
     const matchedShop = resolveMatchingShop(g.shopName, g.area);
@@ -2786,7 +2810,7 @@ function viewReceipt(saleId) {
           <div class="text-center pb-2 border-b border-dashed border-slate-300">
             <h2 class="text-base font-extrabold uppercase tracking-wide">MOHANA TRADERS</h2>
             <p class="text-[10px] text-slate-600">Wholesale FMCG & Beverage Distribution</p>
-            <p class="text-[10px] text-slate-500">Tollgate / Samayapuram • Ph: 9677353982</p>
+            <p class="text-[10px] text-slate-500">Tollgate / Samayapuram • Ph: ${escapeHtml((state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE)}</p>
           </div>
 
           <div class="flex justify-between text-[11px] py-1 border-b border-dashed border-slate-300">
@@ -2912,7 +2936,7 @@ function shareViaWhatsApp(saleId) {
   text += `Amount Paid: ₹${Number(sale.amountPaid || 0).toFixed(2)} (${sale.paymentMode || 'Cash'})\n`;
   text += `*Remaining Balance: ₹${Number(sale.remainingBalance || 0).toFixed(2)}*\n`;
   text += `------------------------------------\n`;
-  text += `Thank you for your business!\nMohana Traders - Ph: 9677353982`;
+  text += `Thank you for your business!\nMohana Traders - Ph: ${(state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE}`;
 
   const encoded = encodeURIComponent(text);
   const url = `https://api.whatsapp.com/send?text=${encoded}`;
@@ -3378,6 +3402,7 @@ function handleCollectPaymentSubmit(e, shopId) {
       date: getSyncedNow().toISOString(),
       shopId: shop.id,
       shopName: shop.name,
+      area: shop.area,
       amount: amount,
       remainingBalance: remainingDue,
       mode: mode,
@@ -3795,11 +3820,40 @@ function applyRemotePayloadToState(result) {
     });
   }
 
+  const pendingSaleIds = new Set();
+  const pendingShopNames = new Set();
+  let hasPendingSyncAll = false;
+  (state.pendingSyncQueue || []).forEach(q => {
+    const p = q && q.payload;
+    if (!p) return;
+    if (p.action === 'SYNC_ALL') hasPendingSyncAll = true;
+    else if (p.action === 'RECORD_SALE' && p.sale) {
+      if (p.sale.id) pendingSaleIds.add(p.sale.id);
+      if (p.sale.shopName) pendingShopNames.add(normalizeProductName(p.sale.shopName));
+    } else if (p.action === 'RECORD_PAYMENT' && p.payment && p.payment.shopName) {
+      pendingShopNames.add(normalizeProductName(p.payment.shopName));
+    } else if (p.action === 'ADD_SHOP' && p.shop && p.shop.name) {
+      pendingShopNames.add(normalizeProductName(p.shop.name));
+    }
+  });
+
   if (Array.isArray(result.dailyTaken) && result.dailyTaken.length > 0) {
     state.dailyTaken = result.dailyTaken;
   }
   if (Array.isArray(result.salesLog)) {
     state.salesLog = result.salesLog;
+    const remoteLogIds = new Set(result.salesLog.map(r => r && r.id).filter(Boolean));
+    if (!hasPendingSyncAll && Array.isArray(state.sales)) {
+      state.sales.forEach(s => {
+        if (s && s.id && remoteLogIds.has(s.id)) s._syncedToSheet = true;
+      });
+      state.sales = state.sales.filter(s => {
+        if (!s || !s.id) return false;
+        if (pendingSaleIds.has(s.id)) return true;
+        if (s._syncedToSheet && !remoteLogIds.has(s.id)) return false;
+        return true;
+      });
+    }
   }
 
   if (Array.isArray(result.shops) && result.shops.length > 0) {
@@ -3810,17 +3864,6 @@ function applyRemotePayloadToState(result) {
       const areaKey = `${normName}||${normalizeAreaName(s.area)}`;
       if (!localShopByAreaKey.has(areaKey)) localShopByAreaKey.set(areaKey, s);
       if (!localShopByNorm.has(normName)) localShopByNorm.set(normName, s);
-    });
-
-    const pendingShopNames = new Set();
-    let hasPendingSyncAll = false;
-    (state.pendingSyncQueue || []).forEach(q => {
-      const p = q && q.payload;
-      if (!p) return;
-      if (p.action === 'SYNC_ALL') hasPendingSyncAll = true;
-      else if (p.action === 'RECORD_SALE' && p.sale && p.sale.shopName) pendingShopNames.add(normalizeProductName(p.sale.shopName));
-      else if (p.action === 'RECORD_PAYMENT' && p.payment && p.payment.shopName) pendingShopNames.add(normalizeProductName(p.payment.shopName));
-      else if (p.action === 'ADD_SHOP' && p.shop && p.shop.name) pendingShopNames.add(normalizeProductName(p.shop.name));
     });
 
     const serverSupportsShopBalances = Number(result.version) >= 4;
@@ -3841,7 +3884,7 @@ function applyRemotePayloadToState(result) {
 
       return {
         ...rs,
-        phone: rs.phone || ls.phone || '',
+        phone: (serverSupportsShopBalances && !hasPendingShopWrite) ? (rs.phone || '') : (rs.phone || ls.phone || ''),
         previousBalance: (hasPendingShopWrite || preserveLegacyOnly)
           ? (Number(ls.previousBalance) || 0)
           : (Number(rs.previousBalance) || 0),
@@ -4111,13 +4154,14 @@ function hasPendingCatalogWrites() {
   );
 }
 
-async function autoSyncFromSheet(silent = false) {
+async function autoSyncFromSheet(silent = false, options = {}) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) return;
+  const forceFresh = !silent || Boolean(options && options.forceFresh);
   if (activePullPromise) {
     await activePullPromise;
-    if (!silent) {
-      return autoSyncFromSheet(false);
+    if (forceFresh) {
+      return autoSyncFromSheet(silent, options);
     }
     return;
   }
@@ -4143,17 +4187,17 @@ async function autoSyncFromSheet(silent = false) {
       updateSyncStatusBadge();
 
       const hasDeltaBase =
-        silent &&
+        !forceFresh &&
         !!state.settings.sheetSyncVersion &&
         state.products && state.products.length > 0 &&
         state.shops && state.shops.length > 0;
       if (hasDeltaBase) backgroundPollCounter++;
-      const canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 6 !== 0);
+      const canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 2 !== 0);
 
       const sep = activeUrl.includes('?') ? '&' : '?';
       let fetchUrl = canDeltaCheck
         ? `${activeUrl}${sep}action=GET_IF_CHANGED&since=${encodeURIComponent(state.settings.sheetSyncVersion)}&_t=${Date.now()}`
-        : `${activeUrl}${sep}action=GET_ALL${!silent ? '&force=1' : ''}&_t=${Date.now()}`;
+        : `${activeUrl}${sep}action=GET_ALL&force=1&_t=${Date.now()}`;
 
       let res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
       let result = await res.json();
@@ -4185,7 +4229,7 @@ async function autoSyncFromSheet(silent = false) {
         updateNavCounts();
         updateSyncStatusBadge();
 
-        if (!isInputFocusedInMain()) {
+        if (!silent || !isInputFocusedInMain()) {
           renderCurrentTab();
           if (window.lucide) window.lucide.createIcons();
         }

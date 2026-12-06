@@ -11,8 +11,8 @@
  * 6. Paste the Web app URL in the Mohana Traders Dashboard under "Google Sheet" tab
  */
 
-var API_VERSION = 5;
-var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V5';
+var API_VERSION = 6;
+var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V6';
 var CACHE_TTL_SEC = 120;
 var PROP_SYNC_VER = 'SYNC_VERSION';
 
@@ -40,13 +40,84 @@ function getSyncVersion_() {
   return v ? String(v) : '1';
 }
 
-function bumpSyncVersion_() {
+function invalidateAllCache_() {
+  if (typeof CacheService !== 'undefined') {
+    try {
+      CacheService.getScriptCache().remove(CACHE_KEY_ALL);
+    } catch (e) {}
+  }
+}
+
+function hashString_(str, seed) {
+  var h = (seed === undefined ? 2166136261 : seed) >>> 0;
+  for (var i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = (h + (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24)) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function hashMatrix_(h, matrix, maxCol) {
+  if (!matrix || !matrix.length) return hashString_('|EMPTY', h);
+  for (var r = 0; r < matrix.length; r++) {
+    var row = matrix[r];
+    var limit = maxCol ? Math.min(row.length, maxCol) : row.length;
+    var parts = [];
+    var hasAny = false;
+    for (var c = 0; c < limit; c++) {
+      var v = row[c];
+      if (v !== '' && v !== null && v !== undefined) hasAny = true;
+      parts.push(v instanceof Date ? String(v.getTime()) : String(v === undefined || v === null ? '' : v));
+    }
+    if (hasAny) {
+      h = hashString_(r + ':' + parts.join('\t'), h);
+    }
+  }
+  return h;
+}
+
+function readAllSheetMatrices_(ss, ensureHeaders) {
+  if (ensureHeaders) {
+    ensureAllSheetHeaders_(ss, false);
+  }
+  var prodSheet = ss.getSheetByName('PRODUCT RATE');
+  var shopsSheet = ss.getSheetByName('SHOPS');
+  var dtSheet = ss.getSheetByName('DAILY TAKEN');
+  var logSheet = ss.getSheetByName('SALES LOG');
+  var tgSheet = ss.getSheetByName('TOLLGATE');
+
+  var prodData = prodSheet ? prodSheet.getDataRange().getValues() : [];
+  var shopsData = shopsSheet ? shopsSheet.getDataRange().getValues() : [];
+  var dtData = dtSheet ? dtSheet.getDataRange().getValues() : [];
+  var logData = (logSheet && logSheet.getLastRow() > 1) ? logSheet.getDataRange().getValues() : [];
+  var tgData = tgSheet ? tgSheet.getDataRange().getValues() : null;
+
+  var h = 2166136261;
+  h = hashMatrix_(h, prodData, 5);
+  h = hashMatrix_(h, shopsData, 5);
+  h = hashMatrix_(h, dtData, 7);
+  h = hashMatrix_(h, logData, 11);
+  if (tgData) h = hashMatrix_(h, tgData, 8);
+
+  return {
+    prodData: prodData,
+    shopsData: shopsData,
+    dtData: dtData,
+    logData: logData,
+    tgData: tgData,
+    hash: h.toString(36),
+    token: getSyncVersion_() + '-' + h.toString(36)
+  };
+}
+
+function bumpSyncVersion_(ss) {
   var next = String((parseInt(getSyncVersion_(), 10) || 0) + 1);
   if (typeof PropertiesService !== 'undefined') {
     PropertiesService.getScriptProperties().setProperty(PROP_SYNC_VER, next);
   }
-  if (typeof CacheService !== 'undefined') {
-    CacheService.getScriptCache().remove(CACHE_KEY_ALL);
+  invalidateAllCache_();
+  if (ss) {
+    return next + '-' + readAllSheetMatrices_(ss, false).hash;
   }
   return next;
 }
@@ -74,7 +145,7 @@ function setCachedAllPayload_(payload) {
   }
 }
 
-function buildGetAllPayload_(ss, forceSheetRead) {
+function buildGetAllPayload_(ss, forceSheetRead, preRead) {
   if (!forceSheetRead) {
     var cached = getCachedAllPayload_();
     if (cached) {
@@ -84,28 +155,69 @@ function buildGetAllPayload_(ss, forceSheetRead) {
     }
   }
   ensureAllSheetHeaders_(ss, false);
+  var matrices = preRead || readAllSheetMatrices_(ss, false);
   var payload = {
     status: 'success',
     version: API_VERSION,
-    syncVersion: getSyncVersion_(),
+    syncVersion: matrices.token,
     sheetId: ss.getId(),
     sheetName: ss.getName(),
     sheetUrl: ss.getUrl(),
-    products: getProducts(ss, true),
-    shops: getShops(ss, true),
-    dailyTaken: getDailyTaken(ss, true),
-    salesLog: getSalesLog(ss, true),
+    products: getProductsFromData_(matrices.prodData),
+    shops: getShopsFromData_(matrices.shopsData, matrices.tgData),
+    dailyTaken: getDailyTakenFromData_(matrices.dtData),
+    salesLog: getSalesLogFromData_(matrices.logData),
     timestamp: new Date().toISOString()
   };
   setCachedAllPayload_(payload);
   return payload;
 }
 
+// Safe simple trigger: refreshes cache and derived DAILY TAKEN cells when sheet is edited directly
+function onEdit(e) {
+  try {
+    invalidateAllCache_();
+    if (!e || !e.range) return;
+    var sheet = e.range.getSheet();
+    if (!sheet) return;
+    var name = sheet.getName();
+    var row = e.range.getRow();
+    var col = e.range.getColumn();
+    if (row < 2) return;
+
+    var ss = e.source || SpreadsheetApp.getActiveSpreadsheet();
+    if (name === 'DAILY TAKEN' && (col === 3 || col === 4 || col === 5)) {
+      var brand = sheet.getRange(row, 2).getValue();
+      if (!brand || normalizeName_(brand) === 'total') return;
+      var rateNum = Number(sheet.getRange(row, 3).getValue()) || 0;
+      var takenNum = Number(sheet.getRange(row, 4).getValue()) || 0;
+      var salesNum = Number(sheet.getRange(row, 5).getValue()) || 0;
+      var retCell = sheet.getRange(row, 6);
+      if (!retCell.getFormula()) {
+        retCell.setValue(Math.max(0, takenNum - salesNum));
+      }
+      var spCell = sheet.getRange(row, 7);
+      if (!spCell.getFormula()) {
+        spCell.setValue(Number((rateNum * salesNum).toFixed(4)));
+      }
+    } else if (name === 'PRODUCT RATE' && col === 3) {
+      var prodBrand = sheet.getRange(row, 2).getValue();
+      if (!prodBrand || normalizeName_(prodBrand) === 'total') return;
+      var newRate = Number(e.range.getValue());
+      if (!isNaN(newRate)) {
+        syncProductToDailyTaken_(ss, String(prodBrand).trim(), newRate, true);
+      }
+    }
+  } catch (err) {
+    // Ignore restricted trigger permission failures safely
+  }
+}
+
 // Standalone helper: can be run directly in Apps Script editor to label all sheet columns
 function setupSheetHeaders() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var res = ensureAllSheetHeaders_(ss, true);
-  res.syncVersion = bumpSyncVersion_();
+  res.syncVersion = bumpSyncVersion_(ss);
   return res;
 }
 
@@ -122,7 +234,7 @@ function doGet(e) {
         status: 'success',
         message: 'Connected to Mohana Traders Google Sheet',
         version: API_VERSION,
-        syncVersion: getSyncVersion_(),
+        syncVersion: readAllSheetMatrices_(ss, false).token,
         sheetId: ss.getId(),
         sheetName: ss.getName(),
         sheetUrl: ss.getUrl(),
@@ -130,28 +242,29 @@ function doGet(e) {
       };
     } else if (action === 'SETUP_HEADERS') {
       output = ensureAllSheetHeaders_(ss, true);
-      output.syncVersion = bumpSyncVersion_();
+      output.syncVersion = bumpSyncVersion_(ss);
     } else if (action === 'GET_HEADERS') {
       output = {
         status: 'success',
         version: API_VERSION,
-        syncVersion: getSyncVersion_(),
+        syncVersion: readAllSheetMatrices_(ss, false).token,
         sheets: getHeadersReport_(ss),
         timestamp: new Date().toISOString()
       };
     } else if (action === 'GET_IF_CHANGED') {
       var since = (e && e.parameter && e.parameter.since) ? String(e.parameter.since) : '';
-      var curVer = getSyncVersion_();
-      if (!force && since && since === curVer) {
+      var matrices = readAllSheetMatrices_(ss, false);
+      if (!force && since && since === matrices.token) {
         output = {
           status: 'success',
           version: API_VERSION,
-          syncVersion: curVer,
+          syncVersion: matrices.token,
           changed: false,
           timestamp: new Date().toISOString()
         };
       } else {
-        output = buildGetAllPayload_(ss, force);
+        invalidateAllCache_();
+        output = buildGetAllPayload_(ss, true, matrices);
         output.changed = true;
       }
     } else if (action === 'GET_ALL') {
@@ -242,7 +355,7 @@ function doPost(e) {
 
     if (action !== 'PING' && output && output.status === 'success') {
       output.version = API_VERSION;
-      output.syncVersion = bumpSyncVersion_();
+      output.syncVersion = bumpSyncVersion_(ss);
     }
   } catch (err) {
     output = { status: 'error', message: err.toString() };
@@ -429,14 +542,19 @@ function getProducts(ss, skipHeaderCheck) {
   return getProductsFromData_(sheet.getDataRange().getValues());
 }
 
-function getShops(ss, skipHeaderCheck) {
-  var sheet = ss.getSheetByName('SHOPS');
-  if (!sheet) return [];
-  if (!skipHeaderCheck) ensureShopsHeaders_(sheet, false);
-  var data = sheet.getDataRange().getValues();
+function normalizeArea_(area) {
+  var areaStr = area ? String(area).trim().toUpperCase() : 'TOLGATE';
+  if (areaStr.indexOf('SAMAYA') !== -1) return 'Samayapuram';
+  if (areaStr.indexOf('MANACHA') !== -1) return 'Manachanallur';
+  return 'Tollgate';
+}
+
+function getShopsFromData_(data, tgData) {
+  if (!data || !data.length) return [];
   var shops = [];
   var hasExplicitBal = {};
   var shopIdxByNorm = {};
+  var shopIdxByAreaNorm = {};
   var missingAnyExplicitBal = false;
 
   for (var r = 1; r < data.length; r++) {
@@ -447,16 +565,14 @@ function getShops(ss, skipHeaderCheck) {
     var balCell = data[r].length > 4 ? data[r][4] : '';
     var hasBal = balCell !== '' && balCell !== null && balCell !== undefined && !isNaN(Number(balCell));
     if (name && String(name).trim() && normalizeName_(name) !== 'total') {
-      var areaStr = area ? String(area).trim() : 'TOLGATE';
-      var stdArea = 'Tollgate';
-      if (areaStr.toUpperCase().indexOf('SAMAYA') !== -1) stdArea = 'Samayapuram';
-      else if (areaStr.toUpperCase().indexOf('MANACHA') !== -1) stdArea = 'Manachanallur';
-
+      var stdArea = normalizeArea_(area);
       var shopIdx = shops.length;
       var trimmedName = String(name).trim();
+      var normName = normalizeName_(trimmedName);
       if (hasBal) hasExplicitBal[shopIdx] = true;
       else missingAnyExplicitBal = true;
-      shopIdxByNorm[normalizeName_(trimmedName)] = shopIdx;
+      shopIdxByNorm[normName] = shopIdx;
+      shopIdxByAreaNorm[normName + '||' + stdArea] = shopIdx;
 
       shops.push({
         id: 'SHP-' + pad(shopIdx + 1, 3),
@@ -472,24 +588,32 @@ function getShops(ss, skipHeaderCheck) {
   }
 
   // Fallback balances from TOLLGATE sheet only when any SHOPS col 5 is empty
-  if (missingAnyExplicitBal) {
-    var tgSheet = ss.getSheetByName('TOLLGATE');
-    if (tgSheet) {
-      var tgData = tgSheet.getDataRange().getValues();
-      for (var t = 5; t < tgData.length; t++) {
-        var sName = tgData[t][1];
-        var prevBal = tgData[t][7]; // Col H: PREVIOUS BALANCE
-        if (sName && prevBal) {
-          var idxMatch = shopIdxByNorm[normalizeName_(sName)];
-          if (idxMatch !== undefined && !hasExplicitBal[idxMatch]) {
-            shops[idxMatch].previousBalance = Number(prevBal) || 0;
-          }
+  if (missingAnyExplicitBal && tgData) {
+    for (var t = 5; t < tgData.length; t++) {
+      var sName = tgData[t][1];
+      var prevBal = tgData[t][7]; // Col H: PREVIOUS BALANCE
+      if (sName && prevBal) {
+        var normKey = normalizeName_(sName);
+        var idxMatch = shopIdxByAreaNorm[normKey + '||Tollgate'];
+        if (idxMatch === undefined) idxMatch = shopIdxByNorm[normKey];
+        if (idxMatch !== undefined && !hasExplicitBal[idxMatch]) {
+          shops[idxMatch].previousBalance = Number(prevBal) || 0;
         }
       }
     }
   }
 
   return shops;
+}
+
+function getShops(ss, skipHeaderCheck) {
+  var sheet = ss.getSheetByName('SHOPS');
+  if (!sheet) return [];
+  if (!skipHeaderCheck) ensureShopsHeaders_(sheet, false);
+  var data = sheet.getDataRange().getValues();
+  var tgSheet = ss.getSheetByName('TOLLGATE');
+  var tgData = tgSheet ? tgSheet.getDataRange().getValues() : null;
+  return getShopsFromData_(data, tgData);
 }
 
 function getDailyTakenFromData_(data) {
@@ -1010,25 +1134,35 @@ function addShop(ss, shop) {
   return { status: 'success', message: 'Shop added successfully' };
 }
 
-function updateShopBalanceInSheet_(ss, shopName, nextBalance, deltaPaid) {
+function updateShopBalanceInSheet_(ss, shopName, nextBalance, deltaPaid, shopArea) {
   var shopSheet = ss.getSheetByName('SHOPS');
   if (!shopSheet || !shopName) return;
   ensureShopsHeaders_(shopSheet, false);
   var data = shopSheet.getDataRange().getValues();
   var targetNorm = normalizeName_(shopName);
+  var targetArea = shopArea ? normalizeArea_(shopArea) : '';
+  var matchedRowIdx = -1;
+
   for (var r = 1; r < data.length; r++) {
     var existing = data[r][1];
     if (existing && normalizeName_(existing) === targetNorm) {
-      var val;
-      if (nextBalance !== null && nextBalance !== undefined) {
-        val = Math.max(0, Number(nextBalance) || 0);
-      } else {
-        var cur = Number(data[r].length > 4 ? data[r][4] : 0) || 0;
-        val = Math.max(0, cur - (Number(deltaPaid) || 0));
+      if (matchedRowIdx === -1) matchedRowIdx = r;
+      if (targetArea && normalizeArea_(data[r][2]) === targetArea) {
+        matchedRowIdx = r;
+        break;
       }
-      shopSheet.getRange(r + 1, 5).setValue(Number(val.toFixed(2)));
-      return;
     }
+  }
+
+  if (matchedRowIdx !== -1) {
+    var val;
+    if (nextBalance !== null && nextBalance !== undefined) {
+      val = Math.max(0, Number(nextBalance) || 0);
+    } else {
+      var cur = Number(data[matchedRowIdx].length > 4 ? data[matchedRowIdx][4] : 0) || 0;
+      val = Math.max(0, cur - (Number(deltaPaid) || 0));
+    }
+    shopSheet.getRange(matchedRowIdx + 1, 5).setValue(Number(val.toFixed(2)));
   }
 }
 
@@ -1089,10 +1223,8 @@ function ensureSalesLogSheet_(ss) {
   return logSheet;
 }
 
-function getSalesLog(ss) {
-  var logSheet = ss.getSheetByName('SALES LOG');
-  if (!logSheet || logSheet.getLastRow() <= 1) return [];
-  var data = logSheet.getDataRange().getValues();
+function getSalesLogFromData_(data) {
+  if (!data || data.length <= 1) return [];
   var logs = [];
   var hdr4 = String(data[0][4] || '').trim().toLowerCase();
   var hdr10 = String(data[0][10] || '').trim().toLowerCase();
@@ -1134,6 +1266,12 @@ function getSalesLog(ss) {
     }
   }
   return logs;
+}
+
+function getSalesLog(ss) {
+  var logSheet = ss.getSheetByName('SALES LOG');
+  if (!logSheet || logSheet.getLastRow() <= 1) return [];
+  return getSalesLogFromData_(logSheet.getDataRange().getValues());
 }
 
 function recordSale(ss, sale) {
@@ -1251,7 +1389,7 @@ function recordSale(ss, sale) {
   if (dtSheet) {
     ensureDailyTakenHeaders_(dtSheet, false);
   }
-  updateShopBalanceInSheet_(ss, sale.shopName, remainingBalance, null);
+  updateShopBalanceInSheet_(ss, sale.shopName, remainingBalance, null, sale.area);
 
   SpreadsheetApp.flush();
   return {
@@ -1279,7 +1417,7 @@ function recordPayment(ss, payment) {
   var nextBal = (payment && payment.remainingBalance !== undefined && payment.remainingBalance !== '' && !isNaN(Number(payment.remainingBalance)))
     ? Math.max(0, Number(Number(payment.remainingBalance).toFixed(2)))
     : null;
-  updateShopBalanceInSheet_(ss, payment.shopName, nextBal, amt);
+  updateShopBalanceInSheet_(ss, payment.shopName, nextBal, amt, payment.area);
 
   SpreadsheetApp.flush();
   return {
