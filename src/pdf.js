@@ -16,6 +16,10 @@ function buildReceiptViewModel(sale) {
   const receiptShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
   const receiptLandmark = sale.landmark || (receiptShop && receiptShop.landmark) || '';
   const receiptShopKey = normalizeShopKey(sale.shopKey) || (receiptShop && normalizeShopKey(receiptShop.shopKey)) || '';
+  const dupSet = typeof getShopDuplicateNameSet === 'function' ? getShopDuplicateNameSet(state.shops) : new Set();
+  const shopMeta = typeof formatShopDisplayMeta === 'function'
+    ? formatShopDisplayMeta({ name: sale.shopName, area: sale.area, landmark: receiptLandmark, shopKey: receiptShopKey }, dupSet)
+    : { area: String(sale.area || ''), landmark: String(receiptLandmark || ''), branchTag: '' };
   const businessName = ((state.settings && state.settings.shopName) || 'Mohana Traders').toUpperCase();
   const businessPhone = (state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE;
 
@@ -41,8 +45,10 @@ function buildReceiptViewModel(sale) {
     billId: String(sale.id || ''),
     dateLabel: receiptDateLabel,
     shopName: String(sale.shopName || ''),
-    area: String(sale.area || ''),
-    landmark: String(receiptLandmark || ''),
+    shopPhone: (receiptShop && receiptShop.phone) ? String(receiptShop.phone) : '',
+    area: shopMeta.area || String(sale.area || ''),
+    landmark: shopMeta.landmark || String(receiptLandmark || ''),
+    branchTag: shopMeta.branchTag || '',
     shopKey: String(receiptShopKey || ''),
     items,
     hasSeparateSubtotal,
@@ -170,9 +176,10 @@ function generateReceiptPdfBytes(sale) {
   pushCentered(vm.businessAddressPhone, 6.8, false, '0.39 0.45 0.55', 11);
   pushDashedRule(10);
 
-  // Customer & Bill Header matching split columns
+  // Customer & Bill Header matching split columns (no internal shopKey token exposed)
   const shopHeaderLines = wrapPdfText(`To: ${vm.shopName}`, 24);
-  const routeLine = `Route: ${vm.area}${vm.landmark ? ' - ' + vm.landmark : ''}`;
+  const locSuffix = vm.landmark || vm.branchTag || '';
+  const routeLine = `Route: ${vm.area}${locSuffix ? ' - ' + locSuffix : ''}`;
   const routeWrapped = wrapPdfText(routeLine, 26);
   const billIdStr = `Bill #: ${vm.billId}`;
   const dateStr = vm.dateLabel;
@@ -185,11 +192,6 @@ function generateReceiptPdfBytes(sale) {
     const r = metaRight[i] || '';
     const isTitleRow = i < shopHeaderLines.length;
     pushPair(l, r, 7.3, isTitleRow, isTitleRow ? '0.06 0.09 0.16' : '0.35 0.41 0.51', 9.5);
-  }
-  if (vm.shopKey) {
-    wrapPdfText(`ID: ${vm.shopKey}`, 52).forEach(line => {
-      pushPair(line, '', 6.4, false, '0.45 0.50 0.58', 8.5);
-    });
   }
   cursor += 1;
   pushDashedRule(10);
@@ -383,11 +385,11 @@ function downloadReceiptPdf(saleId) {
 }
 
 function buildReceiptShareSummaryText(vm) {
+  const locSuffix = vm.landmark || vm.branchTag || '';
   const lines = [
     `*${vm.businessName}* - Delivery Bill (${vm.billId})`,
-    `Shop: *${vm.shopName}* (${vm.area}${vm.landmark ? ' - ' + vm.landmark : ''})`
+    `Shop: *${vm.shopName}* (${vm.area}${locSuffix ? ' - ' + locSuffix : ''})`
   ];
-  if (vm.shopKey) lines.push(`Shop ID: ${vm.shopKey}`);
   lines.push(`Date: ${vm.dateLabel} | Items: ${vm.items.length}`);
   if (vm.hasSeparateSubtotal) {
     lines.push(`Items Total: Rs.${formatCurrency(vm.subtotal)}`);
@@ -408,6 +410,9 @@ function shareReceiptAsPdf(saleId) {
   const pdf = createReceiptPdfFile(sale);
   const summaryText = buildReceiptShareSummaryText(pdf.model);
   const shareTitle = `${pdf.model.businessName} Bill #${pdf.model.billId}`;
+  const waDirectUrl = typeof buildWhatsAppChatUrl === 'function'
+    ? buildWhatsAppChatUrl(pdf.model.shopPhone, summaryText)
+    : `https://api.whatsapp.com/send?text=${encodeURIComponent(summaryText)}`;
 
   // Mobile Android / iOS Web Share Level 2 attaches real PDF file cleanly inside user gesture
   const canShareFiles = Boolean(
@@ -429,7 +434,7 @@ function shareReceiptAsPdf(saleId) {
         if (err && err.name === 'AbortError') return;
         triggerBlobDownload(pdf.blob, pdf.fileName);
         if (typeof window !== 'undefined' && typeof window.open === 'function') {
-          window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(summaryText)}`, '_blank');
+          window.open(waDirectUrl, '_blank');
         }
       });
       return pdf;
@@ -438,13 +443,15 @@ function shareReceiptAsPdf(saleId) {
     }
   }
 
-  // Desktop / Fallback: download PDF immediately + open WhatsApp share composer
+  // Desktop / Fallback: download PDF immediately + open customer's direct WhatsApp chat composer
   triggerBlobDownload(pdf.blob, pdf.fileName);
   if (typeof showToast === 'function') {
-    showToast(`Saved PDF (${pdf.fileName}) — attach it in WhatsApp!`);
+    showToast(pdf.model.shopPhone
+      ? `Saved PDF (${pdf.fileName}) — attach directly in ${pdf.model.shopName}'s WhatsApp chat!`
+      : `Saved PDF (${pdf.fileName}) — attach it in WhatsApp!`);
   }
   if (typeof window !== 'undefined' && typeof window.open === 'function') {
-    window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(summaryText)}`, '_blank');
+    window.open(waDirectUrl, '_blank');
   }
   return pdf;
 }

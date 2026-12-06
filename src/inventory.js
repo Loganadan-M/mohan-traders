@@ -175,7 +175,11 @@ function renderDailyGoodsView() {
               <h2 id="warehouse-picker-heading" class="text-sm font-bold text-slate-900">Add Products from Warehouse Stock</h2>
               <p class="text-xs text-slate-500">Adding to Daily Goods deducts from Warehouse Stock automatically.</p>
             </div>
-            <input type="text" id="daily-warehouse-search" value="${escapeHtml(state.dailyGoodsQuery || '')}" oninput="filterDailyGoodsCatalog(this.value)" placeholder="Search warehouse product..." aria-label="Search warehouse product" class="bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-xs w-full sm:w-64">
+            <div class="relative w-full sm:w-64">
+              <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+              <input type="text" id="daily-warehouse-search" value="${escapeHtml(state.dailyGoodsQuery || '')}" oninput="filterDailyGoodsCatalog(this.value)" placeholder="Search warehouse product..." aria-label="Search warehouse product" class="bg-slate-50 border border-slate-200 rounded-lg pl-8 pr-8 py-1.5 text-xs w-full focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <button type="button" onclick="document.getElementById('daily-warehouse-search').value=''; filterDailyGoodsCatalog('');" aria-label="Clear warehouse search" class="absolute right-1 top-0.5 px-1.5 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
+            </div>
           </div>
           <div class="flex flex-wrap gap-1 text-xs">
             ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(c => `
@@ -605,8 +609,11 @@ function renderProductsView() {
       <!-- Product Search & Filter Bar -->
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" id="product-search-input" value="${escapeHtml(state.prodQuery || '')}" oninput="filterProductCatalog(this.value)" placeholder="Search product name or category..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          <input type="text" id="product-search-input" value="${escapeHtml(state.prodQuery || '')}" oninput="filterProductCatalog(this.value)" placeholder="Search product name or category..." class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          ${state.prodQuery ? `
+            <button type="button" onclick="filterProductCatalog('')" aria-label="Clear product catalog search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
+          ` : ''}
         </div>
         <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
           ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(c => `

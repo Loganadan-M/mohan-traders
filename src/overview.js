@@ -651,11 +651,14 @@ function renderOverviewView() {
                   </tr>
                 </thead>
                 <tbody>
-                  ${displayedBills.map(sale => `
+                  ${displayedBills.map(sale => {
+                    const bShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+                    const bLandmark = sale.landmark || (bShop && bShop.landmark) || '';
+                    return `
                     <tr>
                       <th scope="row" class="font-semibold text-slate-900">
                         <div>${escapeHtml(sale.shopName)}</div>
-                        ${sale.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(sale.shopKey)}</div>` : ''}
+                        ${bLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(bLandmark)}</div>` : ''}
                       </th>
                       <td class="text-slate-500 text-xs">${(() => {
                         const dt = parseFlexibleDate(sale.date);
@@ -679,7 +682,8 @@ function renderOverviewView() {
                         </div>
                       </td>
                     </tr>
-                  `).join('')}
+                    `;
+                  }).join('')}
                 </tbody>
               </table>
             </div>
@@ -811,8 +815,11 @@ function renderSalesLogView() {
           `).join('')}
         </div>
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, ID, product, cash type..." aria-label="Search sales log" class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          <input type="text" id="sales-log-search" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, landmark, bill #, item..." aria-label="Search sales log" class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          ${state.salesLogQuery ? `
+            <button type="button" onclick="filterSalesLog('')" aria-label="Clear sales log search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
+          ` : ''}
         </div>
       </div>
 
@@ -842,13 +849,16 @@ function renderSalesLogView() {
                 </tr>
               </thead>
               <tbody>
-                ${filteredRows.map(r => `
+                ${filteredRows.map(r => {
+                  const rShop = resolveMatchingShop(r.shopName, r.area, r.shopKey);
+                  const rLandmark = (rShop && rShop.landmark) || '';
+                  return `
                   <tr>
                     <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
                     <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
                     <th scope="row" class="font-bold text-slate-900">
                       <div>${escapeHtml(r.shopName)}</div>
-                      ${r.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(r.shopKey)}</div>` : ''}
+                      ${rLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(rLandmark)}</div>` : ''}
                     </th>
                     <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
                     <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
@@ -859,7 +869,8 @@ function renderSalesLogView() {
                     <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
                     <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
                   </tr>
-                `).join('')}
+                  `;
+                }).join('')}
               </tbody>
             </table>
           </div>

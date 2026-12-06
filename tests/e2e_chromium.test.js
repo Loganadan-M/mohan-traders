@@ -782,6 +782,77 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`state.settings.sharedSessionEnabled`), false);
     passLog('E2E-20', 'Atomic Session Flush to Google Sheets + Clean Return to Direct Mode');
 
+    // E2E-21: Clean UI (Hidden technical Shop IDs), Mobile Responsive Card Table, POS Shop Filter & Inline Cart Qty
+    await cdp.eval(`state.activeRoute = 'All'; switchTab('shops');`);
+    await new Promise(r => setTimeout(r, 150));
+    const shopsMobileCheck = await cdp.eval(`(() => {
+      const text = document.getElementById('main-content').innerText;
+      const thead = document.querySelector('#shops-directory-table thead');
+      return {
+        hasRawKey: text.includes('SIVA-TEA__'),
+        theadDisplay: thead ? getComputedStyle(thead).display : 'missing',
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 2
+      };
+    })()`);
+    assert.strictEqual(shopsMobileCheck.hasRawKey, false, 'Shops Directory hides raw SIVA-TEA__ key in mobile cards');
+    assert.strictEqual(shopsMobileCheck.theadDisplay, 'none', 'Shops table header collapses into stacked mobile cards at 360px');
+    assert.strictEqual(shopsMobileCheck.overflow, false, 'Shops directory has zero horizontal overflow at 360px');
+
+    await cdp.eval(`openDueRemindersModal()`);
+    await new Promise(r => setTimeout(r, 120));
+    const remCheck = await cdp.eval(`(() => {
+      const m = document.getElementById('modal-container').innerText;
+      return { hasHeader: m.includes('Free WhatsApp Due Reminders'), hasRawKey: m.includes('SIVA-TEA__') };
+    })()`);
+    assert.strictEqual(remCheck.hasHeader, true, 'Due Reminders modal renders');
+    assert.strictEqual(remCheck.hasRawKey, false, 'Due Reminders modal hides raw SIVA-TEA__ key');
+    await cdp.eval(`closeModal()`);
+
+    await cdp.eval(`switchTab('daily-goods')`);
+    await cdp.eval(`(() => {
+      const p = state.products.find(x => Number(x.stock) >= 5);
+      if (p) {
+        const inp = document.getElementById('wh-take-qty-' + p.id);
+        const btn = document.querySelector('button[onclick="addProductToDailyGoods(\\'' + p.id + '\\')"]');
+        if (inp && btn) { inp.value = '5'; btn.click(); }
+      }
+    })()`);
+    await new Promise(r => setTimeout(r, 150));
+
+    await cdp.eval(`switchTab('pos')`);
+    await new Promise(r => setTimeout(r, 150));
+    const posUiCheck = await cdp.eval(`(() => {
+      const samShop = state.shops.find(s => s.name === 'SIVA TEA' && s.area === 'Samayapuram') || state.shops.find(s => s.name === 'SIVA TEA');
+      if (samShop) onSelectPOSShop(samShop.id);
+      const buyable = getBuyableDailyProducts().find(p => p.remainingBeforeCart >= 3) || getBuyableDailyProducts()[0];
+      if (buyable) {
+        addToCart(buyable.id);
+        const qtyInput = document.querySelector('#pos-checkout-card input[type="number"][inputmode="numeric"]');
+        if (qtyInput) {
+          qtyInput.value = '3';
+          qtyInput.dispatchEvent(new Event('change'));
+        }
+      }
+      const q = (samShop && samShop.landmark) ? samShop.landmark : 'SIVA TEA';
+      filterPOSShops(q);
+      const posText = document.getElementById('main-content').innerText;
+      const sel = document.getElementById('pos-shop-select');
+      const optTexts = sel ? Array.from(sel.options).map(o => o.text) : [];
+      return {
+        hasRawKey: posText.includes('SIVA-TEA__'),
+        anyOptHasRawKey: optTexts.some(t => t.includes('SIVA-TEA__')),
+        hasSamOption: samShop ? optTexts.some(t => t.includes(samShop.name) && (!samShop.landmark || t.includes(samShop.landmark))) : true,
+        hasMobileBar: !!document.getElementById('pos-mobile-bar'),
+        cartQty: state.cart[0] ? state.cart[0].qty : 0
+      };
+    })()`);
+    assert.strictEqual(posUiCheck.hasRawKey, false, 'POS view hides raw SIVA-TEA__ key');
+    assert.strictEqual(posUiCheck.anyOptHasRawKey, false, 'POS shop dropdown options hide raw SIVA-TEA__ key');
+    assert.strictEqual(posUiCheck.hasSamOption, true, 'POS quick shop filter locates SIVA TEA branch');
+    assert.strictEqual(posUiCheck.hasMobileBar, true, 'Sticky mobile bottom summary bar renders on POS');
+    assert.strictEqual(posUiCheck.cartQty, 3, 'Inline numeric cart quantity input updates cart accurately');
+    passLog('E2E-21', 'Hidden Shop IDs across UI + 360px Shops Cards + POS Quick-Filter, Sticky Bar & Due Reminders Modal');
+
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));
     assert.strictEqual(cdp.consoleErrors.length, 0, 'Zero browser console errors: ' + cdp.consoleErrors.join('; '));
 

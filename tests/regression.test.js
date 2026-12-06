@@ -1383,7 +1383,8 @@ async function testAsync(id, description, fn) {
 
     ctx.viewReceipt('BILL-PDF-101');
     const html = ctx._elements.get('modal-container').innerHTML;
-    assert.ok(html.includes('BILL-PDF-101') && html.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'));
+    assert.ok(html.includes('BILL-PDF-101') && html.includes('SIVA TEA') && html.includes('Temple Road'));
+    assert.ok(!html.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'), 'Receipt UI must hide raw technical shopKey from end users');
     assert.ok(html.includes('WhatsApp PDF') && html.includes('downloadReceiptPdf'));
 
     const pdfBytes = ctx.generateReceiptPdfBytes(ctx.__stateRef.sales[0]);
@@ -1391,7 +1392,8 @@ async function testAsync(id, description, fn) {
     assert.ok(pdfText.includes('MOHANA TRADERS'));
     assert.ok(pdfText.includes('BILL-PDF-101'));
     assert.ok(pdfText.includes('SIVA TEA'));
-    assert.ok(pdfText.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'));
+    assert.ok(pdfText.includes('Samayapuram') && pdfText.includes('Temple Road'));
+    assert.ok(!pdfText.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'), 'Generated PDF must hide raw technical shopKey from customers');
     assert.ok(pdfText.includes('Items Total:') && pdfText.includes('Rs.750.00'));
     assert.ok(pdfText.includes('Previous Balance:') && pdfText.includes('Rs.250.00'));
     assert.ok(pdfText.includes('Net Payable:') && pdfText.includes('Rs.1,000.00'));
@@ -1465,6 +1467,151 @@ async function testAsync(id, description, fn) {
     ctx.shareViaWhatsApp('BILL-DESK-PDF');
     assert.ok(ctx._getLastBlobParts() && Buffer.from(ctx._getLastBlobParts()[0]).toString('latin1').startsWith('%PDF-1.4\n'), 'Desktop fallback triggers PDF Blob download');
     assert.ok(String(ctx._getLastOpenedUrl()).includes('api.whatsapp.com/send?text='), 'Opens WhatsApp summary composer alongside downloaded PDF');
+  });
+
+  console.log('\n=== Suite E: Clean UI (Hidden Shop IDs), Mobile POS Ergonomics & Free WhatsApp Automation ===');
+
+  testSync('UI-01', 'All UI renderers hide technical shopKey (SIVA-TEA__...) while preserving duplicate branch landmarks', () => {
+    const nowIso = new Date().toISOString();
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', landmark: '', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__TOLLGATE' },
+          { id: 'SHP-050', slNo: 50, name: 'SIVA TEA', area: 'Tollgate', landmark: '', phone: '9876543211', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE__2' },
+          { id: 'SHP-111', slNo: 111, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', phone: '9876500001', previousBalance: 360, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 1, return: 9, salesPrice: 100 }],
+        sales: [{
+          id: 'BILL-UI-1', date: nowIso, shopId: 'SHP-111', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road',
+          subtotal: 100, previousBalance: 260, totalAmount: 360, amountPaid: 0, remainingBalance: 360,
+          paymentMode: 'Credit', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 100, lineTotal: 100 }]
+        }],
+        salesLog: [{
+          date: nowIso, id: 'BILL-UI-1', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road',
+          productName: '200GM BOOST(B)', qty: 1, remainingStock: 9, total: 100, amountPaid: 0, balance: 360, cashType: 'Credit'
+        }],
+        payments: [],
+        settings: { googleSheetUrl: '' }
+      }
+    });
+
+    const dupSet = ctx.getShopDuplicateNameSet(ctx.__stateRef.shops);
+    const meta1 = ctx.formatShopDisplayMeta(ctx.__stateRef.shops[0], dupSet);
+    const meta2 = ctx.formatShopDisplayMeta(ctx.__stateRef.shops[1], dupSet);
+    const meta3 = ctx.formatShopDisplayMeta(ctx.__stateRef.shops[2], dupSet);
+    assert.strictEqual(meta1.locationLabel, 'Tollgate');
+    assert.strictEqual(meta2.locationLabel, 'Tollgate • Branch #2');
+    assert.strictEqual(meta3.locationLabel, 'Samayapuram • Temple Road');
+
+    ctx.__stateRef.currentShopId = 'SHP-111';
+    const checkNoRawKey = (label, html) => {
+      const visibleTextOnly = String(html || '')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ');
+      assert.ok(!visibleTextOnly.includes('SIVA-TEA__'), `${label} must never expose raw SIVA-TEA__ shopKey in visible UI text`);
+    };
+
+    checkNoRawKey('POS View', ctx.renderPOSView());
+    checkNoRawKey('Shops Directory', ctx.renderShopsView());
+    checkNoRawKey('Overview Dashboard', ctx.renderOverviewView());
+    checkNoRawKey('Sales Log', ctx.renderSalesLogView());
+
+    ctx.openEditShopModal('SHP-111');
+    checkNoRawKey('Edit Shop Modal', ctx._elements.get('modal-container').innerHTML);
+    assert.ok(ctx._elements.get('modal-container').innerHTML.includes('Branch Isolation'));
+
+    ctx.openCollectPaymentModal('SHP-111');
+    checkNoRawKey('Collect Payment Modal', ctx._elements.get('modal-container').innerHTML);
+
+    ctx.openShopLedger('SHP-111');
+    checkNoRawKey('Shop Ledger Modal', ctx._elements.get('modal-container').innerHTML);
+  });
+
+  testSync('UI-02', 'Mobile POS conveniences: shop quick-filter preserves selection & inline numeric cart qty updates cleanly', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 250, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' },
+          { id: 'SHP-099', slNo: 99, name: 'ANNAPOORNA BAKERY', area: 'Samayapuram', landmark: '', phone: '', previousBalance: 0, shopKey: 'ANNAPOORNA-BAKERY__SAMAYAPURAM' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 20, sales: 0, return: 20, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    ctx.__stateRef.activeTab = 'pos';
+    ctx.__stateRef.currentShopId = 'SHP-015';
+    ctx.addToCart('PRD-001');
+    const posHtml = ctx.renderPOSView();
+    assert.ok(posHtml.includes('id="pos-shop-search"'), 'POS renders shop quick-filter input');
+    assert.ok(posHtml.includes('id="pos-mobile-bar"'), 'POS renders sticky mobile checkout summary bar');
+    assert.ok(posHtml.includes("updateCartQty('PRD-001', this.value)"), 'Cart renders inline numeric qty input');
+    assert.ok(posHtml.includes('setFullPayment(100)'), 'Balance-aware Today Bill preset rendered when previous balance > 0');
+
+    ctx.updateCartQty('PRD-001', '4');
+    assert.strictEqual(ctx.__stateRef.cart[0].qty, 4);
+
+    ctx.filterPOSShops('annapoorna');
+    assert.strictEqual(ctx.__stateRef.posShopQuery, 'annapoorna');
+    const filteredHtml = ctx.renderPOSView();
+    assert.ok(filteredHtml.includes('ANNAPOORNA BAKERY') && filteredHtml.includes('SHP-015'), 'Filter matches ANNAPOORNA while keeping active selected shop');
+  });
+
+  testSync('UI-03', 'Free Rs.0 WhatsApp URL targeting: normalizes 10-digit Indian numbers to wa.me/91... without raw Shop ID', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', phone: '9876543210', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD' }],
+        products: [], dailyTaken: [],
+        sales: [{ id: 'BILL-WA-91', date: new Date().toISOString(), shopId: 'SHP-015', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', subtotal: 150, previousBalance: 0, totalAmount: 150, amountPaid: 150, remainingBalance: 0, paymentMode: 'Cash', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 150 }] }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    assert.strictEqual(ctx.formatWhatsAppPhone('98765 43210'), '919876543210');
+    assert.strictEqual(ctx.formatWhatsAppPhone('09876543210'), '919876543210');
+    assert.strictEqual(ctx.formatWhatsAppPhone('+91-9876543210'), '919876543210');
+    assert.strictEqual(ctx.formatWhatsAppPhone('123'), '');
+
+    const directUrl = ctx.buildWhatsAppChatUrl('9876543210', 'Hello Bill');
+    assert.strictEqual(directUrl, 'https://wa.me/919876543210?text=Hello%20Bill');
+
+    delete ctx.navigator.share;
+    delete ctx.navigator.canShare;
+    ctx.shareViaWhatsApp('BILL-WA-91');
+    const opened = String(ctx._getLastOpenedUrl());
+    assert.ok(opened.startsWith('https://wa.me/919876543210?text='), 'Targets customer saved WhatsApp chat directly');
+    assert.ok(!decodeURIComponent(opened).includes('SIVA-TEA__'), 'WhatsApp bill caption excludes raw shopKey');
+  });
+
+  testSync('UI-04', 'Zero-cost Due Reminders Queue filters overdue shops with valid numbers and sends clean reminders', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 450, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' },
+          { id: 'SHP-2', slNo: 2, name: 'NO PHONE SHOP', area: 'Tollgate', landmark: '', phone: '', previousBalance: 300, shopKey: 'NO-PHONE-SHOP__TOLLGATE' },
+          { id: 'SHP-3', slNo: 3, name: 'PAID SHOP', area: 'Samayapuram', landmark: '', phone: '9876543299', previousBalance: 0, shopKey: 'PAID-SHOP__SAMAYAPURAM' }
+        ],
+        products: [], dailyTaken: [], sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    const msg = ctx.buildDueReminderMessage(ctx.__stateRef.shops[0]);
+    assert.ok(msg.includes('SIVA TEA') && msg.includes('Bus Stand') && msg.includes('450.00'));
+    assert.ok(!msg.includes('SIVA-TEA__'), 'Reminder message must not include raw technical shopKey');
+
+    ctx.openDueRemindersModal();
+    const modalHtml = ctx._elements.get('modal-container').innerHTML;
+    assert.ok(modalHtml.includes('Free WhatsApp Due Reminders (1)') && modalHtml.includes('SIVA TEA'), 'Includes overdue shop with valid phone');
+    assert.ok(!modalHtml.includes('NO PHONE SHOP') && !modalHtml.includes('PAID SHOP'), 'Excludes unpaid shops without phone and zero-due shops');
+    assert.ok(!modalHtml.includes('SIVA-TEA__'));
+
+    ctx.triggerQueuedDueReminder('SHP-1');
+    assert.ok(String(ctx._getLastOpenedUrl()).startsWith('https://wa.me/919876543210?text='));
+    assert.ok(ctx._elements.get('modal-container').innerHTML.includes('Sent ✓ (Resend)'));
   });
 
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);

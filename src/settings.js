@@ -159,13 +159,26 @@ function renderSettingsView() {
         </div>
       </div>
 
-      <!-- Deployment Guide Box -->
-      <div class="bg-slate-50 p-6 rounded-2xl border border-slate-200/80 space-y-4">
+      <!-- Free WhatsApp Messaging & PDF Guide -->
+      <div class="bg-emerald-50/60 p-6 rounded-2xl border border-emerald-200/80 space-y-3">
         <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
-          <i data-lucide="help-circle" class="w-4 h-4 text-blue-600"></i>
-          <span>How to connect or update your Google Sheet script:</span>
+          <i data-lucide="message-circle" class="w-4 h-4 text-emerald-600"></i>
+          <span>Free ₹0.00 WhatsApp PDF Billing &amp; Due Reminder Workflow</span>
         </h3>
-        <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600">
+        <ul class="list-disc list-inside space-y-1 text-xs text-slate-700">
+          <li><strong>1-Tap Print-Matched PDF:</strong> Opening any receipt lets you send the formatted thermal PDF directly to WhatsApp on Mobile (Web Share) or save + open customer chat on Desktop.</li>
+          <li><strong>Direct Customer Chat:</strong> Shops with saved mobile numbers open <code>wa.me/91...</code> directly in that shop's chat — zero Meta Business API template fees.</li>
+          <li><strong>Free Due Reminders Queue:</strong> Use <strong>Shops &rarr; Due Reminders</strong> to step through all overdue shops in seconds without paid messaging APIs.</li>
+        </ul>
+      </div>
+
+      <!-- Deployment Guide Box (Collapsible) -->
+      <details class="bg-slate-50 p-5 rounded-2xl border border-slate-200/80">
+        <summary class="cursor-pointer font-bold text-slate-900 text-sm flex items-center gap-2 select-none">
+          <i data-lucide="help-circle" class="w-4 h-4 text-blue-600"></i>
+          <span>How to connect or update your Google Sheet script (Setup Steps)</span>
+        </summary>
+        <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600 mt-3 pt-3 border-t border-slate-200/70">
           <li>Open your converted <strong>native Google Sheet</strong> (not the raw <code>Mohana traders.xlsx</code> file — Apps Script only updates the Google Sheet copy it is attached to${state.settings.liveSheetUrl ? `: <a href="${escapeHtml(state.settings.liveSheetUrl)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-medium">Open Connected Sheet</a>` : ''}).</li>
           <li>Click <strong>Extensions &gt; Apps Script</strong> in the top menu.</li>
           <li>Delete any existing code and copy-paste the code from <code>google-apps-script/Code.gs</code> and press <strong>Save</strong>.</li>
@@ -173,7 +186,7 @@ function renderSettingsView() {
           <li>For a fresh setup: click <strong>Deploy &gt; New deployment</strong>, type <strong>Web app</strong>, Execute as <strong>Me</strong>, Who has access <strong>Anyone</strong>.</li>
           <li>Copy the <strong>Web app URL</strong> (ends in <code>/exec</code>), paste it above, and click <strong>Save &amp; Test Connection</strong>!</li>
         </ol>
-      </div>
+      </details>
 
       <!-- Local Backup & Export -->
       <div class="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">

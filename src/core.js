@@ -10,9 +10,10 @@ const LEGACY_GOOGLE_SHEET_URLS = [
   'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec',
   'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec',
   'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec',
-  'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec'
+  'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec',
+  'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec'
 ];
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec';
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbwA9QIAQ5p5m0QucJr6OeF8tDeCOUhAeEhR09LPKUudEYImphUPvRv8gxiAAvOR2xQjcg/exec';
 
 const DEFAULT_SHOP_PHONE = '9092941154';
 const LEGACY_SHOP_PHONES = ['9677353982'];
@@ -25,6 +26,7 @@ const state = {
   homeBillsView: 'daily', // 'daily' (Fresh List) | 'recent' (All Recent Bills)
   posCategory: 'All',
   posSearchQuery: '',
+  posShopQuery: '',
   posPaymentMode: 'Cash', // 'Cash' | 'UPI' | 'Credit'
   dailyGoodsCategory: 'All',
   dailyGoodsQuery: '',
@@ -447,6 +449,50 @@ function getShopDuplicateNameSet(shops) {
     if (c > 1) dupSet.add(n);
   });
   return dupSet;
+}
+
+/**
+ * Format customer-facing location & branch hints without exposing raw technical shopKey tokens.
+ */
+function formatShopDisplayMeta(shop, dupNameSet) {
+  const area = normalizeAreaName((shop && shop.area) || 'Tollgate');
+  const landmark = String((shop && shop.landmark) || '').trim();
+  const keyMatch = String((shop && shop.shopKey) || '').match(/__(\d+)$/);
+  const isDup = dupNameSet && shop && shop.name && dupNameSet.has(normalizeProductName(shop.name));
+  const branchTag = (!landmark && keyMatch && isDup) ? `Branch #${keyMatch[1]}` : '';
+  const locParts = [area];
+  if (landmark) locParts.push(landmark);
+  else if (branchTag) locParts.push(branchTag);
+  const subParts = [];
+  if (landmark) subParts.push(landmark);
+  else if (branchTag) subParts.push(branchTag);
+  return {
+    area,
+    landmark,
+    branchTag,
+    locationLabel: locParts.join(' • '),
+    subLabel: subParts.join(' • '),
+    optionLabel: `${String((shop && shop.name) || '').trim()} (${locParts.join(' • ')})`
+  };
+}
+
+/**
+ * Normalize Indian mobile numbers for direct ₹0 wa.me chat links (returns '' when missing/invalid).
+ */
+function formatWhatsAppPhone(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return '91' + digits;
+  if (digits.length === 11 && digits.startsWith('0')) return '91' + digits.slice(1);
+  if (digits.length === 12 && digits.startsWith('91')) return digits;
+  if (digits.length >= 10 && digits.length <= 15) return digits;
+  return '';
+}
+
+function buildWhatsAppChatUrl(rawPhone, text) {
+  const waPhone = formatWhatsAppPhone(rawPhone);
+  const encoded = encodeURIComponent(String(text || ''));
+  return waPhone ? `https://wa.me/${waPhone}?text=${encoded}` : `https://api.whatsapp.com/send?text=${encoded}`;
 }
 
 function resolveMatchingShop(shopName, area, shopKey, landmark) {

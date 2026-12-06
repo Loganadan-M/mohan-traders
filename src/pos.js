@@ -46,10 +46,22 @@ function getFilteredPOSProducts() {
 
 function renderPOSView() {
   const currentShop = state.shops.find(s => s.id === state.currentShopId);
-  const filteredShops = state.activeRoute === 'All'
+  const routeFilteredShops = state.activeRoute === 'All'
     ? state.shops
     : state.shops.filter(s => s.area === state.activeRoute);
+  const shopFilterQuery = (state.posShopQuery || '').toLowerCase().trim();
+  const filteredShops = routeFilteredShops.filter(s => {
+    if (!shopFilterQuery) return true;
+    return String(s.name || '').toLowerCase().includes(shopFilterQuery) ||
+      String(s.landmark || '').toLowerCase().includes(shopFilterQuery) ||
+      String(s.area || '').toLowerCase().includes(shopFilterQuery) ||
+      String(s.phone || '').toLowerCase().includes(shopFilterQuery);
+  });
   const dupShopNames = getShopDuplicateNameSet(state.shops);
+  const currentShopMeta = currentShop ? formatShopDisplayMeta(currentShop, dupShopNames) : null;
+  const currentShopWaUrl = (currentShop && currentShop.phone)
+    ? buildWhatsAppChatUrl(currentShop.phone, `Hello *${currentShop.name}*,\nCurrent pending balance with *Mohana Traders* is *₹${formatCurrency(currentShop.previousBalance)}*.\nThank you!\nMohana Traders • Ph: ${(state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE}`)
+    : '';
 
   const buyableAll = getBuyableDailyProducts();
   const filteredBuyable = getFilteredPOSProducts();
@@ -82,18 +94,32 @@ function renderPOSView() {
             </div>
           </div>
 
-          <div class="relative">
-            <label for="pos-shop-select" class="block text-xs font-semibold text-slate-500 mb-1">Search or Choose from ${filteredShops.length} Shops</label>
-            <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
+          <div class="space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <label for="pos-shop-search" class="text-xs font-semibold text-slate-500">Quick Search or Choose from ${filteredShops.length} Shops</label>
+              ${currentShop ? `
+                <button type="button" onclick="onSelectPOSShop('')" class="text-[11px] font-semibold text-slate-500 hover:text-rose-600 underline">Clear Shop</button>
+              ` : ''}
+            </div>
+            <div class="relative">
+              <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none" aria-hidden="true"></i>
+              <input type="text" id="pos-shop-search" value="${escapeHtml(state.posShopQuery || '')}" oninput="filterPOSShops(this.value)" placeholder="Type shop name, landmark or phone..." aria-label="Filter customer shops" class="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              ${state.posShopQuery ? `
+                <button type="button" onclick="filterPOSShops('')" aria-label="Clear shop search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
+              ` : ''}
+            </div>
+            <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" aria-label="Select Customer Shop" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
               <option value="">-- Choose a Shop --</option>
+              ${(currentShop && !filteredShops.some(s => s.id === currentShop.id)) ? `
+                <option value="${escapeHtml(currentShop.id)}" selected>
+                  ${escapeHtml(currentShopMeta.optionLabel)}${Number(currentShop.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(currentShop.previousBalance) : ''}
+                </option>
+              ` : ''}
               ${filteredShops.map(s => {
-                const isDup = dupShopNames.has(normalizeProductName(s.name));
-                const locParts = [escapeHtml(s.area)];
-                if (s.landmark) locParts.push(escapeHtml(s.landmark));
-                const idHint = (isDup && s.shopKey) ? ` [${escapeHtml(s.shopKey)}]` : '';
+                const sMeta = formatShopDisplayMeta(s, dupShopNames);
                 return `
                   <option value="${escapeHtml(s.id)}" ${s.id === state.currentShopId ? 'selected' : ''}>
-                    ${escapeHtml(s.name)} (${locParts.join(' • ')})${idHint}${Number(s.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(s.previousBalance) : ''}
+                    ${escapeHtml(sMeta.optionLabel)}${Number(s.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(s.previousBalance) : ''}
                   </option>
                 `;
               }).join('')}
@@ -101,19 +127,32 @@ function renderPOSView() {
           </div>
 
           ${currentShop ? `
-            <div class="p-3 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex items-center justify-between text-xs gap-2">
-              <div>
-                <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
-                <span class="text-slate-500 ml-2">(${escapeHtml(currentShop.area)})</span>
-                <div class="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
-                  ${currentShop.landmark ? `<span class="font-medium text-slate-700">Landmark: ${escapeHtml(currentShop.landmark)}</span><span>•</span>` : ''}
-                  <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200 text-slate-600">ID: ${escapeHtml(currentShop.shopKey || currentShop.id)}</span>
+            <div class="p-3.5 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2.5">
+              <div class="space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
+                  <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-white/90 border border-slate-200 text-slate-700">${escapeHtml(currentShopMeta.area)}</span>
+                  ${currentShopMeta.subLabel ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100/80 text-blue-800">${escapeHtml(currentShopMeta.subLabel)}</span>` : ''}
                 </div>
-                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-700 mt-1">Pending Due will be added to today's bill</span>` : ''}
+                <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                  ${currentShop.phone ? `
+                    <a href="tel:${escapeHtml(currentShop.phone)}" class="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium">
+                      <i data-lucide="phone" class="w-3 h-3" aria-hidden="true"></i>
+                      <span>${escapeHtml(currentShop.phone)}</span>
+                    </a>
+                    ${shopPrevBalance > 0 && currentShopWaUrl ? `
+                      <a href="${escapeHtml(currentShopWaUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-semibold">
+                        <i data-lucide="message-circle" class="w-3 h-3" aria-hidden="true"></i>
+                        <span>Remind Due</span>
+                      </a>
+                    ` : ''}
+                  ` : `<span class="text-slate-500">No phone saved</span>`}
+                </div>
+                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-800">Pending Due will be added to today's bill</span>` : ''}
               </div>
-              <div class="text-right shrink-0">
-                <span class="text-slate-600 block">Previous Balance Due:</span>
-                <span class="font-extrabold text-sm ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
+              <div class="text-left sm:text-right shrink-0">
+                <span class="text-slate-600 block text-[11px]">Previous Balance Due:</span>
+                <span class="font-extrabold text-base ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
                   ₹${formatCurrency(shopPrevBalance)}
                 </span>
               </div>
@@ -132,7 +171,12 @@ function renderPOSView() {
               <p class="text-[11px] text-slate-500">Only products marked as Taken in Daily Goods appear here.</p>
             </div>
             <div class="flex items-center gap-2 w-full sm:w-auto">
-              <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <div class="relative flex-1 sm:flex-initial">
+                <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg pl-3 pr-8 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                ${state.posSearchQuery ? `
+                  <button type="button" onclick="filterPOSProducts('')" aria-label="Clear product search" class="absolute right-1 top-1 px-1.5 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
+                ` : ''}
+              </div>
               <button type="button" onclick="switchTab('daily-goods')" class="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs whitespace-nowrap">
                 Manage
               </button>
@@ -152,7 +196,7 @@ function renderPOSView() {
       </div>
 
       <!-- Right Column: Cart & Billing Screen -->
-      <div class="lg:col-span-5 space-y-5">
+      <div class="lg:col-span-5 space-y-5" id="pos-checkout-card">
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4 sticky top-4">
           <div class="flex items-center justify-between border-b border-slate-100 pb-3">
             <h2 class="font-bold text-slate-900 flex items-center gap-2">
@@ -177,9 +221,9 @@ function renderPOSView() {
                   <div class="font-bold text-slate-900">${escapeHtml(item.name)}</div>
                   <div class="text-slate-500">₹${item.rate} / ${escapeHtml(item.unit || 'pkt')}</div>
                 </div>
-                <div class="flex items-center gap-1.5">
+                <div class="flex items-center gap-1">
                   <button type="button" onclick="updateCartQty('${safeJsArg(item.productId)}', ${item.qty - 1})" aria-label="Decrease quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
-                  <span class="w-8 text-center font-bold text-slate-900 text-sm">${item.qty}</span>
+                  <input type="number" min="1" step="1" inputmode="numeric" value="${item.qty}" onchange="updateCartQty('${safeJsArg(item.productId)}', this.value)" aria-label="Quantity of ${escapeHtml(item.name)}" class="w-12 text-center font-bold text-slate-900 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg py-1">
                   <button type="button" onclick="updateCartQty('${safeJsArg(item.productId)}', ${item.qty + 1})" aria-label="Increase quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
                 </div>
                 <div class="w-20 text-right font-bold text-slate-900 text-sm">
@@ -213,6 +257,12 @@ function renderPOSView() {
                 <input type="number" step="any" min="0" inputmode="decimal" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${defaultPaid}" class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
                 <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700 whitespace-nowrap">Full (₹${formatCurrency(netTotalPayable)})</button>
               </div>
+              ${shopPrevBalance > 0 && cartSubtotal > 0 ? `
+                <div class="flex flex-wrap gap-1.5 mt-2">
+                  <button type="button" onclick="setFullPayment(${cartSubtotal})" class="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg text-[11px] font-semibold text-slate-700">Today's Bill Only (₹${formatCurrency(cartSubtotal)})</button>
+                  <button type="button" onclick="onChangePaymentMode('Credit'); const r=Array.from(document.getElementsByName('pos-payment-mode')).find(x=>x.value==='Credit'); if(r)r.checked=true;" class="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg text-[11px] font-semibold text-slate-700">Credit (₹0)</button>
+                </div>
+              ` : ''}
             </div>
 
             <div class="flex items-center justify-between text-xs">
@@ -243,13 +293,45 @@ function renderPOSView() {
             </button>
             <button type="button" onclick="completeSale('whatsapp')" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm">
               <i data-lucide="message-circle" class="w-5 h-5"></i>
-              <span>Save &amp; Share via WhatsApp</span>
+              <span>Save &amp; Share PDF via WhatsApp</span>
             </button>
           </div>
         </div>
       </div>
     </div>
+
+    ${(state.cart.length > 0 || currentShop) ? `
+      <div id="pos-mobile-bar" class="lg:hidden fixed inset-x-0 bottom-[62px] z-30 px-3 pointer-events-none no-print">
+        <div class="max-w-md mx-auto bg-slate-900 text-white rounded-2xl px-4 py-2.5 shadow-xl flex items-center justify-between gap-3 pointer-events-auto border border-slate-700">
+          <div class="text-xs leading-tight">
+            <span class="font-bold block">${state.cart.length} item(s) • Total ₹${formatCurrency(netTotalPayable)}</span>
+            <span class="text-[11px] text-slate-300 truncate block max-w-[190px]">${currentShop ? escapeHtml(currentShop.name) : 'Select a shop to bill'}</span>
+          </div>
+          <button type="button" onclick="scrollToPOSCheckout()" class="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-bold rounded-xl text-xs whitespace-nowrap shadow">
+            Review &amp; Bill &darr;
+          </button>
+        </div>
+      </div>
+    ` : ''}
   `;
+}
+
+function filterPOSShops(val) {
+  state.posShopQuery = val || '';
+  renderCurrentTab();
+  const input = document.getElementById('pos-shop-search');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function scrollToPOSCheckout() {
+  const el = document.getElementById('pos-checkout-card');
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 }
 
 function renderPOSProductCards(productsList, totalBuyableCount) {
@@ -657,8 +739,7 @@ function viewReceipt(saleId) {
           <div class="flex justify-between text-[11px] py-1 border-b border-dashed border-slate-300">
             <div>
               <span class="block font-bold">To: ${escapeHtml(vm.shopName)}</span>
-              <span class="text-slate-500">Route: ${escapeHtml(vm.area)}${vm.landmark ? ` • ${escapeHtml(vm.landmark)}` : ''}</span>
-              ${vm.shopKey ? `<span class="block text-[9px] text-slate-400">ID: ${escapeHtml(vm.shopKey)}</span>` : ''}
+              <span class="text-slate-500">Route: ${escapeHtml(vm.area)}${(vm.landmark || vm.branchTag) ? ` • ${escapeHtml(vm.landmark || vm.branchTag)}` : ''}</span>
             </div>
             <div class="text-right">
               <span class="block">Bill #: ${escapeHtml(vm.billId)}</span>
