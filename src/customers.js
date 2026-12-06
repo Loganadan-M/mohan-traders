@@ -1,0 +1,918 @@
+/**
+ * MOHANA TRADERS — CUSTOMER SHOPS DIRECTORY, DUPLICATE BRANCHES, DUES LEDGER & SUPPLIERS
+ * Domain module: Shop search/filtering, Landmark & Shop ID management, Add/Edit Shop modals,
+ * Due collection validation, Shop Ledger history, and synced Suppliers directory.
+ */
+
+function renderShopsView() {
+  const counts = {
+    All: state.shops.length,
+    Tollgate: state.shops.filter(s => s.area === 'Tollgate').length,
+    Samayapuram: state.shops.filter(s => s.area === 'Samayapuram').length,
+    Manachanallur: state.shops.filter(s => s.area === 'Manachanallur').length
+  };
+
+  const currentRoute = state.activeRoute;
+  const routeFiltered = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
+  const dueShopsInRoute = routeFiltered.filter(s => (Number(s.previousBalance) || 0) > 0);
+  const totalRouteDue = roundMoney(dueShopsInRoute.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0));
+
+  const query = (state.shopSearchQuery || '').toLowerCase().trim();
+  const list = routeFiltered.filter(s => {
+    const matchDue = !state.shopsDueOnly || (Number(s.previousBalance) || 0) > 0;
+    const matchQuery = !query ||
+      String(s.name || '').toLowerCase().includes(query) ||
+      String(s.landmark || '').toLowerCase().includes(query) ||
+      String(s.shopKey || '').toLowerCase().includes(query) ||
+      String(s.area || '').toLowerCase().includes(query) ||
+      String(s.phone || '').toLowerCase().includes(query);
+    return matchDue && matchQuery;
+  });
+
+  return `
+    <div class="space-y-6">
+      <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+        <div>
+          <h1 class="text-2xl font-bold text-slate-900">Customer Shops Directory (${state.shops.length} Shops)</h1>
+          <p class="text-sm text-slate-500">Tea stalls, bakeries, and coffee bars across delivery routes with live due balances.</p>
+        </div>
+        <button type="button" onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+          <i data-lucide="plus-circle" class="w-4 h-4"></i>
+          <span>Add New Shop</span>
+        </button>
+      </div>
+
+      <!-- Shops Dues Summary -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Shops (${escapeHtml(currentRoute)})</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">${routeFiltered.length}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Shops with Pending Due</div>
+          <div class="text-xl font-bold text-amber-600 mt-1">${dueShopsInRoute.length} Shops</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total Outstanding Dues</div>
+          <div class="text-xl font-bold ${totalRouteDue > 0 ? 'text-rose-600' : 'text-emerald-600'} mt-1">₹${formatCurrency(totalRouteDue)}</div>
+        </div>
+      </div>
+
+      <!-- Route Tabs & Search -->
+      <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
+        <div class="flex flex-wrap gap-1.5 text-xs w-full md:w-auto items-center">
+          ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
+            <button type="button" onclick="setShopTabRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${currentRoute === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+              ${escapeHtml(r)} (${counts[r]})
+            </button>
+          `).join('')}
+          <button type="button" onclick="toggleShopsDueFilter()" class="px-3 py-1.5 rounded-lg font-semibold transition ${state.shopsDueOnly ? 'bg-amber-600 text-white shadow-sm' : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'}">
+            With Due Only (${dueShopsInRoute.length})
+          </button>
+        </div>
+
+        <div class="relative w-full md:w-80">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
+          <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name, landmark, ID or phone..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+      </div>
+
+      <!-- Shops Table -->
+      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Customer Shops Table">
+          <table id="shops-directory-table">
+            <thead>
+              <tr>
+                <th>Sl.</th>
+                <th>Shop / Bakery Name</th>
+                <th>Route / Area</th>
+                <th>Contact</th>
+                <th>Outstanding Dues (₹)</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${list.length === 0 ? `
+                <tr>
+                  <td colspan="6" class="text-center py-8 text-slate-400 text-xs">No matching shops found.</td>
+                </tr>
+              ` : list.map((s, idx) => {
+                const due = roundMoney(s.previousBalance);
+                return `
+                  <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}" data-shop-key="${escapeHtml(s.shopKey || '')}">
+                    <td class="text-slate-400 text-xs">${escapeHtml(s.slNo || idx + 1)}</td>
+                    <td>
+                      <div class="font-bold text-slate-900">${escapeHtml(s.name)}</div>
+                      <div class="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                        ${s.landmark ? `<span class="font-medium text-slate-600">${escapeHtml(s.landmark)}</span><span class="text-slate-300">•</span>` : ''}
+                        <span class="font-mono text-[10px] text-slate-400">${escapeHtml(s.shopKey || '')}</span>
+                      </div>
+                    </td>
+                    <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(s.area)}</span></td>
+                    <td class="text-slate-500 text-xs">${s.phone ? escapeHtml(s.phone) : '—'}</td>
+                    <td>
+                      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${due > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700'}">
+                        ${due > 0 ? `Due: ₹${formatCurrency(due)}` : '₹0.00 Cleared'}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="flex items-center gap-1.5">
+                        <button type="button" onclick="startSaleForShop('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
+                          Bill
+                        </button>
+                        <button type="button" onclick="openCollectPaymentModal('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
+                          Pay Dues
+                        </button>
+                        <button type="button" onclick="openEditShopModal('${safeJsArg(s.id)}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Edit Shop / Landmark" aria-label="Edit Shop">
+                          <i data-lucide="pencil" class="w-4 h-4"></i>
+                        </button>
+                        <button type="button" onclick="openShopLedger('${safeJsArg(s.id)}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History" aria-label="Ledger History">
+                          <i data-lucide="eye" class="w-4 h-4"></i>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function setShopTabRoute(route) {
+  state.activeRoute = route;
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function toggleShopsDueFilter() {
+  state.shopsDueOnly = !state.shopsDueOnly;
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function filterShopsDirectory(val) {
+  state.shopSearchQuery = val || '';
+  renderCurrentTab();
+  const input = document.getElementById('shops-search-input');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function startSaleForShop(shopId) {
+  state.currentShopId = shopId;
+  const shop = state.shops.find(s => s.id === shopId);
+  state.currentShopKey = shop ? normalizeShopKey(shop.shopKey) : '';
+  saveToStorage();
+  switchTab('pos');
+}
+
+function filterRouteAndOpenShops(route) {
+  state.activeRoute = route;
+  saveToStorage();
+  switchTab('shops');
+}
+
+function previewShopKey(mode, excludeShopId = '') {
+  const prefix = mode === 'edit' ? 'edit-shop' : 'new-shop';
+  const nameEl = document.getElementById(`${prefix}-name`);
+  const areaEl = document.getElementById(`${prefix}-area`);
+  const landmarkEl = document.getElementById(`${prefix}-landmark`);
+  const previewEl = document.getElementById(`${prefix}-key-preview`);
+  if (!previewEl) return;
+
+  const name = nameEl ? nameEl.value.trim() : '';
+  const area = areaEl ? areaEl.value : 'Tollgate';
+  const landmark = landmarkEl ? landmarkEl.value.trim() : '';
+  if (!name) {
+    previewEl.textContent = 'AUTO-GENERATED';
+    return;
+  }
+  const usedKeys = new Set(
+    (state.shops || [])
+      .filter(s => !excludeShopId || s.id !== excludeShopId)
+      .map(s => normalizeShopKey(s.shopKey))
+      .filter(Boolean)
+  );
+  previewEl.textContent = buildShopKey(name, area, landmark, usedKeys);
+}
+
+function openAddShopModal() {
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+
+        <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+          <i data-lucide="store" class="w-5 h-5 text-blue-600"></i>
+          <span>Add New Customer Shop</span>
+        </h2>
+
+        <form id="add-shop-form" onsubmit="handleAddShopSubmit(event)" class="space-y-3 text-xs">
+          <div>
+            <label for="new-shop-name" class="block font-semibold text-slate-700 mb-1">Shop / Bakery Name *</label>
+            <input type="text" id="new-shop-name" required oninput="previewShopKey('new')" placeholder="e.g. SIVA TEA" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="new-shop-area" class="block font-semibold text-slate-700 mb-1">Route / Area *</label>
+              <select id="new-shop-area" required onchange="previewShopKey('new')" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <option value="Tollgate">Tollgate</option>
+                <option value="Samayapuram">Samayapuram</option>
+                <option value="Manachanallur">Manachanallur</option>
+              </select>
+            </div>
+            <div>
+              <label for="new-shop-phone" class="block font-semibold text-slate-700 mb-1">Phone Number</label>
+              <input type="tel" id="new-shop-phone" placeholder="9876543210" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            </div>
+          </div>
+
+          <div>
+            <label for="new-shop-landmark" class="block font-semibold text-slate-700 mb-1">Landmark / Street (Separates same-name shops)</label>
+            <input type="text" id="new-shop-landmark" oninput="previewShopKey('new')" placeholder="e.g. Near Temple / Main Road / Bus Stand" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-slate-600">Distinct Shop ID:</span>
+            <span id="new-shop-key-preview" class="font-mono text-[11px] font-bold text-blue-700">AUTO-GENERATED</span>
+          </div>
+
+          <div>
+            <label for="new-shop-balance" class="block font-semibold text-slate-700 mb-1">Initial Outstanding Balance (₹)</label>
+            <input type="number" step="0.01" min="0" id="new-shop-balance" value="0" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="pt-3 flex gap-2">
+            <button type="button" onclick="closeModal()" class="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition">Cancel</button>
+            <button type="submit" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow transition">Save Shop</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function handleAddShopSubmit(e) {
+  e.preventDefault();
+  const name = document.getElementById('new-shop-name').value.trim();
+  const area = normalizeAreaName(document.getElementById('new-shop-area').value);
+  const phoneEl = document.getElementById('new-shop-phone');
+  const landmarkEl = document.getElementById('new-shop-landmark');
+  const balanceEl = document.getElementById('new-shop-balance');
+  const phone = phoneEl ? phoneEl.value.trim() : '';
+  const landmark = landmarkEl ? landmarkEl.value.trim() : '';
+  const rawBalStr = balanceEl ? String(balanceEl.value).trim() : '0';
+  const rawBalance = rawBalStr === '' ? 0 : Number(rawBalStr);
+
+  if (!name) return;
+  if (!Number.isFinite(rawBalance) || rawBalance < 0) {
+    alert('Initial outstanding balance cannot be negative.');
+    return;
+  }
+  const balance = roundMoney(rawBalance);
+
+  const normName = normalizeProductName(name);
+  const normLm = normalizeProductName(landmark);
+  const exactDup = (state.shops || []).find(s =>
+    normalizeProductName(s.name) === normName &&
+    normalizeAreaName(s.area) === area &&
+    normalizeProductName(s.landmark) === normLm
+  );
+  if (exactDup) {
+    alert(`Shop "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists (ID: ${exactDup.shopKey}). Add a different Landmark to separate them.`);
+    return;
+  }
+
+  const usedKeys = new Set((state.shops || []).map(s => normalizeShopKey(s.shopKey)).filter(Boolean));
+  const shopKey = buildShopKey(name, area, landmark, usedKeys);
+
+  const newShop = {
+    id: nextEntityId(state.shops, 'SHP'),
+    slNo: state.shops.length + 1,
+    name: name,
+    area: area,
+    phone: phone,
+    landmark: landmark,
+    shopKey: shopKey,
+    previousBalance: balance,
+    _preserveBalance: balance > 0,
+    totalPurchased: 0,
+    totalPaid: 0
+  };
+
+  state.shops.push(newShop);
+  saveToStorage();
+  updateNavCounts();
+  closeModal();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  syncWithGoogleSheet(
+    { action: 'ADD_SHOP', shop: newShop },
+    { successMessage: `Shop "${name}" (${shopKey}) added to Google Sheet!` }
+  );
+  showToast(`Shop ${name} (${shopKey}) added to ${area} — syncing to sheet...`);
+}
+
+function openEditShopModal(shopId) {
+  const shop = state.shops.find(s => s.id === shopId);
+  if (!shop) return;
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+
+        <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+          <i data-lucide="pencil" class="w-5 h-5 text-blue-600"></i>
+          <span>Edit Shop &amp; Landmark</span>
+        </h2>
+
+        <form id="edit-shop-form" onsubmit="handleEditShopSubmit(event, '${safeJsArg(shop.id)}')" class="space-y-3 text-xs">
+          <div>
+            <label for="edit-shop-name" class="block font-semibold text-slate-700 mb-1">Shop / Bakery Name *</label>
+            <input type="text" id="edit-shop-name" required value="${escapeHtml(shop.name)}" oninput="previewShopKey('edit', '${safeJsArg(shop.id)}')" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="edit-shop-area" class="block font-semibold text-slate-700 mb-1">Route / Area *</label>
+              <select id="edit-shop-area" required onchange="previewShopKey('edit', '${safeJsArg(shop.id)}')" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <option value="Tollgate" ${shop.area === 'Tollgate' ? 'selected' : ''}>Tollgate</option>
+                <option value="Samayapuram" ${shop.area === 'Samayapuram' ? 'selected' : ''}>Samayapuram</option>
+                <option value="Manachanallur" ${shop.area === 'Manachanallur' ? 'selected' : ''}>Manachanallur</option>
+              </select>
+            </div>
+            <div>
+              <label for="edit-shop-phone" class="block font-semibold text-slate-700 mb-1">Phone Number</label>
+              <input type="tel" id="edit-shop-phone" value="${escapeHtml(shop.phone || '')}" placeholder="9876543210" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            </div>
+          </div>
+
+          <div>
+            <label for="edit-shop-landmark" class="block font-semibold text-slate-700 mb-1">Landmark / Street</label>
+            <input type="text" id="edit-shop-landmark" value="${escapeHtml(shop.landmark || '')}" oninput="previewShopKey('edit', '${safeJsArg(shop.id)}')" placeholder="e.g. Near Bus Stand / Opposite Temple" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-slate-600">Distinct Shop ID:</span>
+            <span id="edit-shop-key-preview" class="font-mono text-[11px] font-bold text-blue-700">${escapeHtml(shop.shopKey || '')}</span>
+          </div>
+
+          <div class="pt-3 flex gap-2">
+            <button type="button" onclick="closeModal()" class="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition">Cancel</button>
+            <button type="submit" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow transition">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function handleEditShopSubmit(e, shopId) {
+  e.preventDefault();
+  const shop = state.shops.find(s => s.id === shopId);
+  if (!shop) return;
+
+  const name = document.getElementById('edit-shop-name').value.trim();
+  const area = normalizeAreaName(document.getElementById('edit-shop-area').value);
+  const phoneEl = document.getElementById('edit-shop-phone');
+  const landmarkEl = document.getElementById('edit-shop-landmark');
+  const phone = phoneEl ? phoneEl.value.trim() : '';
+  const landmark = landmarkEl ? landmarkEl.value.trim() : '';
+
+  if (!name) return;
+
+  const normName = normalizeProductName(name);
+  const normLm = normalizeProductName(landmark);
+  const conflict = (state.shops || []).find(s =>
+    s.id !== shop.id &&
+    normalizeProductName(s.name) === normName &&
+    normalizeAreaName(s.area) === area &&
+    normalizeProductName(s.landmark) === normLm
+  );
+  if (conflict) {
+    alert(`Another shop named "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists (ID: ${conflict.shopKey}). Add a different Landmark to keep them separate.`);
+    return;
+  }
+
+  const oldShopKey = normalizeShopKey(shop.shopKey);
+  const usedKeys = new Set(
+    (state.shops || [])
+      .filter(s => s.id !== shop.id)
+      .map(s => normalizeShopKey(s.shopKey))
+      .filter(Boolean)
+  );
+  const newShopKey = buildShopKey(name, area, landmark, usedKeys);
+
+  shop.name = name;
+  shop.area = area;
+  shop.phone = phone;
+  shop.landmark = landmark;
+  shop.shopKey = newShopKey;
+  if (state.currentShopId === shop.id) {
+    state.currentShopKey = newShopKey;
+  }
+
+  const matchesUpdatedShop = (rec) =>
+    rec && ((oldShopKey && normalizeShopKey(rec.shopKey) === oldShopKey) || (!rec.shopKey && rec.shopId === shop.id));
+
+  (state.sales || []).forEach(s => {
+    if (matchesUpdatedShop(s)) {
+      s.shopKey = newShopKey;
+      s.shopName = name;
+      s.area = area;
+      s.landmark = landmark;
+    }
+  });
+  (state.salesLog || []).forEach(r => {
+    if (r && oldShopKey && normalizeShopKey(r.shopKey) === oldShopKey) {
+      r.shopKey = newShopKey;
+      r.shopName = name;
+      r.area = area;
+    }
+  });
+  (state.payments || []).forEach(p => {
+    if (matchesUpdatedShop(p)) {
+      p.shopKey = newShopKey;
+      p.shopName = name;
+      p.area = area;
+      p.landmark = landmark;
+    }
+  });
+
+  saveToStorage();
+  updateNavCounts();
+  closeModal();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  syncWithGoogleSheet(
+    {
+      action: 'UPDATE_SHOP',
+      oldShopKey: oldShopKey,
+      newShopKey: newShopKey,
+      shop: {
+        id: shop.id,
+        oldShopKey: oldShopKey,
+        newShopKey: newShopKey,
+        name: shop.name,
+        area: shop.area,
+        phone: shop.phone,
+        landmark: shop.landmark,
+        shopKey: shop.shopKey,
+        previousBalance: shop.previousBalance
+      }
+    },
+    { successMessage: `Shop "${shop.name}" (${shop.shopKey}) updated in Google Sheet!` }
+  );
+  showToast(`Updated "${shop.name}" • ID: ${shop.shopKey}`);
+}
+
+function openCollectPaymentModal(shopId) {
+  const shop = state.shops.find(s => s.id === shopId);
+  if (!shop) return;
+
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  const currentDue = roundMoney(shop.previousBalance);
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+
+        <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
+          <i data-lucide="wallet" class="w-5 h-5 text-emerald-600"></i>
+          <span>Collect Outstanding Dues</span>
+        </h2>
+
+        <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
+          <div class="font-bold text-slate-900 text-sm">${escapeHtml(shop.name)}</div>
+          <div class="text-slate-500">${escapeHtml(shop.area)}${shop.landmark ? ` • ${escapeHtml(shop.landmark)}` : ''}</div>
+          ${shop.shopKey ? `<div class="font-mono text-[10px] text-slate-400 mt-0.5">ID: ${escapeHtml(shop.shopKey)}</div>` : ''}
+          <div class="mt-2 flex justify-between font-bold">
+            <span class="text-slate-600">Current Outstanding Due:</span>
+            <span class="${currentDue > 0 ? 'text-amber-600' : 'text-emerald-600'} text-sm">₹${formatCurrency(currentDue)}</span>
+          </div>
+        </div>
+
+        <form id="collect-payment-form" onsubmit="handleCollectPaymentSubmit(event, '${safeJsArg(shop.id)}')" class="space-y-3 text-xs">
+          <div>
+            <label for="payment-amount" class="block font-semibold text-slate-700 mb-1">Amount Collected (₹) *</label>
+            <div class="flex gap-1.5">
+              <input type="number" step="any" min="0.01" ${currentDue > 0 ? `max="${currentDue}"` : ''} inputmode="decimal" id="payment-amount" required placeholder="Enter amount paid" value="${currentDue > 0 ? currentDue : ''}" oninput="updatePaymentDuePreview(${currentDue})" class="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              ${currentDue > 0 ? `
+                <button type="button" onclick="setPaymentQuickAmount(${currentDue}, ${currentDue})" class="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold rounded-lg text-[11px] whitespace-nowrap">Clear Full</button>
+              ` : ''}
+            </div>
+            <div id="payment-due-preview" class="mt-1.5 flex justify-between text-[11px] px-1">
+              <span class="text-slate-500">Remaining Due After Payment:</span>
+              <span id="payment-due-preview-text" class="font-bold text-emerald-600">₹0.00 (All Cleared)</span>
+            </div>
+          </div>
+
+          <div>
+            <label for="payment-mode" class="block font-semibold text-slate-700 mb-1">Payment Mode</label>
+            <select id="payment-mode" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <option value="Cash">Cash</option>
+              <option value="UPI">UPI / GPay</option>
+              <option value="Bank Transfer">Bank Transfer</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="payment-notes" class="block font-semibold text-slate-700 mb-1">Notes / Remark</label>
+            <input type="text" id="payment-notes" placeholder="e.g. Partial payment, ₹500 balance remaining" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="pt-3 flex gap-2">
+            <button type="button" onclick="closeModal()" class="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition">Cancel</button>
+            <button type="submit" class="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl shadow transition">Save Payment</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function setPaymentQuickAmount(amount, currentDue) {
+  const input = document.getElementById('payment-amount');
+  if (input) {
+    input.value = roundMoney(amount);
+    updatePaymentDuePreview(currentDue);
+  }
+}
+
+function updatePaymentDuePreview(currentDue) {
+  const input = document.getElementById('payment-amount');
+  const preview = document.getElementById('payment-due-preview-text');
+  if (!preview) return;
+  const due = roundMoney(currentDue);
+  const paid = roundMoney(Math.max(0, Number(input ? input.value : 0) || 0));
+  if (paid > due) {
+    const over = roundMoney(paid - due);
+    preview.textContent = `Exceeds due by ₹${formatCurrency(over)}!`;
+    preview.className = 'font-bold text-rose-600';
+    return;
+  }
+  const rem = roundMoney(Math.max(0, due - paid));
+  preview.textContent = rem > 0 ? `₹${formatCurrency(rem)} Still Due` : '₹0.00 (All Cleared)';
+  preview.className = rem > 0 ? 'font-bold text-amber-600' : 'font-bold text-emerald-600';
+}
+
+function handleCollectPaymentSubmit(e, shopId) {
+  e.preventDefault();
+  if (isSubmittingPayment) return;
+  isSubmittingPayment = true;
+  try {
+    const shop = state.shops.find(s => s.id === shopId);
+    if (!shop) return;
+
+    const currentDue = roundMoney(shop.previousBalance);
+    if (currentDue <= 0) {
+      alert('This shop currently has ₹0.00 pending due balance.');
+      return;
+    }
+
+    const amount = roundMoney(Number(document.getElementById('payment-amount').value) || 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      alert('Please enter a valid payment amount greater than 0.');
+      return;
+    }
+    if (amount > currentDue) {
+      alert(`Collected amount (₹${formatCurrency(amount)}) exceeds current outstanding due (₹${formatCurrency(currentDue)}). Enter up to ₹${formatCurrency(currentDue)}.`);
+      return;
+    }
+
+    const mode = document.getElementById('payment-mode').value;
+    const notes = document.getElementById('payment-notes').value.trim();
+
+    const remainingDue = roundMoney(Math.max(0, currentDue - amount));
+    shop.previousBalance = remainingDue;
+    shop.totalPaid = roundMoney((Number(shop.totalPaid) || 0) + amount);
+
+    const paymentRecord = {
+      id: 'PAY-' + Date.now().toString().slice(-6),
+      date: getSyncedNow().toISOString(),
+      shopId: shop.id,
+      shopKey: normalizeShopKey(shop.shopKey),
+      shopName: shop.name,
+      area: shop.area,
+      landmark: shop.landmark || '',
+      amount: amount,
+      remainingBalance: remainingDue,
+      mode: mode,
+      notes: notes
+    };
+
+    state.payments.push(paymentRecord);
+    saveToStorage();
+    closeModal();
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    syncWithGoogleSheet(
+      { action: 'RECORD_PAYMENT', payment: paymentRecord },
+      { successMessage: `Payment ₹${formatCurrency(amount)} saved! Remaining due for "${shop.name}": ₹${formatCurrency(remainingDue)}` }
+    );
+    showToast(remainingDue > 0
+      ? `Collected ₹${formatCurrency(amount)} from ${shop.name}. Remaining due: ₹${formatCurrency(remainingDue)}`
+      : `Collected ₹${formatCurrency(amount)} from ${shop.name}. Dues cleared!`);
+  } finally {
+    isSubmittingPayment = false;
+  }
+}
+
+function openShopLedger(shopId) {
+  const shop = state.shops.find(s => s.id === shopId);
+  if (!shop) return;
+
+  const shopSales = getMergedBills({ ignoreRecentReset: true }).filter(s => billMatchesShop(s, shop));
+  const shopPayments = state.payments.filter(p => billMatchesShop({
+    shopName: p.shopName,
+    shopId: p.shopId,
+    shopKey: p.shopKey || '',
+    area: p.area || '',
+    landmark: p.landmark || ''
+  }, shop));
+
+  const computedPurchases = shopSales.reduce((acc, s) => acc + (Number(s.subtotal !== undefined ? s.subtotal : s.totalAmount) || 0), 0);
+  const computedPaid = shopSales.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0) +
+    shopPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const displayPurchased = Math.max(roundMoney(shop.totalPurchased), roundMoney(computedPurchases));
+  const displayPaid = Math.max(roundMoney(shop.totalPaid), roundMoney(computedPaid));
+
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+        </button>
+
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-lg font-bold text-slate-900">${escapeHtml(shop.name)}</h2>
+            <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800">${escapeHtml(shop.area)}</span>
+            ${shop.shopKey ? `<span class="px-2 py-0.5 text-[10px] font-mono font-semibold rounded-full bg-slate-100 text-slate-600">${escapeHtml(shop.shopKey)}</span>` : ''}
+          </div>
+          <p class="text-xs text-slate-500">${shop.landmark ? `Landmark: ${escapeHtml(shop.landmark)} • ` : ''}Contact: ${escapeHtml(shop.phone || 'Not specified')}</p>
+        </div>
+
+        <div class="grid grid-cols-3 gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200 text-center">
+          <div>
+            <span class="text-[10px] text-slate-500 uppercase font-semibold">Total Purchases</span>
+            <div class="font-bold text-slate-900 text-sm mt-0.5">₹${formatCurrency(displayPurchased)}</div>
+          </div>
+          <div>
+            <span class="text-[10px] text-slate-500 uppercase font-semibold">Total Paid</span>
+            <div class="font-bold text-emerald-600 text-sm mt-0.5">₹${formatCurrency(displayPaid)}</div>
+          </div>
+          <div>
+            <span class="text-[10px] text-slate-500 uppercase font-semibold">Current Due</span>
+            <div class="font-bold ${(Number(shop.previousBalance) || 0) > 0 ? 'text-amber-600' : 'text-emerald-600'} text-sm mt-0.5">
+              ₹${formatCurrency(shop.previousBalance)}
+            </div>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="font-bold text-slate-900 text-xs">Past Delivery Bills (${shopSales.length})</h3>
+          ${shopSales.length === 0 ? `
+            <p class="text-xs text-slate-400 py-2 text-center">No bills recorded yet.</p>
+          ` : `
+            <div class="space-y-1.5 max-h-40 overflow-y-auto">
+              ${shopSales.slice().reverse().map(s => {
+                const sDate = parseFlexibleDate(s.date);
+                const sDateStr = sDate ? escapeHtml(sDate.toLocaleDateString()) : escapeHtml(s.displayDate || s.date || '');
+                const subInfo = s.subtotal !== undefined
+                  ? `Items: ₹${formatCurrency(s.subtotal)}${Number(s.previousBalance) > 0 ? ` + Prev Due: ₹${formatCurrency(s.previousBalance)}` : ''}`
+                  : `${s.items ? s.items.length : 0} item(s)`;
+                return `
+                  <div class="p-2.5 bg-slate-50 rounded-lg border border-slate-100 flex justify-between items-center text-xs">
+                    <div>
+                      <span class="font-semibold text-slate-900">${escapeHtml(s.id)}</span>
+                      <span class="text-slate-500 text-[10px] block">${sDateStr} • ${subInfo}</span>
+                    </div>
+                    <div class="text-right">
+                      <span class="font-bold text-slate-900">Net: ₹${formatCurrency(s.totalAmount)}</span>
+                      <span class="text-[10px] block">
+                        <span class="text-emerald-600">Paid: ₹${formatCurrency(s.amountPaid)}</span>
+                        ${Number(s.remainingBalance) > 0 ? ` • <span class="text-amber-600 font-semibold">Due: ₹${formatCurrency(s.remainingBalance)}</span>` : ' • <span class="text-slate-400">Cleared</span>'}
+                      </span>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="font-bold text-slate-900 text-xs">Due Payments Collected (${shopPayments.length})</h3>
+          ${shopPayments.length === 0 ? `
+            <p class="text-xs text-slate-400 py-2 text-center">No separate due payments collected yet.</p>
+          ` : `
+            <div class="space-y-1.5 max-h-36 overflow-y-auto">
+              ${shopPayments.slice().reverse().map(p => {
+                const pDate = parseFlexibleDate(p.date);
+                const pDateStr = pDate ? escapeHtml(pDate.toLocaleDateString()) : escapeHtml(p.date || '');
+                return `
+                  <div class="p-2.5 bg-emerald-50/50 rounded-lg border border-emerald-100 flex justify-between items-center text-xs">
+                    <div>
+                      <span class="font-semibold text-slate-900">${escapeHtml(p.id)}</span>
+                      <span class="text-slate-500 text-[10px] block">${pDateStr} • ${escapeHtml(p.mode || 'Cash')}${p.notes ? ' • ' + escapeHtml(p.notes) : ''}</span>
+                    </div>
+                    <div class="text-right">
+                      <span class="font-bold text-emerald-700">+ Paid ₹${formatCurrency(p.amount)}</span>
+                      ${p.remainingBalance !== undefined ? `<span class="text-[10px] block ${Number(p.remainingBalance) > 0 ? 'text-amber-600' : 'text-emerald-600'}">${Number(p.remainingBalance) > 0 ? `Rem Due: ₹${formatCurrency(p.remainingBalance)}` : 'Cleared'}</span>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="pt-3 flex gap-2 border-t border-slate-100">
+          <button type="button" onclick="startSaleForShop('${safeJsArg(shop.id)}'); closeModal();" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition">
+            Create New Bill
+          </button>
+          <button type="button" onclick="openCollectPaymentModal('${safeJsArg(shop.id)}')" class="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs transition">
+            Pay Dues
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+// -------------------------------------------------------------
+// SUPPLIERS & STOCK PURCHASES (Synced with SUPPLIERS sheet)
+// -------------------------------------------------------------
+function renderSuppliersView() {
+  return `
+    <div class="space-y-6">
+      <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+        <div>
+          <h1 class="text-2xl font-bold text-slate-900">Suppliers &amp; Inward Purchases</h1>
+          <p class="text-sm text-slate-500">Manage beverage manufacturers, tea estates, and record restock shipments.</p>
+        </div>
+        <button type="button" onclick="openAddSupplierModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+          <i data-lucide="plus-circle" class="w-4 h-4"></i>
+          <span>Add New Supplier</span>
+        </button>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        ${state.suppliers.map(sup => `
+          <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700">Supplier</span>
+              <span class="text-xs text-slate-400">${escapeHtml(sup.id)}</span>
+            </div>
+            <div>
+              <h3 class="font-bold text-slate-900 text-base">${escapeHtml(sup.name)}</h3>
+              <p class="text-xs text-slate-500 mt-0.5">${escapeHtml(sup.contactPerson || '')}</p>
+            </div>
+            <div class="text-xs text-slate-600 space-y-1 pt-2 border-t border-slate-100">
+              <div class="flex items-center gap-1.5">
+                <i data-lucide="phone" class="w-3.5 h-3.5 text-slate-400"></i>
+                <span>${escapeHtml(sup.phone || '—')}</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <i data-lucide="map-pin" class="w-3.5 h-3.5 text-slate-400"></i>
+                <span>${escapeHtml(sup.address || '—')}</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <i data-lucide="package" class="w-3.5 h-3.5 text-slate-400"></i>
+                <span>${escapeHtml(sup.productsSupplied || 'All')}</span>
+              </div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function openAddSupplierModal() {
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+
+        <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+          <i data-lucide="truck" class="w-5 h-5 text-blue-600"></i>
+          <span>Add New Supplier</span>
+        </h2>
+
+        <form id="add-supplier-form" onsubmit="handleAddSupplierSubmit(event)" class="space-y-3 text-xs">
+          <div>
+            <label for="new-sup-name" class="block font-semibold text-slate-700 mb-1">Company / Supplier Name *</label>
+            <input type="text" id="new-sup-name" required placeholder="e.g. Tata Consumer Products Depot" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="new-sup-contact" class="block font-semibold text-slate-700 mb-1">Contact Person</label>
+              <input type="text" id="new-sup-contact" placeholder="Area Sales Executive" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            </div>
+            <div>
+              <label for="new-sup-phone" class="block font-semibold text-slate-700 mb-1">Phone Number</label>
+              <input type="tel" id="new-sup-phone" placeholder="9876543210" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            </div>
+          </div>
+
+          <div>
+            <label for="new-sup-prods" class="block font-semibold text-slate-700 mb-1">Products Supplied</label>
+            <input type="text" id="new-sup-prods" placeholder="e.g. Tea Dust, Boost, Horlicks" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="pt-3 flex gap-2">
+            <button type="button" onclick="closeModal()" class="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition">Cancel</button>
+            <button type="submit" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow transition">Save Supplier</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function handleAddSupplierSubmit(e) {
+  e.preventDefault();
+  const name = document.getElementById('new-sup-name').value.trim();
+  const contact = (document.getElementById('new-sup-contact')?.value || '').trim();
+  const phone = (document.getElementById('new-sup-phone')?.value || '').trim();
+  const prods = (document.getElementById('new-sup-prods')?.value || '').trim();
+
+  if (!name) return;
+
+  const existing = (state.suppliers || []).find(s => normalizeProductName(s.name) === normalizeProductName(name));
+  if (existing) {
+    existing.contactPerson = contact;
+    existing.phone = phone;
+    existing.productsSupplied = prods;
+    saveToStorage();
+    closeModal();
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    syncWithGoogleSheet(
+      { action: 'ADD_SUPPLIER', supplier: existing },
+      { successMessage: `Supplier "${name}" updated in Google Sheet!` }
+    );
+    showToast(`Supplier ${name} updated!`);
+    return;
+  }
+
+  const newSup = {
+    id: nextEntityId(state.suppliers, 'SUP'),
+    name: name,
+    contactPerson: contact,
+    phone: phone,
+    productsSupplied: prods
+  };
+
+  state.suppliers.push(newSup);
+  saveToStorage();
+  closeModal();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  syncWithGoogleSheet(
+    { action: 'ADD_SUPPLIER', supplier: newSup },
+    { successMessage: `Supplier "${name}" synced to Google Sheet!` }
+  );
+  showToast(`Supplier ${name} added & syncing...`);
+}

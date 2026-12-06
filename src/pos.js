@@ -1,0 +1,789 @@
+/**
+ * MOHANA TRADERS — ROUTE POS, BILLING CHECKOUT, RECEIPTS & WHATSAPP SHARE
+ * Domain module: Taken-goods POS cart, Credit/Cash/UPI mode transitions, float-safe totals,
+ * overpayment/change calculation, deleted-shop safety, and multi-device receipt printing.
+ */
+
+function getBuyableDailyProducts() {
+  const cartQtyByNorm = {};
+  (state.cart || []).forEach(c => {
+    const norm = normalizeProductName(c.name);
+    cartQtyByNorm[norm] = (cartQtyByNorm[norm] || 0) + (Number(c.qty) || 0);
+  });
+
+  return state.products
+    .map(p => {
+      const norm = normalizeProductName(p.name);
+      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === norm);
+      const takenQty = dt ? (Number(dt.taken) || 0) : 0;
+      const soldQty = dt ? (Number(dt.sales) || 0) : 0;
+      const remainingBeforeCart = Math.max(0, takenQty - soldQty);
+      const inCart = cartQtyByNorm[norm] || 0;
+      const remainingAfterCart = Math.max(0, remainingBeforeCart - inCart);
+      return {
+        ...p,
+        takenQty,
+        soldQty,
+        remainingBeforeCart,
+        inCart,
+        remainingAfterCart
+      };
+    })
+    .filter(p => p.takenQty > 0);
+}
+
+function getFilteredPOSProducts() {
+  const buyable = getBuyableDailyProducts();
+  const cat = state.posCategory || 'All';
+  const query = (state.posSearchQuery || '').toLowerCase().trim();
+
+  return buyable.filter(p => {
+    const matchCat = cat === 'All' || p.category === cat;
+    const matchQuery = !query || p.name.toLowerCase().includes(query) || (p.category && p.category.toLowerCase().includes(query));
+    return matchCat && matchQuery;
+  });
+}
+
+function renderPOSView() {
+  const currentShop = state.shops.find(s => s.id === state.currentShopId);
+  const filteredShops = state.activeRoute === 'All'
+    ? state.shops
+    : state.shops.filter(s => s.area === state.activeRoute);
+  const dupShopNames = getShopDuplicateNameSet(state.shops);
+
+  const buyableAll = getBuyableDailyProducts();
+  const filteredBuyable = getFilteredPOSProducts();
+
+  const cartSubtotal = roundMoney(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0));
+  const shopPrevBalance = currentShop ? roundMoney(currentShop.previousBalance) : 0;
+  const netTotalPayable = roundMoney(cartSubtotal + shopPrevBalance);
+  const activeMode = ['Cash', 'UPI', 'Credit'].includes(state.posPaymentMode) ? state.posPaymentMode : 'Cash';
+  const defaultPaid = activeMode === 'Credit' ? 0 : (cartSubtotal > 0 ? cartSubtotal : '');
+  const numericDefaultPaid = defaultPaid === '' ? 0 : Number(defaultPaid);
+  const initialRem = roundMoney(Math.max(0, netTotalPayable - numericDefaultPaid));
+
+  return `
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <!-- Left Column: Customer & Product Selector -->
+      <div class="lg:col-span-7 space-y-5">
+        <!-- Customer Selection Box -->
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 class="font-bold text-slate-900 flex items-center gap-2">
+              <i data-lucide="user-check" class="w-5 h-5 text-blue-600"></i>
+              <span>Select Customer / Shop</span>
+            </h2>
+            <div class="flex flex-wrap gap-1 text-xs">
+              ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
+                <button type="button" onclick="setPOSRoute('${safeJsArg(r)}')" class="px-2.5 py-1 rounded-lg font-medium transition ${state.activeRoute === r ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+                  ${escapeHtml(r)}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="relative">
+            <label for="pos-shop-select" class="block text-xs font-semibold text-slate-500 mb-1">Search or Choose from ${filteredShops.length} Shops</label>
+            <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
+              <option value="">-- Choose a Shop --</option>
+              ${filteredShops.map(s => {
+                const isDup = dupShopNames.has(normalizeProductName(s.name));
+                const locParts = [escapeHtml(s.area)];
+                if (s.landmark) locParts.push(escapeHtml(s.landmark));
+                const idHint = (isDup && s.shopKey) ? ` [${escapeHtml(s.shopKey)}]` : '';
+                return `
+                  <option value="${escapeHtml(s.id)}" ${s.id === state.currentShopId ? 'selected' : ''}>
+                    ${escapeHtml(s.name)} (${locParts.join(' • ')})${idHint}${Number(s.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(s.previousBalance) : ''}
+                  </option>
+                `;
+              }).join('')}
+            </select>
+          </div>
+
+          ${currentShop ? `
+            <div class="p-3 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex items-center justify-between text-xs gap-2">
+              <div>
+                <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
+                <span class="text-slate-500 ml-2">(${escapeHtml(currentShop.area)})</span>
+                <div class="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                  ${currentShop.landmark ? `<span class="font-medium text-slate-700">Landmark: ${escapeHtml(currentShop.landmark)}</span><span>•</span>` : ''}
+                  <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200 text-slate-600">ID: ${escapeHtml(currentShop.shopKey || currentShop.id)}</span>
+                </div>
+                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-700 mt-1">Pending Due will be added to today's bill</span>` : ''}
+              </div>
+              <div class="text-right shrink-0">
+                <span class="text-slate-600 block">Previous Balance Due:</span>
+                <span class="font-extrabold text-sm ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
+                  ₹${formatCurrency(shopPrevBalance)}
+                </span>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+
+        <!-- Daily Goods Picker (Taken Products Only) -->
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
+          <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+            <div>
+              <h2 class="font-bold text-slate-900 flex items-center gap-2">
+                <i data-lucide="package-check" class="w-5 h-5 text-emerald-600"></i>
+                <span>Daily Goods for Sale (${buyableAll.length} Taken)</span>
+              </h2>
+              <p class="text-[11px] text-slate-500">Only products marked as Taken in Daily Goods appear here.</p>
+            </div>
+            <div class="flex items-center gap-2 w-full sm:w-auto">
+              <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <button type="button" onclick="switchTab('daily-goods')" class="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs whitespace-nowrap">
+                Manage
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap gap-1 text-xs" id="pos-category-filters">
+            ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(cat => `
+              <button type="button" onclick="filterPOSCategory('${safeJsArg(cat)}')" class="px-2.5 py-1 rounded-md font-medium ${(state.posCategory || 'All') === cat ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}" data-cat-btn="${escapeHtml(cat)}">${escapeHtml(cat)}</button>
+            `).join('')}
+          </div>
+
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1" id="pos-product-grid">
+            ${renderPOSProductCards(filteredBuyable, buyableAll.length)}
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Cart & Billing Screen -->
+      <div class="lg:col-span-5 space-y-5">
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4 sticky top-4">
+          <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+            <h2 class="font-bold text-slate-900 flex items-center gap-2">
+              <i data-lucide="shopping-cart" class="w-5 h-5 text-blue-600"></i>
+              <span>Current Order Bill</span>
+            </h2>
+            ${state.cart.length > 0 ? `
+              <button type="button" onclick="clearCart()" class="text-xs text-rose-600 hover:text-rose-800 font-medium">Clear All</button>
+            ` : ''}
+          </div>
+
+          <!-- Cart Item List -->
+          <div class="space-y-2 min-h-[160px] max-h-[260px] overflow-y-auto pr-1">
+            ${state.cart.length === 0 ? `
+              <div class="text-center py-10 text-slate-400">
+                <i data-lucide="shopping-bag" class="w-8 h-8 mx-auto mb-2 opacity-40"></i>
+                <p class="text-xs">No items added yet. Tap any Daily Good to add.</p>
+              </div>
+            ` : state.cart.map(item => `
+              <div class="flex items-center justify-between p-2.5 bg-slate-50 rounded-xl border border-slate-200/60 text-xs">
+                <div class="flex-1 pr-2">
+                  <div class="font-bold text-slate-900">${escapeHtml(item.name)}</div>
+                  <div class="text-slate-500">₹${item.rate} / ${escapeHtml(item.unit || 'pkt')}</div>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" onclick="updateCartQty('${safeJsArg(item.productId)}', ${item.qty - 1})" aria-label="Decrease quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
+                  <span class="w-8 text-center font-bold text-slate-900 text-sm">${item.qty}</span>
+                  <button type="button" onclick="updateCartQty('${safeJsArg(item.productId)}', ${item.qty + 1})" aria-label="Increase quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
+                </div>
+                <div class="w-20 text-right font-bold text-slate-900 text-sm">
+                  ₹${formatCurrency(item.qty * item.rate)}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          <!-- Billing Calculation Summary -->
+          <div class="border-t border-slate-200 pt-3 space-y-2 text-xs">
+            <div class="flex justify-between text-slate-600">
+              <span>Today's Items Subtotal:</span>
+              <span class="font-bold text-slate-900 text-sm">₹${formatCurrency(cartSubtotal)}</span>
+            </div>
+            <div class="flex justify-between text-slate-600">
+              <span>Shop Previous Due:</span>
+              <span class="font-bold ${shopPrevBalance > 0 ? 'text-amber-600' : 'text-slate-500'} text-sm">₹${formatCurrency(shopPrevBalance)}</span>
+            </div>
+            <div class="flex justify-between text-slate-900 font-extrabold text-base border-t border-slate-100 pt-2">
+              <span>Total Payable (Bill + Due):</span>
+              <span class="text-blue-600">₹${formatCurrency(netTotalPayable)}</span>
+            </div>
+          </div>
+
+          <!-- Payment Input Section -->
+          <div class="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3">
+            <div>
+              <label for="pos-amount-paid" class="block text-xs font-bold text-slate-700 mb-1">Amount Paid (₹)</label>
+              <div class="flex gap-2">
+                <input type="number" step="any" min="0" inputmode="decimal" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${defaultPaid}" class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700 whitespace-nowrap">Full (₹${formatCurrency(netTotalPayable)})</button>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between text-xs">
+              <span class="text-slate-600">Payment Mode:</span>
+              <div class="flex gap-2">
+                ${['Cash', 'UPI', 'Credit'].map(mode => `
+                  <label class="inline-flex items-center gap-1 cursor-pointer">
+                    <input type="radio" name="pos-payment-mode" value="${mode}" ${activeMode === mode ? 'checked' : ''} onchange="onChangePaymentMode('${mode}')" class="text-blue-600">
+                    <span>${mode}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="flex justify-between items-center text-xs pt-1 border-t border-slate-200" id="pos-balance-display">
+              <span class="text-slate-600 font-medium" id="pos-balance-label">New Remaining Due (Added to Shop):</span>
+              <span class="font-bold text-amber-600 text-sm" id="pos-remaining-bal-text">
+                ₹${formatCurrency(initialRem)}
+              </span>
+            </div>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="space-y-2 pt-1">
+            <button type="button" onclick="completeSale('print')" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2 active:scale-98">
+              <i data-lucide="printer" class="w-5 h-5"></i>
+              <span>Save &amp; Print Bill</span>
+            </button>
+            <button type="button" onclick="completeSale('whatsapp')" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm">
+              <i data-lucide="message-circle" class="w-5 h-5"></i>
+              <span>Save &amp; Share via WhatsApp</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPOSProductCards(productsList, totalBuyableCount) {
+  const buyableTotal = totalBuyableCount !== undefined ? totalBuyableCount : getBuyableDailyProducts().length;
+  if (buyableTotal === 0) {
+    return `
+      <div class="col-span-2 sm:col-span-3 text-center py-8 px-4 border border-dashed border-amber-300 bg-amber-50/50 rounded-xl space-y-2.5">
+        <p class="text-xs font-bold text-slate-800">No Daily Goods are marked as "Taken" yet.</p>
+        <p class="text-[11px] text-slate-600">Choose products from Warehouse Stock in the Daily Goods page before creating a bill.</p>
+        <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-xs shadow transition">
+          <i data-lucide="truck" class="w-3.5 h-3.5"></i>
+          <span>Open Daily Goods</span>
+        </button>
+      </div>
+    `;
+  }
+  if (!productsList || productsList.length === 0) {
+    return `<div class="col-span-2 sm:col-span-3 text-center py-6 text-slate-400 text-xs">No matching taken products</div>`;
+  }
+  return productsList.map(p => {
+    const soldOut = p.remainingAfterCart <= 0;
+    return `
+      <button type="button" ${soldOut ? 'disabled' : `onclick="addToCart('${safeJsArg(p.id)}')"`} class="text-left p-3 rounded-xl border transition select-none flex flex-col justify-between group ${
+        soldOut
+          ? 'bg-slate-100 border-slate-200 opacity-60 cursor-not-allowed'
+          : 'bg-slate-50 hover:bg-blue-50/60 border-slate-200/80 hover:border-blue-300 cursor-pointer'
+      }">
+        <div>
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">${escapeHtml(p.category)}</span>
+            <span class="px-1.5 py-0.5 text-[10px] font-bold rounded-full ${soldOut ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">
+              ${soldOut ? 'Sold Out' : `Left: ${p.remainingAfterCart}`}
+            </span>
+          </div>
+          <div class="font-bold text-slate-900 text-xs mt-1 line-clamp-2 group-hover:text-blue-700">${escapeHtml(p.name)}</div>
+        </div>
+        <div class="mt-2 flex items-center justify-between">
+          <div>
+            <span class="text-xs font-extrabold text-blue-600 block">₹${p.rate}</span>
+            <span class="text-[10px] text-slate-400">Taken: ${p.takenQty}</span>
+          </div>
+          <span class="w-6 h-6 flex items-center justify-center rounded-md bg-white border border-slate-200 ${soldOut ? '' : 'group-hover:bg-blue-600 group-hover:text-white'} transition text-xs font-bold">${soldOut ? '0' : '+'}</span>
+        </div>
+      </button>
+    `;
+  }).join('');
+}
+
+function setupPOSEvents() {
+  // Placeholder hook preserved for backward compatibility
+}
+
+function setPOSRoute(route) {
+  state.activeRoute = route;
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function onSelectPOSShop(shopId) {
+  state.currentShopId = shopId;
+  const shop = state.shops.find(s => s.id === shopId);
+  state.currentShopKey = shop ? normalizeShopKey(shop.shopKey) : '';
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function onChangePaymentMode(mode) {
+  state.posPaymentMode = ['Cash', 'UPI', 'Credit'].includes(mode) ? mode : 'Cash';
+  const paidInput = document.getElementById('pos-amount-paid');
+  if (paidInput) {
+    if (state.posPaymentMode === 'Credit') {
+      paidInput.value = '0';
+    } else {
+      const subtotal = roundMoney(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0));
+      const curPaid = Number(paidInput.value);
+      if (paidInput.value === '' || paidInput.value === '0' || !Number.isFinite(curPaid) || curPaid === 0) {
+        paidInput.value = subtotal > 0 ? String(subtotal) : '';
+      }
+    }
+    updateChangeCalculation();
+  }
+  saveToStorage();
+}
+
+function addToCart(productId) {
+  const buyable = getBuyableDailyProducts();
+  const prod = buyable.find(p => p.id === productId);
+  if (!prod) {
+    showToast('Only products marked as Taken in Daily Goods can be sold.', true);
+    return;
+  }
+  if (prod.remainingAfterCart <= 0) {
+    showToast(`No remaining Daily Taken stock left for ${prod.name}.`, true);
+    return;
+  }
+
+  const existing = state.cart.find(c => c.productId === productId || normalizeProductName(c.name) === normalizeProductName(prod.name));
+  if (existing) {
+    if (existing.qty + 1 > prod.remainingBeforeCart) {
+      showToast(`Only ${prod.remainingBeforeCart} unit(s) of ${prod.name} available in Daily Goods.`, true);
+      return;
+    }
+    existing.qty += 1;
+  } else {
+    state.cart.push({
+      productId: prod.id,
+      name: prod.name,
+      rate: prod.rate,
+      unit: prod.unit || 'pkt',
+      qty: 1
+    });
+  }
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function updateCartQty(productId, qty) {
+  const numQty = Number(qty);
+  if (!Number.isFinite(numQty) || numQty <= 0) {
+    state.cart = state.cart.filter(c => c.productId !== productId);
+  } else {
+    const cleanQty = Math.round(numQty);
+    const item = state.cart.find(c => c.productId === productId);
+    if (!item) return;
+    const buyable = getBuyableDailyProducts();
+    const prod = buyable.find(p => p.id === productId || normalizeProductName(p.name) === normalizeProductName(item.name));
+    const maxAvail = prod ? prod.remainingBeforeCart : 0;
+    if (cleanQty > maxAvail) {
+      showToast(`Maximum ${maxAvail} available for ${item.name} in Daily Goods.`, true);
+      return;
+    }
+    item.qty = cleanQty;
+  }
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function clearCart() {
+  state.cart = [];
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function setFullPayment(amount) {
+  const input = document.getElementById('pos-amount-paid');
+  if (input) {
+    const cleanAmt = roundMoney(amount);
+    input.value = cleanAmt;
+    if (state.posPaymentMode === 'Credit' && cleanAmt > 0) {
+      state.posPaymentMode = 'Cash';
+      const cashRadio = Array.from(document.getElementsByName('pos-payment-mode')).find(r => r.value === 'Cash');
+      if (cashRadio) cashRadio.checked = true;
+    }
+    updateChangeCalculation();
+  }
+}
+
+function updateChangeCalculation() {
+  const currentShop = state.shops.find(s => s.id === state.currentShopId);
+  const cartSubtotal = roundMoney(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0));
+  const shopPrevBalance = currentShop ? roundMoney(currentShop.previousBalance) : 0;
+  const netTotalPayable = roundMoney(cartSubtotal + shopPrevBalance);
+
+  const paidInput = document.getElementById('pos-amount-paid');
+  const paid = roundMoney(Math.max(0, Number(paidInput ? paidInput.value : 0) || 0));
+  const rem = roundMoney(Math.max(0, netTotalPayable - paid));
+  const excess = paid > netTotalPayable ? roundMoney(paid - netTotalPayable) : 0;
+
+  const labelEl = document.getElementById('pos-balance-label');
+  const display = document.getElementById('pos-remaining-bal-text');
+  if (excess > 0) {
+    if (labelEl) labelEl.textContent = 'Change to Return (Excess Paid):';
+    if (display) {
+      display.textContent = '₹' + formatCurrency(excess);
+      display.className = 'font-bold text-emerald-600 text-sm';
+    }
+  } else {
+    if (labelEl) labelEl.textContent = 'New Remaining Due (Added to Shop):';
+    if (display) {
+      display.textContent = '₹' + formatCurrency(rem);
+      display.className = rem > 0 ? 'font-bold text-amber-600 text-sm' : 'font-bold text-emerald-600 text-sm';
+    }
+  }
+}
+
+function filterPOSCategory(cat) {
+  state.posCategory = cat || 'All';
+  document.querySelectorAll('[data-cat-btn]').forEach(btn => {
+    if (btn.getAttribute('data-cat-btn') === state.posCategory) {
+      btn.className = 'px-2.5 py-1 rounded-md font-medium bg-slate-900 text-white';
+    } else {
+      btn.className = 'px-2.5 py-1 rounded-md font-medium bg-slate-100 text-slate-600 hover:bg-slate-200';
+    }
+  });
+
+  const grid = document.getElementById('pos-product-grid');
+  if (grid) {
+    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
+    if (window.lucide) window.lucide.createIcons();
+  }
+}
+
+function filterPOSProducts(searchStr) {
+  state.posSearchQuery = searchStr || '';
+  const grid = document.getElementById('pos-product-grid');
+  if (grid) {
+    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
+    if (window.lucide) window.lucide.createIcons();
+  }
+}
+
+function generateUniqueBillId() {
+  const existingIds = new Set([
+    ...(state.sales || []).map(s => s && s.id),
+    ...(state.salesLog || []).map(r => r && r.id)
+  ]);
+  const base = 'BILL-' + Date.now().toString().slice(-6);
+  if (!existingIds.has(base)) return base;
+  let n = 1;
+  while (existingIds.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+}
+
+function completeSale(actionType) {
+  if (isSubmittingSale) return;
+  isSubmittingSale = true;
+  try {
+    if (!state.currentShopId) {
+      alert('Please select a customer / shop first!');
+      return;
+    }
+
+    const shop = state.shops.find(s => s.id === state.currentShopId);
+    if (!shop) {
+      state.currentShopId = '';
+      state.currentShopKey = '';
+      saveToStorage();
+      alert('The selected shop is no longer in the directory (it may have been removed in Google Sheets). Please select a shop again.');
+      renderCurrentTab();
+      if (window.lucide) window.lucide.createIcons();
+      return;
+    }
+
+    if (state.cart.length === 0) {
+      alert('Please add at least one product to the bill!');
+      return;
+    }
+
+    // Validate cart quantities (positive integers <= Daily Goods available)
+    const buyableMap = new Map(
+      getBuyableDailyProducts().map(p => [normalizeProductName(p.name), p])
+    );
+    const requestedQtyByNorm = {};
+    for (const item of state.cart) {
+      const cleanQty = parsePositiveInt(item.qty);
+      if (cleanQty === null) {
+        alert(`Invalid quantity for "${item.name}". Quantity must be a whole number >= 1.`);
+        return;
+      }
+      const norm = normalizeProductName(item.name);
+      requestedQtyByNorm[norm] = (requestedQtyByNorm[norm] || 0) + cleanQty;
+    }
+    for (const item of state.cart) {
+      const norm = normalizeProductName(item.name);
+      const dailyProd = buyableMap.get(norm);
+      if (!dailyProd || dailyProd.takenQty <= 0) {
+        alert(`"${item.name}" is not marked as Taken in Daily Goods today and cannot be billed.`);
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+        return;
+      }
+      if (requestedQtyByNorm[norm] > dailyProd.remainingBeforeCart) {
+        alert(`Insufficient Daily Goods remaining for "${item.name}". Available to sell: ${dailyProd.remainingBeforeCart}, requested: ${requestedQtyByNorm[norm]}.`);
+        renderCurrentTab();
+        if (window.lucide) window.lucide.createIcons();
+        return;
+      }
+    }
+
+    const cartSubtotal = roundMoney(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0));
+    const prevBal = roundMoney(shop.previousBalance);
+    const netTotal = roundMoney(cartSubtotal + prevBal);
+
+    const paidInput = document.getElementById('pos-amount-paid');
+    const rawPaidStr = paidInput ? String(paidInput.value).trim() : '0';
+    const rawPaidNum = rawPaidStr === '' ? 0 : Number(rawPaidStr);
+    if (!Number.isFinite(rawPaidNum) || rawPaidNum < 0) {
+      alert('Amount paid cannot be negative.');
+      return;
+    }
+
+    const modeRadios = Array.from(document.getElementsByName('pos-payment-mode'));
+    let paymentMode = state.posPaymentMode || 'Cash';
+    for (const r of modeRadios) {
+      if (r.checked) paymentMode = r.value;
+    }
+
+    const tenderedAmount = roundMoney(rawPaidNum);
+    const appliedPaid = tenderedAmount > netTotal ? netTotal : tenderedAmount;
+    const changeReturned = tenderedAmount > netTotal ? roundMoney(tenderedAmount - netTotal) : 0;
+    const remainingBalance = roundMoney(Math.max(0, netTotal - appliedPaid));
+
+    const saleRecord = {
+      id: generateUniqueBillId(),
+      date: getSyncedNow().toISOString(),
+      shopId: shop.id,
+      shopKey: normalizeShopKey(shop.shopKey),
+      shopName: shop.name,
+      area: shop.area,
+      landmark: shop.landmark || '',
+      items: state.cart.map(it => ({ ...it })),
+      subtotal: cartSubtotal,
+      previousBalance: prevBal,
+      totalAmount: netTotal,
+      amountPaid: appliedPaid,
+      tenderedAmount: tenderedAmount,
+      changeReturned: changeReturned,
+      remainingBalance: remainingBalance,
+      paymentMode: paymentMode
+    };
+
+    state.sales.push(saleRecord);
+
+    shop.previousBalance = remainingBalance;
+    shop.totalPurchased = roundMoney((Number(shop.totalPurchased) || 0) + cartSubtotal);
+    shop.totalPaid = roundMoney((Number(shop.totalPaid) || 0) + appliedPaid);
+
+    state.cart.forEach(item => {
+      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(item.name));
+      if (dt) {
+        dt.sales = (Number(dt.sales) || 0) + item.qty;
+        dt.return = Math.max(0, (Number(dt.taken) || 0) - dt.sales);
+        dt.salesPrice = roundMoney(dt.sales * (Number(dt.rate) || item.rate || 0));
+      }
+    });
+
+    if (!Array.isArray(state.salesLog)) state.salesLog = [];
+    state.salesLog.push(...saleToLogRows(saleRecord));
+
+    state.cart = [];
+    saveToStorage();
+
+    syncWithGoogleSheet(
+      { action: 'RECORD_SALE', sale: saleRecord },
+      { successMessage: `Bill ${saleRecord.id} synced to Sales Log & Daily Taken!` }
+    );
+
+    const toastMsg = changeReturned > 0
+      ? `Bill ${saleRecord.id} saved! Return change: ₹${formatCurrency(changeReturned)}`
+      : `Bill ${saleRecord.id} generated successfully!`;
+    showToast(toastMsg);
+
+    if (actionType === 'print') {
+      viewReceipt(saleRecord.id);
+    } else if (actionType === 'whatsapp') {
+      shareViaWhatsApp(saleRecord.id);
+      switchTab('pos');
+    } else {
+      switchTab('pos');
+    }
+  } finally {
+    isSubmittingSale = false;
+  }
+}
+
+// -------------------------------------------------------------
+// RECEIPT MODAL & WHATSAPP GENERATION
+// -------------------------------------------------------------
+function viewReceipt(saleId) {
+  const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
+    state.sales.find(s => s.id === saleId);
+  if (!sale) return;
+
+  const modalContainer = document.getElementById('modal-container');
+  if (!modalContainer) return;
+
+  const dtParsed = parseFlexibleDate(sale.date);
+  const receiptDateLabel = dtParsed ? escapeHtml(dtParsed.toLocaleDateString()) : escapeHtml(sale.displayDate || sale.date || '');
+  const hasSeparateSubtotal = sale.subtotal !== undefined;
+  const receiptShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+  const receiptLandmark = sale.landmark || (receiptShop && receiptShop.landmark) || '';
+  const receiptShopKey = normalizeShopKey(sale.shopKey) || (receiptShop && normalizeShopKey(receiptShop.shopKey)) || '';
+
+  modalContainer.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+        </button>
+
+        <div id="printable-receipt" class="receipt-paper p-4 text-xs font-mono text-slate-800 space-y-2">
+          <div class="text-center pb-2 border-b border-dashed border-slate-300">
+            <h2 class="text-base font-extrabold uppercase tracking-wide">MOHANA TRADERS</h2>
+            <p class="text-[10px] text-slate-600">Wholesale FMCG &amp; Beverage Distribution</p>
+            <p class="text-[10px] text-slate-500">Tollgate / Samayapuram • Ph: ${escapeHtml((state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE)}</p>
+          </div>
+
+          <div class="flex justify-between text-[11px] py-1 border-b border-dashed border-slate-300">
+            <div>
+              <span class="block font-bold">To: ${escapeHtml(sale.shopName)}</span>
+              <span class="text-slate-500">Route: ${escapeHtml(sale.area)}${receiptLandmark ? ` • ${escapeHtml(receiptLandmark)}` : ''}</span>
+              ${receiptShopKey ? `<span class="block text-[9px] text-slate-400">ID: ${escapeHtml(receiptShopKey)}</span>` : ''}
+            </div>
+            <div class="text-right">
+              <span class="block">Bill #: ${escapeHtml(sale.id)}</span>
+              <span class="text-slate-500">${receiptDateLabel}</span>
+            </div>
+          </div>
+
+          <table class="w-full text-left my-2 text-[11px]">
+            <thead>
+              <tr class="border-b border-slate-300">
+                <th class="py-1">Item</th>
+                <th class="text-center">Qty</th>
+                <th class="text-right">Rate</th>
+                <th class="text-right">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(sale.items || []).map(it => {
+                const qty = Number(it.qty) || 0;
+                const lineTotal = it.lineTotal !== undefined ? roundMoney(it.lineTotal) : roundMoney(qty * (Number(it.rate) || 0));
+                const displayRate = Number(it.rate) || (qty > 0 ? roundMoney(lineTotal / qty) : 0);
+                return `
+                  <tr class="border-b border-slate-100">
+                    <td class="py-1">${escapeHtml(it.name)}</td>
+                    <td class="text-center font-bold">${qty}</td>
+                    <td class="text-right">₹${displayRate}</td>
+                    <td class="text-right font-bold">₹${formatCurrency(lineTotal)}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+
+          <div class="border-t border-dashed border-slate-300 pt-2 space-y-1 text-[11px]">
+            ${hasSeparateSubtotal ? `
+              <div class="flex justify-between">
+                <span>Items Total:</span>
+                <span class="font-bold">₹${formatCurrency(sale.subtotal)}</span>
+              </div>
+              ${Number(sale.previousBalance) > 0 ? `
+                <div class="flex justify-between text-amber-700">
+                  <span>Previous Balance:</span>
+                  <span>₹${formatCurrency(sale.previousBalance)}</span>
+                </div>
+              ` : ''}
+            ` : ''}
+            <div class="flex justify-between font-extrabold text-sm border-t border-slate-200 pt-1">
+              <span>Net Payable:</span>
+              <span>₹${formatCurrency(sale.totalAmount)}</span>
+            </div>
+            <div class="flex justify-between text-emerald-700 font-bold">
+              <span>Amount Paid (${escapeHtml(sale.paymentMode || 'Cash')}):</span>
+              <span>₹${formatCurrency(sale.amountPaid)}</span>
+            </div>
+            ${Number(sale.changeReturned) > 0 ? `
+              <div class="flex justify-between text-slate-600">
+                <span>Change Returned:</span>
+                <span>₹${formatCurrency(sale.changeReturned)}</span>
+              </div>
+            ` : ''}
+            <div class="flex justify-between font-bold border-t border-dashed border-slate-300 pt-1 text-slate-900">
+              <span>Balance Remaining:</span>
+              <span>₹${formatCurrency(sale.remainingBalance)}</span>
+            </div>
+          </div>
+
+          <div class="text-center pt-3 text-[10px] text-slate-500 border-t border-dashed border-slate-300">
+            <p>Thank you for your business!</p>
+            <p>Mohana Traders • Wholesale &amp; Retail Delivery</p>
+          </div>
+        </div>
+
+        <div class="flex gap-2 pt-2 no-print">
+          <button type="button" onclick="window.print()" class="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
+            <span>Print Receipt</span>
+          </button>
+          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
+            <span>WhatsApp</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function shareViaWhatsApp(saleId) {
+  const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
+    state.sales.find(s => s.id === saleId);
+  if (!sale) return;
+
+  const dtParsed = parseFlexibleDate(sale.date);
+  const dateStr = dtParsed ? dtParsed.toLocaleDateString() : String(sale.displayDate || sale.date || '');
+  const hasSeparateSubtotal = sale.subtotal !== undefined;
+  const waShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+  const waLandmark = sale.landmark || (waShop && waShop.landmark) || '';
+  const waShopKey = normalizeShopKey(sale.shopKey) || (waShop && normalizeShopKey(waShop.shopKey)) || '';
+  let text = `🧾 *MOHANA TRADERS - DELIVERY BILL*\n`;
+  text += `Shop: *${sale.shopName}* (${sale.area}${waLandmark ? ' • ' + waLandmark : ''})\n`;
+  if (waShopKey) text += `Shop ID: ${waShopKey}\n`;
+  text += `Bill #: ${sale.id} | Date: ${dateStr}\n`;
+  text += `------------------------------------\n`;
+
+  (sale.items || []).forEach((it, idx) => {
+    const lineTotal = it.lineTotal !== undefined ? Number(it.lineTotal) : ((Number(it.qty) || 0) * (Number(it.rate) || 0));
+    text += `${idx + 1}. ${it.name} x ${it.qty} = ₹${lineTotal.toFixed(2)}\n`;
+  });
+
+  text += `------------------------------------\n`;
+  if (hasSeparateSubtotal) {
+    text += `Today's Bill: ₹${Number(sale.subtotal || 0).toFixed(2)}\n`;
+    if (Number(sale.previousBalance) > 0) {
+      text += `Previous Balance: ₹${Number(sale.previousBalance).toFixed(2)}\n`;
+      text += `*Total Amount:* ₹${Number(sale.totalAmount || 0).toFixed(2)}\n`;
+    }
+  } else {
+    text += `*Total Amount:* ₹${Number(sale.totalAmount || 0).toFixed(2)}\n`;
+  }
+  text += `Amount Paid: ₹${Number(sale.amountPaid || 0).toFixed(2)} (${sale.paymentMode || 'Cash'})\n`;
+  text += `*Remaining Balance: ₹${Number(sale.remainingBalance || 0).toFixed(2)}*\n`;
+  text += `------------------------------------\n`;
+  text += `Thank you for your business!\nMohana Traders - Ph: ${(state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE}`;
+
+  const encoded = encodeURIComponent(text);
+  const url = `https://api.whatsapp.com/send?text=${encoded}`;
+  window.open(url, '_blank');
+}

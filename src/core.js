@@ -1,0 +1,545 @@
+/**
+ * MOHANA TRADERS — CORE STATE, SESSION STORAGE, SECURITY & SHOP KEY ENGINE
+ * Domain module: Configuration, storage/session persistence, XSS/CSV sanitization,
+ * currency/integer helpers, flexible date/clock sync, and Shop ID generation/matching.
+ */
+
+// Default Deployed Google Apps Script Web App Endpoint for Mohana Traders
+const LEGACY_GOOGLE_SHEET_URLS = [
+  'https://script.google.com/macros/s/AKfycbw0kfwIfaJHrCfp2tkouZfoajizVHPmqq-qDhAzBy_LNaY4nS47-HZkXWIc9AblBnaxdg/exec',
+  'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec',
+  'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec',
+  'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec'
+];
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec';
+
+const DEFAULT_SHOP_PHONE = '9092941154';
+const LEGACY_SHOP_PHONES = ['9677353982'];
+const STORAGE_KEY = 'mohan_traders_store_v1';
+
+// Application State (persisted across mobile reloads & cross-tab updates)
+const state = {
+  currentTab: 'overview',
+  activeRoute: 'All', // 'All' | 'Tollgate' | 'Samayapuram' | 'Manachanallur'
+  homeBillsView: 'daily', // 'daily' (Fresh List) | 'recent' (All Recent Bills)
+  posCategory: 'All',
+  posSearchQuery: '',
+  posPaymentMode: 'Cash', // 'Cash' | 'UPI' | 'Credit'
+  dailyGoodsCategory: 'All',
+  dailyGoodsQuery: '',
+  prodCategory: 'All',
+  prodQuery: '',
+  shopsDueOnly: false,
+  shopSearchQuery: '',
+  salesLogQuery: '',
+  salesLogRoute: 'All',
+  products: [],
+  shops: [],
+  dailyTaken: [],
+  sales: [],
+  salesLog: [],
+  payments: [],
+  suppliers: [],
+  cart: [],
+  currentShopId: '',
+  currentShopKey: '',
+  pendingSyncQueue: [],
+  lastSyncError: null,
+  syncStatus: 'idle', // 'idle' | 'syncing' | 'online' | 'offline' | 'error'
+  backendUnsupportedAction: null,
+  settings: {
+    googleSheetUrl: DEFAULT_GOOGLE_SHEET_URL,
+    shopName: 'Mohana Traders',
+    phone: DEFAULT_SHOP_PHONE,
+    address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
+    lastSync: null,
+    dailyListResetAt: null,
+    recentListResetAt: null,
+    serverTimeOffsetMs: 0,
+    liveSheetUrl: null,
+    liveSheetId: null,
+    liveSheetName: null,
+    sheetSyncVersion: null,
+    backendVersion: null
+  }
+};
+
+let activeFlushPromise = null;
+let currentAttemptedSyncIds = new Set();
+let lastFlushNeedsFullPull = false;
+let isPullingFromSheet = false;
+let activePullPromise = null;
+let backgroundPollCounter = 0;
+let isSubmittingSale = false;
+let isSubmittingPayment = false;
+let toastHideTimer = null;
+
+const IS_LOCALE_DAY_FIRST = (() => {
+  try {
+    return new Date(2026, 11, 25).toLocaleDateString().startsWith('25');
+  } catch (e) {
+    return true;
+  }
+})();
+
+const VALID_TABS = new Set(['overview', 'pos', 'daily-goods', 'sales-log', 'products', 'shops', 'suppliers', 'settings']);
+
+/**
+ * Round monetary amount to exact 2 decimal places, eliminating binary float noise.
+ */
+function roundMoney(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Number((Math.round((num + Number.EPSILON) * 100) / 100).toFixed(2));
+}
+
+/**
+ * Validate a strict positive integer quantity (returns null when invalid/fractional/non-positive).
+ */
+function parsePositiveInt(rawVal) {
+  if (rawVal === '' || rawVal === null || rawVal === undefined) return null;
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num)) return null;
+  return num;
+}
+
+function normalizeTabName(tabName) {
+  if (tabName === 'daily-load') return 'daily-goods';
+  return VALID_TABS.has(tabName) ? tabName : 'overview';
+}
+
+function getTabFromHash() {
+  if (typeof window === 'undefined' || !window.location || !window.location.hash) return 'overview';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
+  return normalizeTabName(raw);
+}
+
+function normalizeProductName(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function formatCurrency(val) {
+  const num = roundMoney(val);
+  return num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/**
+ * Escape HTML special characters including single quotes to prevent DOM/attribute XSS.
+ */
+function escapeHtml(str) {
+  if (str === undefined || str === null || str === '') return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Safely encode a value used inside a single-quoted JS literal inside an HTML onclick attribute.
+ */
+function safeJsArg(val) {
+  const jsEscaped = String(val === undefined || val === null ? '' : val)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/</g, '\\x3c')
+    .replace(/>/g, '\\x3e');
+  return escapeHtml(jsEscaped);
+}
+
+/**
+ * Format & neutralize a CSV cell against formula injection (=, +, -, @, tab, CR).
+ */
+function sanitizeCsvCell(val) {
+  if (val === undefined || val === null) return '""';
+  let str = String(val);
+  if (typeof val === 'string' && /^[\t\r ]*[=+\-@]/.test(str)) {
+    str = "'" + str;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+function isInputFocusedInMain() {
+  const active = document.activeElement;
+  const main = document.getElementById('main-content');
+  if (active && main && main.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName)) {
+    return true;
+  }
+  const modal = document.getElementById('modal-container');
+  if (modal && modal.innerHTML.trim() !== '') {
+    return true;
+  }
+  const freshDialog = document.getElementById('fresh-list-dialog');
+  const clearDailyDialog = document.getElementById('clear-daily-goods-dialog');
+  if ((freshDialog && freshDialog.open) || (clearDailyDialog && clearDailyDialog.open)) {
+    return true;
+  }
+  return false;
+}
+
+function updateNavCounts() {
+  const navLabel = document.getElementById('nav-shops-label');
+  if (navLabel) {
+    navLabel.textContent = `Shops (${state.shops.length})`;
+  }
+}
+
+/**
+ * Load persisted workspace state & mobile session drafts safely, recovering cleanly on JSON corruption.
+ */
+function loadFromStorage() {
+  let hasStoredRoute = false;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        state.products = Array.isArray(parsed.products) ? parsed.products : [];
+        state.shops = Array.isArray(parsed.shops) ? parsed.shops : [];
+        state.dailyTaken = Array.isArray(parsed.dailyTaken) ? parsed.dailyTaken : [];
+        state.sales = Array.isArray(parsed.sales) ? parsed.sales : [];
+        state.salesLog = Array.isArray(parsed.salesLog) ? parsed.salesLog : [];
+        state.payments = Array.isArray(parsed.payments) ? parsed.payments : [];
+        state.suppliers = Array.isArray(parsed.suppliers) ? parsed.suppliers : [];
+        state.cart = Array.isArray(parsed.cart) ? parsed.cart : [];
+        state.currentShopId = typeof parsed.currentShopId === 'string' ? parsed.currentShopId : '';
+        state.currentShopKey = typeof parsed.currentShopKey === 'string' ? parsed.currentShopKey : '';
+        state.posPaymentMode = ['Cash', 'UPI', 'Credit'].includes(parsed.posPaymentMode) ? parsed.posPaymentMode : 'Cash';
+        if (['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].includes(parsed.activeRoute)) {
+          state.activeRoute = parsed.activeRoute;
+          hasStoredRoute = true;
+        }
+        if (parsed.currentTab && VALID_TABS.has(normalizeTabName(parsed.currentTab))) {
+          state.currentTab = normalizeTabName(parsed.currentTab);
+        }
+        state.homeBillsView = parsed.homeBillsView === 'recent' ? 'recent' : 'daily';
+        state.pendingSyncQueue = Array.isArray(parsed.pendingSyncQueue) ? parsed.pendingSyncQueue : [];
+        state.settings = { ...state.settings, ...(parsed.settings || {}) };
+      }
+    }
+  } catch (err) {
+    console.error('Failed to parse local storage:', err);
+  }
+
+  if (!hasStoredRoute) state.activeRoute = 'All';
+
+  // Ensure default Google Sheet Web App URL is active (migrate legacy deployment URLs)
+  const savedSheetUrl = state.settings.googleSheetUrl ? state.settings.googleSheetUrl.trim() : '';
+  if (!savedSheetUrl || LEGACY_GOOGLE_SHEET_URLS.includes(savedSheetUrl)) {
+    state.settings.googleSheetUrl = DEFAULT_GOOGLE_SHEET_URL;
+  }
+  state.settings.shopName = 'Mohana Traders';
+  const savedPhone = state.settings.phone ? String(state.settings.phone).trim() : '';
+  if (!savedPhone || LEGACY_SHOP_PHONES.includes(savedPhone)) {
+    state.settings.phone = DEFAULT_SHOP_PHONE;
+  }
+
+  // Fallback to seedData if empty or corrupted
+  if (!state.shops || state.shops.length === 0) {
+    state.shops = typeof INITIAL_SHOPS !== 'undefined' ? INITIAL_SHOPS.map(s => ({ ...s })) : [];
+  }
+  ensureAllShopKeys(state.shops);
+
+  // Reconcile persisted currentShopKey -> currentShopId cleanly across reloads
+  if (state.currentShopKey) {
+    const matchedShop = state.shops.find(s => normalizeShopKey(s.shopKey) === normalizeShopKey(state.currentShopKey));
+    if (matchedShop) state.currentShopId = matchedShop.id;
+  } else if (state.currentShopId) {
+    const byId = state.shops.find(s => s.id === state.currentShopId);
+    if (byId) state.currentShopKey = normalizeShopKey(byId.shopKey);
+    else state.currentShopId = '';
+  }
+
+  if (!state.products || state.products.length === 0) {
+    state.products = typeof INITIAL_PRODUCTS !== 'undefined' ? INITIAL_PRODUCTS.map(p => ({ ...p })) : [];
+  }
+  if (!state.dailyTaken || state.dailyTaken.length === 0) {
+    state.dailyTaken = typeof INITIAL_DAILY_TAKEN !== 'undefined' ? INITIAL_DAILY_TAKEN.map(d => ({ ...d })) : [];
+  }
+  if (!state.suppliers || state.suppliers.length === 0) {
+    state.suppliers = typeof INITIAL_SUPPLIERS !== 'undefined' ? INITIAL_SUPPLIERS.map(sup => ({ ...sup })) : [];
+  }
+
+  saveToStorage();
+}
+
+function saveToStorage() {
+  try {
+    const payload = {
+      currentTab: state.currentTab,
+      activeRoute: state.activeRoute,
+      homeBillsView: state.homeBillsView,
+      posPaymentMode: state.posPaymentMode,
+      currentShopId: state.currentShopId,
+      currentShopKey: state.currentShopKey,
+      cart: state.cart,
+      products: state.products,
+      shops: state.shops,
+      dailyTaken: state.dailyTaken,
+      sales: state.sales,
+      salesLog: state.salesLog,
+      payments: state.payments,
+      suppliers: state.suppliers,
+      pendingSyncQueue: state.pendingSyncQueue,
+      settings: state.settings
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch (err) {
+    console.error('Failed to save to local storage:', err);
+    return false;
+  }
+}
+
+function syncServerClockFromResponse(result) {
+  if (!result || !result.timestamp) return;
+  const serverMs = Date.parse(result.timestamp);
+  if (!Number.isNaN(serverMs)) {
+    state.settings.serverTimeOffsetMs = serverMs - Date.now();
+  }
+}
+
+function getSyncedNow() {
+  const offset = Number(state.settings && state.settings.serverTimeOffsetMs) || 0;
+  return new Date(Date.now() + offset);
+}
+
+function parseFlexibleDate(dateVal) {
+  if (!dateVal) return null;
+  if (dateVal instanceof Date) return Number.isNaN(dateVal.getTime()) ? null : dateVal;
+  const str = String(dateVal).trim();
+  if (!str) return null;
+
+  const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s+(.+))?$/);
+  if (slashMatch) {
+    const p1 = Number(slashMatch[1]);
+    const p2 = Number(slashMatch[2]);
+    const yNum = Number(slashMatch[3]);
+    const timeStr = (slashMatch[4] || '').trim();
+
+    let dayFirst = IS_LOCALE_DAY_FIRST;
+    if (p1 > 12) dayFirst = true;
+    else if (p2 > 12) dayFirst = false;
+    else if (/\b(?:am|pm)$/i.test(timeStr) && timeStr === timeStr.toLowerCase()) dayFirst = true;
+
+    const dNum = dayFirst ? p1 : p2;
+    const mNum = dayFirst ? p2 : p1;
+    let hh = 0;
+    let mm = 0;
+    let ss = 0;
+    if (timeStr) {
+      const tm = timeStr.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+      if (tm) {
+        hh = Number(tm[1]);
+        mm = Number(tm[2]);
+        ss = Number(tm[3] || 0);
+        const mer = tm[4] ? tm[4].toLowerCase() : '';
+        if (mer === 'pm' && hh < 12) hh += 12;
+        else if (mer === 'am' && hh === 12) hh = 0;
+      }
+    }
+    const candidate = new Date(yNum, mNum - 1, dNum, hh, mm, ss);
+    if (!Number.isNaN(candidate.getTime())) return candidate;
+  }
+
+  const direct = new Date(str);
+  if (!Number.isNaN(direct.getTime())) return direct;
+  return null;
+}
+
+function isSameCalendarDay(dateA, dateB) {
+  const a = parseFlexibleDate(dateA);
+  const b = parseFlexibleDate(dateB);
+  if (!a || !b) return false;
+  return a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+}
+
+function normalizeAreaName(area) {
+  const s = String(area || '').trim().toUpperCase();
+  if (s.includes('SAMAYA')) return 'Samayapuram';
+  if (s.includes('MANACHA')) return 'Manachanallur';
+  return 'Tollgate';
+}
+
+function slugShopPart(val) {
+  let raw = String(val || '').trim();
+  if (typeof raw.normalize === 'function') {
+    raw = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+  const slug = raw.toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'NA';
+}
+
+function normalizeShopKey(key) {
+  return String(key || '').trim().toUpperCase();
+}
+
+/**
+ * Build a deterministic, human-readable Shop ID based on Name + Area + Landmark,
+ * appending __2, __3 only if two distinct branches share the exact same key.
+ */
+function buildShopKey(name, area, landmark, usedKeys) {
+  const nameSlug = slugShopPart(name);
+  const areaSlug = slugShopPart(normalizeAreaName(area));
+  const lmStr = String(landmark || '').trim();
+  const lmSlug = lmStr ? slugShopPart(lmStr) : '';
+  let base = `${nameSlug}__${areaSlug}`;
+  if (lmSlug && lmSlug !== 'NA' && lmSlug !== areaSlug) {
+    base += `__${lmSlug}`;
+  }
+  if (!usedKeys) return base;
+  let candidate = base;
+  let n = 2;
+  while (usedKeys.has(candidate)) {
+    candidate = `${base}__${n}`;
+    n++;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
+function ensureAllShopKeys(shops) {
+  if (!Array.isArray(shops)) return;
+  const usedKeys = new Set();
+  shops.forEach(s => {
+    if (!s) return;
+    const k = normalizeShopKey(s.shopKey);
+    if (k && !usedKeys.has(k)) {
+      s.shopKey = k;
+      usedKeys.add(k);
+    } else if (k) {
+      s.shopKey = '';
+    }
+  });
+  shops.forEach(s => {
+    if (!s) return;
+    s.landmark = (s.landmark === undefined || s.landmark === null) ? '' : String(s.landmark).trim();
+    if (!s.shopKey) {
+      s.shopKey = buildShopKey(s.name, s.area, s.landmark, usedKeys);
+    }
+  });
+}
+
+function getShopDuplicateNameSet(shops) {
+  const counts = new Map();
+  (shops || []).forEach(s => {
+    const n = normalizeProductName(s && s.name);
+    if (n) counts.set(n, (counts.get(n) || 0) + 1);
+  });
+  const dupSet = new Set();
+  counts.forEach((c, n) => {
+    if (c > 1) dupSet.add(n);
+  });
+  return dupSet;
+}
+
+function resolveMatchingShop(shopName, area, shopKey, landmark) {
+  const shops = state.shops || [];
+  const normKey = normalizeShopKey(shopKey);
+  if (normKey) {
+    const exactByKey = shops.find(s => normalizeShopKey(s.shopKey) === normKey);
+    if (exactByKey) return exactByKey;
+  }
+  const normShop = normalizeProductName(shopName);
+  if (!normShop) return null;
+  const matches = shops.filter(s => normalizeProductName(s.name) === normShop);
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  let pool = matches;
+  if (area) {
+    const stdArea = normalizeAreaName(area);
+    const areaMatches = matches.filter(s => normalizeAreaName(s.area) === stdArea);
+    if (areaMatches.length > 0) pool = areaMatches;
+  }
+  if (landmark) {
+    const normLm = normalizeProductName(landmark);
+    const lmMatch = pool.find(s => normalizeProductName(s.landmark) === normLm);
+    if (lmMatch) return lmMatch;
+  }
+  return pool[0];
+}
+
+function billMatchesShop(sale, shop) {
+  if (!sale || !shop) return false;
+  const saleKey = normalizeShopKey(sale.shopKey);
+  const targetKey = normalizeShopKey(shop.shopKey);
+  if (saleKey && targetKey) {
+    return saleKey === targetKey;
+  }
+  const normShop = normalizeProductName(shop.name);
+  const normSaleShop = normalizeProductName(sale.shopName);
+  if (normSaleShop && normSaleShop !== normShop) return false;
+  if (sale.shopId && shop.id) {
+    return sale.shopId === shop.id;
+  }
+  if (normSaleShop) {
+    const sameArea = !sale.area || normalizeAreaName(sale.area) === normalizeAreaName(shop.area);
+    if (!sameArea) return false;
+    const sameAreaDups = (state.shops || []).filter(
+      s => normalizeProductName(s.name) === normShop && normalizeAreaName(s.area) === normalizeAreaName(shop.area)
+    );
+    if (sameAreaDups.length > 1) {
+      if (sale.landmark && shop.landmark) {
+        return normalizeProductName(sale.landmark) === normalizeProductName(shop.landmark);
+      }
+      return sameAreaDups[0].id === shop.id;
+    }
+    return true;
+  }
+  return false;
+}
+
+function nextEntityId(list, prefix) {
+  let maxNum = 0;
+  (list || []).forEach(item => {
+    const m = String((item && item.id) || '').match(/(\d+)$/);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]) || 0);
+  });
+  return `${prefix}-${String(Math.max(maxNum, (list || []).length) + 1).padStart(3, '0')}`;
+}
+
+function openQuickSale() {
+  switchTab('pos');
+}
+
+function closeModal() {
+  const container = document.getElementById('modal-container');
+  if (container) container.innerHTML = '';
+}
+
+function closeAllDialogsAndModals() {
+  closeModal();
+  const freshDialog = document.getElementById('fresh-list-dialog');
+  if (freshDialog && freshDialog.open && typeof freshDialog.close === 'function') {
+    freshDialog.close('cancel');
+  }
+  const clearDailyDialog = document.getElementById('clear-daily-goods-dialog');
+  if (clearDailyDialog && clearDailyDialog.open && typeof clearDailyDialog.close === 'function') {
+    clearDailyDialog.close('cancel');
+  }
+}
+
+function showToast(msg, isError = false) {
+  let toast = document.getElementById('toast-notification');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'toast-notification';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    toast.className = 'fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 translate-y-10 opacity-0 pointer-events-none sm:max-w-sm';
+    document.body.appendChild(toast);
+  }
+  toast.className = `fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 ${isError ? 'bg-rose-950 border border-rose-700' : 'bg-slate-900'} text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 sm:max-w-sm`;
+  toast.innerHTML = `<i data-lucide="${isError ? 'alert-circle' : 'info'}" class="w-4 h-4 shrink-0 ${isError ? 'text-rose-400' : 'text-emerald-400'}"></i><span>${escapeHtml(msg)}</span>`;
+  if (window.lucide) window.lucide.createIcons();
+  if (toastHideTimer) clearTimeout(toastHideTimer);
+  toastHideTimer = setTimeout(() => {
+    toast.classList.add('translate-y-10', 'opacity-0', 'pointer-events-none');
+  }, isError ? 5500 : 3500);
+}

@@ -1,0 +1,863 @@
+/**
+ * MOHANA TRADERS — DASHBOARD OVERVIEW, BILL RECONCILIATION & SALES LOG
+ * Domain module: Merging Sheet + local bills across devices, accurate Cash Collected
+ * (including Pay Dues collections), Fresh/Recent bill dialogs, and 12-Col Sales Log.
+ */
+
+function inferProductRateByName(productName, fallbackQty, fallbackLineTotal) {
+  const norm = normalizeProductName(productName);
+  const prod = (state.products || []).find(p => normalizeProductName(p.name) === norm);
+  if (prod && Number(prod.rate) > 0) return Number(prod.rate);
+  const dt = (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === norm);
+  if (dt && Number(dt.rate) > 0) return Number(dt.rate);
+  const q = Number(fallbackQty) || 0;
+  return q > 0 ? roundMoney((Number(fallbackLineTotal) || 0) / q) : 0;
+}
+
+function getMergedBills(options = {}) {
+  const localSales = Array.isArray(state.sales) ? state.sales : [];
+  const salesLogRows = Array.isArray(state.salesLog) ? state.salesLog : [];
+
+  const localQueuesById = new Map();
+  localSales.forEach(sale => {
+    if (!sale || !sale.id) return;
+    if (!localQueuesById.has(sale.id)) localQueuesById.set(sale.id, []);
+    localQueuesById.get(sale.id).push(sale);
+  });
+  const consumedLocalRefs = new Set();
+
+  // Group Google Sheet SALES LOG rows back into discrete bills
+  const sheetGroups = [];
+  let activeGroup = null;
+  salesLogRows.forEach(row => {
+    if (!row || (!row.id && !row.shopName && !row.date)) return;
+    const rowId = String(row.id || '').trim();
+    const rowNormShop = normalizeProductName(row.shopName);
+    const rowShopKey = normalizeShopKey(row.shopKey);
+    const rowDateStr = String(row.date || '').trim();
+    const rowPaid = roundMoney(row.amountPaid);
+    const rowBal = roundMoney(row.balance);
+
+    const canAppendToActive = Boolean(
+      activeGroup &&
+      rowId &&
+      activeGroup.id === rowId &&
+      activeGroup._normShop === rowNormShop &&
+      !(rowShopKey && activeGroup.shopKey && rowShopKey !== activeGroup.shopKey) &&
+      activeGroup.date === rowDateStr &&
+      !(rowPaid > 0 && activeGroup._hasPaidRow) &&
+      !(rowBal > 0 && activeGroup._hasBalanceRow)
+    );
+
+    if (canAppendToActive) {
+      activeGroup.rows.push(row);
+      if (!activeGroup.shopKey && rowShopKey) activeGroup.shopKey = rowShopKey;
+      activeGroup.totalAmount = roundMoney(activeGroup.totalAmount + (Number(row.total) || 0));
+      activeGroup.amountPaid = roundMoney(activeGroup.amountPaid + rowPaid);
+      if (rowPaid > 0) activeGroup._hasPaidRow = true;
+      if (rowBal > 0) {
+        activeGroup.remainingBalance = rowBal;
+        activeGroup._hasBalanceRow = true;
+      }
+      return;
+    }
+
+    activeGroup = {
+      id: rowId || `LOG-${sheetGroups.length + 1}`,
+      date: rowDateStr,
+      shopKey: rowShopKey,
+      shopName: row.shopName || '',
+      _normShop: rowNormShop,
+      area: row.area ? normalizeAreaName(row.area) : 'Tollgate',
+      cashType: row.cashType || 'Cash',
+      totalAmount: roundMoney(row.total),
+      amountPaid: rowPaid,
+      remainingBalance: Math.max(0, rowBal),
+      _hasPaidRow: rowPaid > 0,
+      _hasBalanceRow: rowBal > 0,
+      rows: [row]
+    };
+    sheetGroups.push(activeGroup);
+  });
+
+  const pendingSaleIds = new Set(
+    (state.pendingSyncQueue || [])
+      .filter(q => q && q.payload && q.payload.action === 'RECORD_SALE' && q.payload.sale && q.payload.sale.id)
+      .map(q => q.payload.sale.id)
+  );
+
+  const merged = [];
+  sheetGroups.forEach(g => {
+    const queue = localQueuesById.get(g.id);
+    if (queue && queue.length > 0) {
+      const localMatch = queue.shift();
+      consumedLocalRefs.add(localMatch);
+      const isPending = pendingSaleIds.has(g.id);
+      const gKey = normalizeShopKey(g.shopKey);
+      const lKey = normalizeShopKey(localMatch.shopKey);
+      const sheetDiffers =
+        Math.abs(g.totalAmount - (Number(localMatch.totalAmount) || 0)) > 0.01 ||
+        Math.abs(g.amountPaid - (Number(localMatch.amountPaid) || 0)) > 0.01 ||
+        Math.abs(g.remainingBalance - (Number(localMatch.remainingBalance) || 0)) > 0.01 ||
+        (gKey && lKey && gKey !== lKey) ||
+        normalizeProductName(g.shopName) !== normalizeProductName(localMatch.shopName) ||
+        normalizeAreaName(g.area) !== normalizeAreaName(localMatch.area) ||
+        String(g.cashType || 'Cash') !== String(localMatch.paymentMode || 'Cash') ||
+        (Array.isArray(localMatch.items) && g.rows.length !== localMatch.items.length);
+      if (isPending || !sheetDiffers) {
+        merged.push(localMatch);
+        return;
+      }
+    }
+
+    const matchedShop = resolveMatchingShop(g.shopName, g.area, g.shopKey);
+    const parsedDt = parseFlexibleDate(g.date);
+
+    // Reconstruct row-0 previousBalance when row-0 SALES LOG Total includes carried-over dues
+    let extractedPrevBal = 0;
+    const reconstructedItems = g.rows.map((r, idx) => {
+      const qty = Number(r.qty) || 0;
+      const rawRowTotal = roundMoney(r.total);
+      const normProd = normalizeProductName(r.productName);
+      const catalogProd = (state.products || []).find(p => normalizeProductName(p.name) === normProd) ||
+        (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === normProd);
+      const catalogRate = catalogProd && Number(catalogProd.rate) > 0 ? Number(catalogProd.rate) : 0;
+
+      if (idx === 0 && qty > 0 && catalogRate > 0) {
+        const expectedPureItemTotal = roundMoney(qty * catalogRate);
+        if (rawRowTotal > expectedPureItemTotal + 0.01) {
+          extractedPrevBal = roundMoney(rawRowTotal - expectedPureItemTotal);
+          return {
+            name: r.productName || 'Item',
+            qty: qty,
+            rate: catalogRate,
+            lineTotal: expectedPureItemTotal
+          };
+        }
+      }
+
+      const rate = qty > 0 ? roundMoney(rawRowTotal / qty) : inferProductRateByName(r.productName, qty, rawRowTotal);
+      return {
+        name: r.productName || 'Item',
+        qty: qty,
+        rate: rate,
+        lineTotal: rawRowTotal
+      };
+    });
+
+    const itemsSubtotal = roundMoney(reconstructedItems.reduce((sum, it) => sum + (Number(it.lineTotal) || 0), 0));
+
+    merged.push({
+      id: g.id,
+      date: parsedDt ? parsedDt.toISOString() : g.date,
+      displayDate: g.date,
+      shopId: matchedShop ? matchedShop.id : '',
+      shopKey: normalizeShopKey(g.shopKey) || (matchedShop ? normalizeShopKey(matchedShop.shopKey) : ''),
+      shopName: g.shopName || (matchedShop ? matchedShop.name : ''),
+      area: g.area || (matchedShop ? matchedShop.area : 'Tollgate'),
+      landmark: matchedShop ? (matchedShop.landmark || '') : '',
+      items: reconstructedItems,
+      subtotal: itemsSubtotal,
+      previousBalance: extractedPrevBal,
+      totalAmount: g.totalAmount,
+      amountPaid: g.amountPaid,
+      remainingBalance: g.remainingBalance,
+      paymentMode: g.cashType || 'Cash',
+      _fromSheet: true
+    });
+  });
+
+  // Include local/offline bills not yet present in synced SALES LOG
+  localSales.forEach(sale => {
+    if (!consumedLocalRefs.has(sale)) {
+      merged.push(sale);
+    }
+  });
+
+  const withOrder = merged.map((sale, idx) => {
+    const parsed = parseFlexibleDate(sale.date);
+    return {
+      sale,
+      idx,
+      ms: parsed ? parsed.getTime() : 0
+    };
+  });
+  withOrder.sort((a, b) => (a.ms !== b.ms ? a.ms - b.ms : a.idx - b.idx));
+
+  let resultList = withOrder.map(x => x.sale);
+  if (options.respectRecentReset && state.settings && state.settings.recentListResetAt) {
+    const recentResetMs = Date.parse(state.settings.recentListResetAt);
+    if (!Number.isNaN(recentResetMs)) {
+      resultList = resultList.filter(s => {
+        const dt = parseFlexibleDate(s.date);
+        return dt ? dt.getTime() >= recentResetMs : true;
+      });
+    }
+  }
+  return resultList;
+}
+
+function getDailyFreshBills() {
+  const syncedToday = getSyncedNow();
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetMs = resetDt ? resetDt.getTime() : 0;
+
+  return getMergedBills({ respectRecentReset: true })
+    .filter(s => {
+      const saleDate = parseFlexibleDate(s.date);
+      if (!saleDate) return false;
+      if (!isSameCalendarDay(saleDate, syncedToday)) return false;
+      if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
+      return true;
+    })
+    .slice()
+    .reverse();
+}
+
+function getEarlierTodayBillsCount() {
+  const syncedToday = getSyncedNow();
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetMs = resetDt ? resetDt.getTime() : 0;
+  if (!resetMs || Number.isNaN(resetMs)) return 0;
+
+  return getMergedBills({ respectRecentReset: true }).filter(s => {
+    const saleDate = parseFlexibleDate(s.date);
+    if (!saleDate) return false;
+    return isSameCalendarDay(saleDate, syncedToday) && saleDate.getTime() < resetMs;
+  }).length;
+}
+
+function getRecentBills() {
+  return getMergedBills({ respectRecentReset: true }).slice(-50).reverse();
+}
+
+function setHomeBillsView(view) {
+  state.homeBillsView = view === 'recent' ? 'recent' : 'daily';
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function handleBillsTabKeydown(e) {
+  const tabs = Array.from(document.querySelectorAll('.bills-tab'));
+  const currentIdx = tabs.indexOf(e.currentTarget);
+  if (currentIdx === -1) return;
+
+  let nextIdx = -1;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+    nextIdx = (currentIdx + 1) % tabs.length;
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+    nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+  } else if (e.key === 'Home') {
+    nextIdx = 0;
+  } else if (e.key === 'End') {
+    nextIdx = tabs.length - 1;
+  }
+  if (nextIdx === -1) return;
+
+  e.preventDefault();
+  const nextTab = tabs[nextIdx];
+  const view = nextTab.id === 'tab-bills-recent' ? 'recent' : 'daily';
+  setHomeBillsView(view);
+  const refreshedTab = document.getElementById(nextTab.id);
+  if (refreshedTab) refreshedTab.focus();
+}
+
+function openFreshListDialog() {
+  let dialog = document.getElementById('fresh-list-dialog');
+  if (!dialog) {
+    dialog = document.createElement('dialog');
+    dialog.id = 'fresh-list-dialog';
+    dialog.setAttribute('closedby', 'any');
+    dialog.setAttribute('aria-labelledby', 'fresh-dialog-title');
+    document.body.appendChild(dialog);
+  }
+
+  const dailyCount = getDailyFreshBills().length;
+  const totalMergedCount = getMergedBills({ respectRecentReset: true }).length;
+
+  dialog.innerHTML = `
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 p-6 space-y-4">
+      <div class="flex items-start justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="p-2 rounded-xl bg-blue-50 text-blue-600">
+            <i data-lucide="sparkles" class="w-5 h-5" aria-hidden="true"></i>
+          </div>
+          <div>
+            <h3 id="fresh-dialog-title" class="text-base font-bold text-slate-900">Start a Fresh Bills List</h3>
+            <p class="text-xs text-slate-500 mt-0.5">Choose what you want to refresh without losing Google Sheet history.</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeFreshListDialog()" aria-label="Close dialog" class="text-slate-400 hover:text-slate-600 p-1 rounded-lg">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="space-y-2.5 text-xs">
+        <button type="button" onclick="confirmMakeFreshDailyList()" class="w-full text-left p-3.5 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 transition space-y-1">
+          <div class="font-bold text-blue-900 flex items-center justify-between">
+            <span>Start Fresh Daily List (Recommended)</span>
+            <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white">Keeps Sheet Log</span>
+          </div>
+          <p class="text-slate-600">Clears the ${dailyCount} bill(s) currently shown in Fresh List (Daily) so new deliveries start cleanly. Older bills remain in Recent List and Sales Log.</p>
+        </button>
+
+        <button type="button" onclick="confirmClearAllBillsHistory()" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/50 hover:bg-rose-50 transition space-y-1">
+          <div class="font-bold text-rose-900 flex items-center justify-between">
+            <span>Clear Fresh &amp; Recent Bills View (${totalMergedCount})</span>
+            <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">Device Reset</span>
+          </div>
+          <p class="text-slate-600">Resets both Daily Fresh List and Recent List on this device cleanly for a brand-new billing cycle (Google Sheet Sales Log rows stay intact).</p>
+        </button>
+      </div>
+
+      <div class="pt-1 flex justify-end">
+        <button type="button" onclick="closeFreshListDialog()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
+      </div>
+    </div>
+  `;
+
+  if (!dialog.dataset.boundBackdrop) {
+    dialog.addEventListener('click', (ev) => {
+      if (ev.target === dialog) dialog.close('backdrop');
+    });
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const outside = (ev) => {
+        const r = dialog.getBoundingClientRect();
+        return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+      };
+      dialog.addEventListener('pointerdown', (ev) => { pressedOutside = outside(ev); });
+      dialog.addEventListener('pointerup', (ev) => { if (pressedOutside && outside(ev)) dialog.close('backdrop'); });
+    }
+    dialog.dataset.boundBackdrop = 'true';
+  }
+
+  if (window.lucide) window.lucide.createIcons();
+  dialog.showModal();
+}
+
+function closeFreshListDialog() {
+  const dialog = document.getElementById('fresh-list-dialog');
+  if (dialog && dialog.open) {
+    dialog.close('cancel');
+  }
+}
+
+function confirmMakeFreshDailyList() {
+  state.settings.dailyListResetAt = new Date().toISOString();
+  state.homeBillsView = 'daily';
+  saveToStorage();
+  closeFreshListDialog();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  showToast('Fresh daily bills list started! New bills will appear cleanly here.');
+}
+
+function restoreTodayBillsInFreshList() {
+  state.settings.dailyListResetAt = null;
+  state.homeBillsView = 'daily';
+  saveToStorage();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  showToast('Restored all delivery bills from today.');
+}
+
+function confirmClearAllBillsHistory() {
+  const nowIso = new Date().toISOString();
+  state.sales = [];
+  state.settings.dailyListResetAt = nowIso;
+  state.settings.recentListResetAt = nowIso;
+  state.homeBillsView = 'daily';
+  saveToStorage();
+  closeFreshListDialog();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+  showToast('Home bills lists cleared on this device for a fresh start.');
+}
+
+function renderOverviewView() {
+  const syncedNow = getSyncedNow();
+  const allMergedBills = getMergedBills();
+  const recentTotalCount = getMergedBills({ respectRecentReset: true }).length;
+  const todaySalesList = allMergedBills.filter(s => isSameCalendarDay(s.date, syncedNow));
+  const todayRevenue = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0));
+  const todayBillCash = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0));
+  const todayDueCollected = roundMoney(
+    (state.payments || [])
+      .filter(p => p && isSameCalendarDay(p.date, syncedNow))
+      .reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
+  );
+  const todayCash = roundMoney(todayBillCash + todayDueCollected);
+
+  const totalOutstanding = roundMoney(state.shops.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0));
+
+  const routeStats = {
+    Tollgate: { count: 0, balance: 0, sales: 0 },
+    Samayapuram: { count: 0, balance: 0, sales: 0 },
+    Manachanallur: { count: 0, balance: 0, sales: 0 }
+  };
+
+  state.shops.forEach(s => {
+    const area = s.area || 'Tollgate';
+    if (!routeStats[area]) routeStats[area] = { count: 0, balance: 0, sales: 0 };
+    routeStats[area].count++;
+    routeStats[area].balance = roundMoney(routeStats[area].balance + (Number(s.previousBalance) || 0));
+  });
+
+  todaySalesList.forEach(s => {
+    const area = normalizeAreaName(s.area || 'Tollgate');
+    if (routeStats[area]) {
+      routeStats[area].sales = roundMoney(routeStats[area].sales + (Number(s.totalAmount) || 0));
+    }
+  });
+
+  const activeBillsView = state.homeBillsView === 'recent' ? 'recent' : 'daily';
+  const dailyBills = getDailyFreshBills();
+  const recentBills = getRecentBills();
+  const earlierTodayCount = getEarlierTodayBillsCount();
+  const displayedBills = activeBillsView === 'daily' ? dailyBills : recentBills;
+  const displayedTotal = roundMoney(displayedBills.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0));
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetTimeLabel = resetDt && isSameCalendarDay(resetDt, syncedNow)
+    ? resetDt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : null;
+
+  return `
+    <div class="space-y-6">
+      <!-- Quick Hero Banner -->
+      <div class="bg-gradient-to-r from-slate-900 to-blue-900 text-white rounded-2xl p-6 shadow-md flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+        <div>
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-500/20 text-blue-200 mb-2 border border-blue-400/30">
+            Wholesale Route Operations
+          </span>
+          <h1 class="text-2xl md:text-3xl font-bold tracking-tight">Mohana Traders Dashboard</h1>
+          <p class="text-slate-300 text-sm mt-1">Managing ${state.shops.length} customer shops, ${state.products.length} products &amp; daily vehicle dispatches across Tollgate, Samayapuram &amp; Manachanallur.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" onclick="openQuickSale()" class="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl shadow transition transform active:scale-95">
+            <i data-lucide="plus-circle" class="w-5 h-5"></i>
+            <span>New Delivery Bill</span>
+          </button>
+          <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
+            <i data-lucide="truck" class="w-5 h-5"></i>
+            <span>Daily Goods</span>
+          </button>
+          <button type="button" onclick="switchTab('sales-log')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
+            <i data-lucide="clipboard-list" class="w-5 h-5"></i>
+            <span>Sales Log</span>
+          </button>
+          <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
+            <i data-lucide="building" class="w-5 h-5"></i>
+            <span>Suppliers</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- KPI Metric Cards -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+          <div class="flex items-center justify-between text-slate-500 mb-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Today's Sales</span>
+            <div class="p-2 bg-blue-50 text-blue-600 rounded-lg">
+              <i data-lucide="trending-up" class="w-5 h-5"></i>
+            </div>
+          </div>
+          <div>
+            <div class="text-2xl md:text-3xl font-bold text-slate-900">₹${formatCurrency(todayRevenue)}</div>
+            <div class="text-xs text-slate-500 mt-1">${todaySalesList.length} orders delivered today</div>
+          </div>
+        </div>
+
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+          <div class="flex items-center justify-between text-slate-500 mb-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Cash Collected</span>
+            <div class="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
+              <i data-lucide="check-circle-2" class="w-5 h-5"></i>
+            </div>
+          </div>
+          <div>
+            <div class="text-2xl md:text-3xl font-bold text-emerald-600">₹${formatCurrency(todayCash)}</div>
+            <div class="text-xs text-slate-500 mt-1">
+              ${todayDueCollected > 0
+                ? `Bills: ₹${formatCurrency(todayBillCash)} + Dues: ₹${formatCurrency(todayDueCollected)}`
+                : 'Paid in cash / UPI'}
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+          <div class="flex items-center justify-between text-slate-500 mb-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Total Customer Dues</span>
+            <div class="p-2 bg-amber-50 text-amber-600 rounded-lg">
+              <i data-lucide="wallet" class="w-5 h-5"></i>
+            </div>
+          </div>
+          <div>
+            <div class="text-2xl md:text-3xl font-bold text-amber-600">₹${formatCurrency(totalOutstanding)}</div>
+            <div class="text-xs text-slate-500 mt-1">Pending ledger balance</div>
+          </div>
+        </div>
+
+        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+          <div class="flex items-center justify-between text-slate-500 mb-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Active Shops</span>
+            <div class="p-2 bg-purple-50 text-purple-600 rounded-lg">
+              <i data-lucide="store" class="w-5 h-5"></i>
+            </div>
+          </div>
+          <div>
+            <div class="text-2xl md:text-3xl font-bold text-slate-900">${state.shops.length}</div>
+            <div class="text-xs text-slate-500 mt-1">3 Distribution Routes</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Route Cards Breakdown -->
+      <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm">
+        <h2 class="text-base font-bold text-slate-900 mb-4 flex items-center gap-2">
+          <i data-lucide="map-pin" class="w-5 h-5 text-blue-600"></i>
+          <span>Delivery Route Performance</span>
+        </h2>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          ${Object.entries(routeStats).map(([route, stats]) => `
+            <div class="p-4 rounded-xl border border-slate-200 bg-slate-50/50 hover:bg-slate-50 transition">
+              <div class="flex items-center justify-between mb-2">
+                <span class="font-bold text-slate-900 text-base">${escapeHtml(route)}</span>
+                <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800">${stats.count} Shops</span>
+              </div>
+              <div class="space-y-1.5 text-xs text-slate-600">
+                <div class="flex justify-between">
+                  <span>Today's Dispatched:</span>
+                  <span class="font-semibold text-slate-900">₹${formatCurrency(stats.sales)}</span>
+                </div>
+                <div class="flex justify-between">
+                  <span>Outstanding Credit:</span>
+                  <span class="font-semibold text-amber-600">₹${formatCurrency(stats.balance)}</span>
+                </div>
+              </div>
+              <button type="button" onclick="filterRouteAndOpenShops('${safeJsArg(route)}')" class="mt-3 w-full py-1.5 text-xs font-medium text-blue-600 hover:text-blue-800 bg-white border border-slate-200 rounded-lg transition text-center">
+                View Route Shops &rarr;
+              </button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <!-- Daily Fresh Bills & Recent Bills Activity -->
+      <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-4">
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h2 id="home-bills-heading" class="text-base font-bold text-slate-900 flex items-center gap-2">
+              <i data-lucide="receipt" class="w-5 h-5 text-emerald-600"></i>
+              <span>${activeBillsView === 'daily' ? 'Daily Bills (Fresh List)' : 'Recent Delivery Bills'}</span>
+            </h2>
+            <p class="text-xs text-slate-500 mt-0.5">
+              ${activeBillsView === 'daily'
+                ? (resetTimeLabel
+                    ? `Fresh daily list started at ${escapeHtml(resetTimeLabel)} • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`
+                    : `Today's daily bills (${escapeHtml(syncedNow.toLocaleDateString())}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
+                : `Showing latest ${displayedBills.length} of ${recentTotalCount} recorded bills (₹${formatCurrency(displayedTotal)})`}
+            </p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="bills-tablist" role="tablist" aria-label="Bills list view">
+              <button type="button" role="tab" id="tab-bills-daily" class="bills-tab" aria-selected="${activeBillsView === 'daily'}" tabindex="${activeBillsView === 'daily' ? '0' : '-1'}" onclick="setHomeBillsView('daily')" onkeydown="handleBillsTabKeydown(event)">
+                <span>Fresh List (Daily)</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${dailyBills.length}</span>
+              </button>
+              <button type="button" role="tab" id="tab-bills-recent" class="bills-tab" aria-selected="${activeBillsView === 'recent'}" tabindex="${activeBillsView === 'recent' ? '0' : '-1'}" onclick="setHomeBillsView('recent')" onkeydown="handleBillsTabKeydown(event)">
+                <span>Recent List</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${recentTotalCount}</span>
+              </button>
+            </div>
+
+            <button type="button" onclick="openFreshListDialog()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs shadow-sm transition active:scale-95">
+              <i data-lucide="sparkles" class="w-4 h-4 text-emerald-400"></i>
+              <span>Make Fresh List</span>
+            </button>
+          </div>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="${activeBillsView === 'daily' ? 'tab-bills-daily' : 'tab-bills-recent'}" tabindex="0">
+          ${displayedBills.length === 0 ? `
+            <div class="text-center py-10 text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/50 px-4">
+              <i data-lucide="shopping-bag" class="w-10 h-10 mx-auto mb-2 opacity-50 text-slate-400"></i>
+              <p class="text-sm font-medium text-slate-700">
+                ${activeBillsView === 'daily'
+                  ? 'Fresh daily bills list is empty and ready for today.'
+                  : 'No recent bills recorded yet.'}
+              </p>
+              <p class="text-xs text-slate-500 mt-1">
+                ${activeBillsView === 'daily' && recentTotalCount > 0
+                  ? 'New bills created now will appear here. Earlier bills are still available in Recent List.'
+                  : 'Tap New Delivery Bill to create your first bill.'}
+              </p>
+              <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button type="button" onclick="openQuickSale()" class="text-xs bg-blue-600 text-white px-3.5 py-2 rounded-lg font-semibold hover:bg-blue-700">
+                  Create New Bill
+                </button>
+                ${activeBillsView === 'daily' && earlierTodayCount > 0 ? `
+                  <button type="button" onclick="restoreTodayBillsInFreshList()" class="text-xs bg-white border border-slate-300 text-slate-700 px-3.5 py-2 rounded-lg font-semibold hover:bg-slate-100">
+                    Show Today's Earlier Bills (${earlierTodayCount})
+                  </button>
+                ` : ''}
+                ${activeBillsView === 'daily' && recentTotalCount > 0 ? `
+                  <button type="button" onclick="setHomeBillsView('recent')" class="text-xs bg-slate-100 text-slate-700 px-3.5 py-2 rounded-lg font-semibold hover:bg-slate-200">
+                    View Recent List (${recentTotalCount})
+                  </button>
+                ` : ''}
+              </div>
+            </div>
+          ` : `
+            <div class="table-wrapper bills-table-wrapper" tabindex="0" role="region" aria-labelledby="home-bills-heading">
+              <table id="home-bills-table">
+                <caption class="visually-hidden">${activeBillsView === 'daily' ? 'Daily fresh delivery bills list' : 'Recent delivery bills list'}</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Shop Name</th>
+                    <th scope="col">Date &amp; Time</th>
+                    <th scope="col">Route</th>
+                    <th scope="col">Items</th>
+                    <th scope="col">Total (₹)</th>
+                    <th scope="col">Paid (₹)</th>
+                    <th scope="col">Balance Left (₹)</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${displayedBills.map(sale => `
+                    <tr>
+                      <th scope="row" class="font-semibold text-slate-900">
+                        <div>${escapeHtml(sale.shopName)}</div>
+                        ${sale.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(sale.shopKey)}</div>` : ''}
+                      </th>
+                      <td class="text-slate-500 text-xs">${(() => {
+                        const dt = parseFlexibleDate(sale.date);
+                        return dt ? escapeHtml(dt.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })) : escapeHtml(sale.displayDate || sale.date || '');
+                      })()}</td>
+                      <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
+                      <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
+                      <td class="font-bold text-slate-900">₹${formatCurrency(sale.totalAmount)}</td>
+                      <td class="font-semibold text-emerald-600">₹${formatCurrency(sale.amountPaid)}</td>
+                      <td class="font-semibold ${(Number(sale.remainingBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
+                        ₹${formatCurrency(sale.remainingBalance)}
+                      </td>
+                      <td>
+                        <div class="flex items-center gap-1.5">
+                          <button type="button" onclick="viewReceipt('${safeJsArg(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
+                            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
+                          </button>
+                          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
+                            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// -------------------------------------------------------------
+// EXPANDED 12-COLUMN SALES LOG VIEW (#sales-log)
+// -------------------------------------------------------------
+function saleToLogRows(sale) {
+  if (!sale) return [];
+  const dtParsed = parseFlexibleDate(sale.date);
+  const dateStr = dtParsed ? dtParsed.toLocaleString() : String(sale.date || '');
+  const items = (sale.items && sale.items.length) ? sale.items : [{ name: '—', qty: 0, rate: 0 }];
+  const prevBal = Number(sale.previousBalance) || 0;
+  return items.map((it, idx) => {
+    const qty = Number(it.qty) || 0;
+    const rate = Number(it.rate) || 0;
+    const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
+    const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
+    const lineTotal = roundMoney(qty * rate) + (idx === 0 ? prevBal : 0);
+    return {
+      date: dateStr,
+      id: sale.id,
+      shopKey: normalizeShopKey(sale.shopKey),
+      shopName: sale.shopName,
+      area: sale.area || 'Tollgate',
+      productName: it.name,
+      qty: qty,
+      remainingStock: remStock,
+      total: lineTotal,
+      amountPaid: idx === 0 ? roundMoney(sale.amountPaid) : 0,
+      balance: idx === 0 ? roundMoney(sale.remainingBalance) : 0,
+      cashType: sale.paymentMode || 'Cash'
+    };
+  });
+}
+
+function buildSalesLogRowsFromLocalSales() {
+  const rows = [];
+  state.sales.forEach(sale => {
+    rows.push(...saleToLogRows(sale));
+  });
+  return rows;
+}
+
+function getConsolidatedSalesLogRows() {
+  const sheetRows = Array.isArray(state.salesLog) ? state.salesLog : [];
+  const sheetIds = new Set(sheetRows.map(r => r && r.id).filter(Boolean));
+  const pendingIds = new Set(
+    (state.pendingSyncQueue || [])
+      .filter(q => q && q.payload && q.payload.action === 'RECORD_SALE' && q.payload.sale && q.payload.sale.id)
+      .map(q => q.payload.sale.id)
+  );
+  const unsyncedLocalRows = [];
+  state.sales.forEach(sale => {
+    if (sale && sale.id && (!sheetIds.has(sale.id) || pendingIds.has(sale.id))) {
+      if (!sheetIds.has(sale.id)) {
+        unsyncedLocalRows.push(...saleToLogRows(sale));
+      }
+    }
+  });
+  return [...sheetRows, ...unsyncedLocalRows];
+}
+
+function renderSalesLogView() {
+  const allRows = getConsolidatedSalesLogRows();
+  const route = state.salesLogRoute || 'All';
+  const query = (state.salesLogQuery || '').toLowerCase().trim();
+
+  const filteredRows = allRows.filter(r => {
+    const matchRoute = route === 'All' || r.area === route;
+    const matchQuery = !query ||
+      String(r.shopName || '').toLowerCase().includes(query) ||
+      String(r.shopKey || '').toLowerCase().includes(query) ||
+      String(r.id || '').toLowerCase().includes(query) ||
+      String(r.productName || '').toLowerCase().includes(query) ||
+      String(r.cashType || '').toLowerCase().includes(query);
+    return matchRoute && matchQuery;
+  });
+
+  const totalQty = filteredRows.reduce((a, r) => a + (Number(r.qty) || 0), 0);
+  const totalAmount = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.total) || 0), 0));
+  const totalPaid = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.amountPaid) || 0), 0));
+  const totalBalance = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.balance) || 0), 0));
+
+  return `
+    <div class="space-y-6">
+      <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+        <div>
+          <h1 class="text-2xl font-bold text-slate-900">Sales Log (Detailed 11-Column Register)</h1>
+          <p class="text-sm text-slate-500">Complete product-level breakdown synced with the Google Sheet <code>SALES LOG</code>.</p>
+        </div>
+        <button type="button" onclick="exportSalesCSV()" class="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+          <i data-lucide="download" class="w-4 h-4"></i>
+          <span>Export 11-Col CSV</span>
+        </button>
+      </div>
+
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Log Entries</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Qty Purchased</div>
+          <div class="text-xl font-bold text-blue-600 mt-1">${totalQty} Units</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total / Paid</div>
+          <div class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total Balance</div>
+          <div class="text-xl font-bold text-amber-600 mt-1">₹${formatCurrency(totalBalance)}</div>
+        </div>
+      </div>
+
+      <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
+        <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
+          ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
+            <button type="button" onclick="setSalesLogRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${route === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+              ${escapeHtml(r)}
+            </button>
+          `).join('')}
+        </div>
+        <div class="relative w-full md:w-80">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
+          <input type="text" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, ID, product, cash type..." aria-label="Search sales log" class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+      </div>
+
+      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        ${filteredRows.length === 0 ? `
+          <div class="text-center py-10 px-4 text-slate-500 text-xs">
+            <p class="font-semibold text-slate-700 text-sm">No matching Sales Log entries yet.</p>
+            <p class="mt-1">Complete a delivery bill in Route POS to record detailed product sales.</p>
+          </div>
+        ` : `
+          <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
+            <table id="sales-log-table">
+              <caption class="visually-hidden">Detailed 11-column Sales Log</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Date</th>
+                  <th scope="col">ID</th>
+                  <th scope="col">Shop</th>
+                  <th scope="col">Area</th>
+                  <th scope="col">Product Name</th>
+                  <th scope="col">Quantity Purchased</th>
+                  <th scope="col">Remaining in Stock</th>
+                  <th scope="col">Total (₹)</th>
+                  <th scope="col">Amount Paid (₹)</th>
+                  <th scope="col">Balance (₹)</th>
+                  <th scope="col">Cash Type</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filteredRows.map(r => `
+                  <tr>
+                    <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
+                    <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
+                    <th scope="row" class="font-bold text-slate-900">
+                      <div>${escapeHtml(r.shopName)}</div>
+                      ${r.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(r.shopKey)}</div>` : ''}
+                    </th>
+                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
+                    <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
+                    <td class="font-bold text-blue-600">${r.qty}</td>
+                    <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
+                    <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
+                    <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
+                    <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
+                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+}
+
+function setSalesLogRoute(route) {
+  state.salesLogRoute = route || 'All';
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function filterSalesLog(val) {
+  state.salesLogQuery = val || '';
+  renderCurrentTab();
+  const input = document.querySelector('#main-content input[aria-label="Search sales log"]');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+  if (window.lucide) window.lucide.createIcons();
+}
