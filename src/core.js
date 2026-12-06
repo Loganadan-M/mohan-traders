@@ -90,7 +90,8 @@ const VALID_TABS = new Set(['overview', 'pos', 'daily-goods', 'sales-log', 'prod
 function roundMoney(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return 0;
-  return Number((Math.round((num + Number.EPSILON) * 100) / 100).toFixed(2));
+  const rounded = Number((Math.round((num + Number.EPSILON) * 100) / 100).toFixed(2));
+  return rounded === 0 ? 0 : rounded;
 }
 
 /**
@@ -191,7 +192,7 @@ function updateNavCounts() {
 /**
  * Load persisted workspace state & mobile session drafts safely, recovering cleanly on JSON corruption.
  */
-function loadFromStorage() {
+function loadFromStorage(options = {}) {
   let hasStoredRoute = false;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -264,7 +265,9 @@ function loadFromStorage() {
     state.suppliers = typeof INITIAL_SUPPLIERS !== 'undefined' ? INITIAL_SUPPLIERS.map(sup => ({ ...sup })) : [];
   }
 
-  saveToStorage();
+  if (!options || !options.skipSave) {
+    saveToStorage();
+  }
 }
 
 function saveToStorage() {

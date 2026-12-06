@@ -304,6 +304,13 @@ function setupPOSEvents() {
 
 function setPOSRoute(route) {
   state.activeRoute = route;
+  if (route !== 'All' && state.currentShopId) {
+    const curShop = state.shops.find(s => s.id === state.currentShopId);
+    if (curShop && curShop.area !== route) {
+      state.currentShopId = '';
+      state.currentShopKey = '';
+    }
+  }
   saveToStorage();
   renderCurrentTab();
   if (window.lucide) window.lucide.createIcons();
@@ -639,7 +646,7 @@ function viewReceipt(saleId) {
   const receiptShopKey = normalizeShopKey(sale.shopKey) || (receiptShop && normalizeShopKey(receiptShop.shopKey)) || '';
 
   modalContainer.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Sales Receipt">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>

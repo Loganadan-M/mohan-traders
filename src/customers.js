@@ -209,7 +209,7 @@ function openAddShopModal() {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Add New Customer Shop">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
@@ -253,7 +253,7 @@ function openAddShopModal() {
 
           <div>
             <label for="new-shop-balance" class="block font-semibold text-slate-700 mb-1">Initial Outstanding Balance (₹)</label>
-            <input type="number" step="0.01" min="0" id="new-shop-balance" value="0" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <input type="number" step="0.01" min="0" inputmode="decimal" id="new-shop-balance" value="0" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
           <div class="pt-3 flex gap-2">
@@ -335,7 +335,7 @@ function openEditShopModal(shopId) {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Edit Shop Details">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
@@ -498,7 +498,7 @@ function openCollectPaymentModal(shopId) {
   const currentDue = roundMoney(shop.previousBalance);
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Collect Outstanding Dues">
       <div class="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
@@ -669,7 +669,7 @@ function openShopLedger(shopId) {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Shop Ledger">
       <div class="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
@@ -827,7 +827,7 @@ function openAddSupplierModal() {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Add New Supplier">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>

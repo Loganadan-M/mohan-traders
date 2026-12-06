@@ -367,7 +367,6 @@ function applyRemotePayloadToState(result) {
   }
 
   if (Array.isArray(result.payments)) {
-    const localUnsyncedPayments = (state.payments || []).filter(p => p && (pendingPaymentIds.has(p.id) || !result.payments.some(rp => rp.id === p.id && !p._syncedToSheet)));
     const syncedById = new Map();
     result.payments.forEach(rp => {
       if (!rp || !rp.id) return;
@@ -379,8 +378,9 @@ function applyRemotePayloadToState(result) {
         _syncedToSheet: true
       });
     });
-    localUnsyncedPayments.forEach(lp => {
-      if (lp && lp.id && !syncedById.has(lp.id)) {
+    (state.payments || []).forEach(lp => {
+      if (!lp || !lp.id || syncedById.has(lp.id)) return;
+      if (hasPendingSyncAll || pendingPaymentIds.has(lp.id) || !lp._syncedToSheet) {
         syncedById.set(lp.id, lp);
       }
     });

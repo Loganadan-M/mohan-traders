@@ -1,0 +1,35 @@
+name: Automated QA & Regression Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  qa-suite:
+    name: Syntax, Unit/Integration & Chromium E2E
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run syntax check & regression test suite
+        run: npm test
+
+      - name: Ensure Chromium/Chrome binary is available for E2E
+        run: |
+          if [ -x /usr/bin/google-chrome ] || [ -x /usr/bin/chromium ] || [ -x /usr/bin/chromium-browser ]; then
+            echo "Browser binary detected"
+          else
+            sudo apt-get update && sudo apt-get install -y chromium-browser
+          fi
+
+      - name: Run headless Chromium CDP End-to-End suite
+        run: npm run test:e2e

@@ -1,0 +1,1099 @@
+const assert = require('assert');
+const {
+  createMockSheet,
+  makeGasContext,
+  callGasGet,
+  callGasPost,
+  makeAppContext,
+  drainMicrotasks
+} = require('./helpers/mock_env');
+
+let passedCount = 0;
+const failures = [];
+
+function testSync(id, description, fn) {
+  try {
+    fn();
+    passedCount++;
+    console.log(`  [PASS] ${id}: ${description}`);
+  } catch (err) {
+    failures.push({ id, description, error: err });
+    console.error(`  [FAIL] ${id}: ${description}\n${err && err.message ? err.message : err}`);
+  }
+}
+
+async function testAsync(id, description, fn) {
+  try {
+    await fn();
+    passedCount++;
+    console.log(`  [PASS] ${id}: ${description}`);
+  } catch (err) {
+    failures.push({ id, description, error: err });
+    console.error(`  [FAIL] ${id}: ${description}\n${err && err.message ? err.message : err}`);
+  }
+}
+
+(async () => {
+  console.log('\n=== Suite A: Google Apps Script (Code.gs v8) Backend Regression ===');
+
+  const prodSheet = createMockSheet('PRODUCT RATE', [
+    ['SL', 'BRAND', 'RATE', 'CATEGORY'],
+    [1, '200GM BOOST(B)', 11, 'Health Drink'],
+    [2, 'TAJ  2  KG', 515, 'Tea'],
+    ['', '', '', '']
+  ], {}, 1);
+
+  const dtSheet = createMockSheet('DAILY TAKEN', [
+    ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'],
+    [1, '200GM BOOST(B)', 11, 0, 0, 0, 0],
+    [2, 'TAJ 2 KG', 515, 0, 0, 0, 0],
+    ['TOTAL', '', '', 0, 0, 0, 0]
+  ], { '3:3': '=VLOOKUP(B3,\'PRODUCT RATE\'!B:C,2,FALSE)' }, 2);
+
+  const shopsSheet = createMockSheet('SHOPS', [
+    ['SL', 'NAME', 'AREA'],
+    [1, 'SRI BALAJI BHAVAN', 'TOLGATE'],
+    [2, 'ANNAPOORNA TEA', 'SAMAYAPURAM']
+  ], {}, 3);
+
+  const sheetsMap = {
+    'PRODUCT RATE': prodSheet,
+    'DAILY TAKEN': dtSheet,
+    'SHOPS': shopsSheet
+  };
+
+  const { ctx: gasContext } = makeGasContext(sheetsMap);
+
+  testSync('GAS-01', 'PING GET & POST report API v8 and syncVersion', () => {
+    const resPost = callGasPost(gasContext, { action: 'PING' });
+    assert.strictEqual(resPost.status, 'success');
+    assert.strictEqual(resPost.version, 8);
+    const resGet = callGasGet(gasContext, { action: 'PING' });
+    assert.strictEqual(resGet.status, 'success');
+    assert.strictEqual(resGet.version, 8);
+    assert.ok(resGet.syncVersion);
+  });
+
+  let curSyncVer = '';
+  testSync('GAS-02', 'SETUP_HEADERS initializes canonical schemas across all 6 sheets', () => {
+    const res = callGasPost(gasContext, { action: 'SETUP_HEADERS' });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(res.version, 8);
+    curSyncVer = res.syncVersion;
+    assert.ok(curSyncVer);
+    assert.deepStrictEqual(prodSheet._rows[0], ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK']);
+    assert.deepStrictEqual(dtSheet._rows[0], ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE']);
+    assert.deepStrictEqual(shopsSheet._rows[0], ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID']);
+    assert.deepStrictEqual(sheetsMap['SALES LOG']._rows[0], ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID']);
+    assert.deepStrictEqual(sheetsMap['PAYMENTS LOG']._rows[0], ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']);
+    assert.deepStrictEqual(sheetsMap['SUPPLIERS']._rows[0], ['SL', 'SUPPLIER ID', 'NAME', 'CONTACT PERSON', 'PHONE', 'ADDRESS', 'PRODUCTS SUPPLIED']);
+    const hdrRes = callGasGet(gasContext, { action: 'GET_HEADERS' });
+    assert.strictEqual(hdrRes.status, 'success');
+    assert.strictEqual(hdrRes.sheets.length, 6);
+  });
+
+  testSync('GAS-03', 'GET_IF_CHANGED delta check & ScriptCache caching', () => {
+    const deltaUnchanged = callGasGet(gasContext, { action: 'GET_IF_CHANGED', since: curSyncVer });
+    assert.strictEqual(deltaUnchanged.status, 'success');
+    assert.strictEqual(deltaUnchanged.changed, false);
+    const deltaChanged = callGasGet(gasContext, { action: 'GET_IF_CHANGED', since: '0' });
+    assert.strictEqual(deltaChanged.changed, true);
+    assert.ok(deltaChanged.products.length >= 2);
+    const cachedAll = callGasGet(gasContext, { action: 'GET_ALL' });
+    assert.strictEqual(cachedAll.cached, true);
+  });
+
+  testSync('GAS-04', 'UPDATE_PRODUCT_PRICE preserves formula cells and rejects negative rates (QA-07)', () => {
+    let res = callGasPost(gasContext, { action: 'UPDATE_PRODUCT_PRICE', name: '200GM BOOST(B)', rate: 114.81, stock: 50 });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[1][2], 114.81);
+    assert.strictEqual(prodSheet._rows[1][4], 50);
+    assert.strictEqual(dtSheet._rows[1][2], 114.81);
+
+    res = callGasPost(gasContext, { action: 'UPDATE_PRODUCT_PRICE', name: 'TAJ 2 KG', rate: 530 });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[2][2], 530);
+    assert.strictEqual(dtSheet._rows[2][2], 515, 'Formula cell in DAILY TAKEN should not be overwritten');
+
+    res = callGasPost(gasContext, { action: 'UPDATE_PRODUCT_PRICE', name: '200GM BOOST(B)', rate: -50 });
+    assert.strictEqual(res.status, 'error');
+    assert.strictEqual(prodSheet._rows[1][2], 114.81);
+  });
+
+  testSync('GAS-05', 'UPDATE_PRODUCT_STOCK updates warehouse stock and rejects negatives', () => {
+    let res = callGasPost(gasContext, { action: 'UPDATE_PRODUCT_STOCK', name: 'TAJ 2 KG', stock: 30 });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[2][4], 30);
+
+    res = callGasPost(gasContext, { action: 'UPDATE_PRODUCT_STOCK', name: 'TAJ 2 KG', stock: -5 });
+    assert.strictEqual(res.status, 'error');
+    assert.strictEqual(prodSheet._rows[2][4], 30);
+  });
+
+  testSync('GAS-06', 'ADD_PRODUCT inserts cleanly above blank & TOTAL rows and rejects negative rate', () => {
+    let res = callGasPost(gasContext, { action: 'ADD_PRODUCT', product: { name: 'NEW BRAND 100G', rate: 45.75, category: 'Tea', stock: 25 } });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[3][1], 'NEW BRAND 100G');
+    assert.strictEqual(prodSheet._rows[3][2], 45.75);
+    assert.strictEqual(prodSheet._rows[3][4], 25);
+    assert.strictEqual(dtSheet._rows[3][1], 'NEW BRAND 100G');
+    assert.strictEqual(dtSheet._rows[4][0], 'TOTAL', 'TOTAL row stays at bottom');
+
+    res = callGasPost(gasContext, { action: 'ADD_PRODUCT', product: { name: 'BAD NEG ITEM', rate: -10, category: 'Tea', stock: 5 } });
+    assert.strictEqual(res.status, 'error');
+  });
+
+  testSync('GAS-07', 'ADD_DAILY_GOOD & REMOVE_DAILY_GOOD conserve warehouse stock and guard overdrafts', () => {
+    let res = callGasPost(gasContext, { action: 'ADD_DAILY_GOOD', productName: 'NEW BRAND 100G', qty: 10 });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[3][4], 15);
+    assert.strictEqual(dtSheet._rows[3][3], 10);
+    assert.strictEqual(dtSheet._rows[3][5], 10);
+
+    res = callGasPost(gasContext, { action: 'ADD_DAILY_GOOD', productName: 'NEW BRAND 100G', qty: 99 });
+    assert.strictEqual(res.status, 'error');
+    assert.strictEqual(prodSheet._rows[3][4], 15);
+
+    res = callGasPost(gasContext, { action: 'REMOVE_DAILY_GOOD', productName: 'NEW BRAND 100G', qty: 4 });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[3][4], 19);
+    assert.strictEqual(dtSheet._rows[3][3], 6);
+    assert.strictEqual(dtSheet._rows[3][5], 6);
+  });
+
+  testSync('GAS-08', 'SYNC_ALL writes DAILY TAKEN Col D-G accurately', () => {
+    const res = callGasPost(gasContext, {
+      action: 'SYNC_ALL',
+      products: [
+        { name: '200GM BOOST(B)', rate: 118, category: 'Health Drink', stock: 50 },
+        { name: 'EXTRA ITEM', rate: 12.345, category: 'Other', stock: 40 }
+      ],
+      shops: [{ name: 'NEW TEA STALL', area: 'Samayapuram' }],
+      dailyTaken: [{ productName: '200GM BOOST(B)', taken: 10, sales: 4, return: 6 }]
+    });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(res.productsUpdated, 1);
+    assert.strictEqual(res.productsAdded, 1);
+    assert.strictEqual(res.shopsAdded, 1);
+    assert.strictEqual(prodSheet._rows[1][2], 118);
+    assert.strictEqual(dtSheet._rows[1][3], 10);
+    assert.strictEqual(dtSheet._rows[1][4], 4);
+    assert.strictEqual(dtSheet._rows[1][5], 6);
+    assert.strictEqual(dtSheet._rows[1][6], 472);
+  });
+
+  testSync('GAS-09', 'Atomic guards prevent partial mutations on UPDATE_DAILY_TAKEN and SET_DAILY_GOODS errors', () => {
+    const beforeBoostTaken = dtSheet._rows[1][3];
+    let res = callGasPost(gasContext, {
+      action: 'UPDATE_DAILY_TAKEN',
+      items: [
+        { productName: '200GM BOOST(B)', taken: 99, sales: 1 },
+        { productName: 'NEW BRAND 100G', taken: 2, sales: 5 }
+      ]
+    });
+    assert.strictEqual(res.status, 'error');
+    assert.strictEqual(dtSheet._rows[1][3], beforeBoostTaken);
+
+    const stockBeforeFail = prodSheet._rows[1][4];
+    res = callGasPost(gasContext, {
+      action: 'SET_DAILY_GOODS',
+      items: [
+        { productName: '200GM BOOST(B)', taken: 15, sales: 4 },
+        { productName: 'NEW BRAND 100G', taken: 999, sales: 0 }
+      ]
+    });
+    assert.strictEqual(res.status, 'error');
+    assert.strictEqual(prodSheet._rows[1][4], stockBeforeFail);
+    assert.strictEqual(dtSheet._rows[1][3], beforeBoostTaken);
+  });
+
+  testSync('GAS-10', 'RECORD_SALE migrates legacy log, enforces Sales<=Taken (QA-09), and handles empty id (R2-05)', () => {
+    sheetsMap['SALES LOG'] = createMockSheet('SALES LOG', [
+      ['DATE', 'BILL ID', 'SHOP NAME', 'AREA / ROUTE', 'ITEMS SUMMARY', 'TOTAL BILL (₹)', 'PAID (₹)', 'BALANCE (₹)', 'MODE'],
+      ['2026-12-01', 'BILL-LEGACY', 'OLD SHOP', 'TOLGATE', '200GM BOOST(B) x1', 118, 100, 18, 'Cash']
+    ]);
+    let res = callGasPost(gasContext, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-101',
+        date: '2026-12-04T10:00:00.000Z',
+        shopName: 'SRI BALAJI BHAVAN',
+        area: 'Tollgate',
+        previousBalance: 20,
+        totalAmount: 431.75,
+        amountPaid: 300,
+        remainingBalance: 131.75,
+        paymentMode: 'UPI',
+        items: [
+          { name: '200GM BOOST(B)', qty: 2, rate: 118 },
+          { name: 'NEW BRAND 100G', qty: 3, rate: 45.75 }
+        ]
+      }
+    });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(dtSheet._rows[1][4], 6);
+    assert.strictEqual(dtSheet._rows[1][5], 4);
+    assert.strictEqual(dtSheet._rows[1][6], 708);
+    assert.strictEqual(dtSheet._rows[3][4], 3);
+    assert.strictEqual(dtSheet._rows[3][5], 3);
+    assert.strictEqual(dtSheet._rows[3][6], 137.25);
+
+    const slRows = sheetsMap['SALES LOG']._rows;
+    assert.strictEqual(slRows[0].length, 12);
+    assert.strictEqual(slRows.length, 4);
+    assert.strictEqual(slRows[2][6], 4);
+    assert.strictEqual(slRows[2][7], 256);
+    assert.strictEqual(slRows[3][8], 0);
+    assert.strictEqual(shopsSheet._rows[1][4], 131.75);
+
+    // QA-09 + R2-05: Sale when remaining daily return=0 reconciles warehouse stock & keeps Sales <= Taken; empty bill id auto-generates BILL-*
+    dtSheet._rows[1][3] = 0;
+    dtSheet._rows[1][4] = 0;
+    dtSheet._rows[1][5] = 0;
+    const stockBeforeAutoReconcile = prodSheet._rows[1][4];
+    res = callGasPost(gasContext, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: '',
+        shopName: 'SRI BALAJI BHAVAN',
+        area: 'Tollgate',
+        previousBalance: 131.75,
+        totalAmount: 367.75,
+        amountPaid: 236,
+        remainingBalance: 131.75,
+        items: [{ name: '200GM BOOST(B)', qty: 2, rate: 118 }]
+      }
+    });
+    assert.strictEqual(res.status, 'success');
+    assert.ok(String(res.saleId).startsWith('BILL-'), 'Blank sale.id generates fallback BILL-* id');
+    assert.strictEqual(dtSheet._rows[1][3], 2, 'Taken auto-reconciled to cover sales');
+    assert.strictEqual(dtSheet._rows[1][4], 2);
+    assert.ok(dtSheet._rows[1][4] <= dtSheet._rows[1][3], 'Invariant Sales <= Taken preserved');
+    assert.strictEqual(prodSheet._rows[1][4], stockBeforeAutoReconcile - 2);
+  });
+
+  testSync('GAS-11', 'RECORD_PAYMENT updates balance, rejects missing shop identifier (R2-05), and GET_ALL returns payments (QA-16)', () => {
+    let res = callGasPost(gasContext, {
+      action: 'RECORD_PAYMENT',
+      payment: { id: 'PAY-1', shopName: 'SRI BALAJI BHAVAN', amount: 31.75, notes: 'Cash due', mode: 'Cash' }
+    });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(shopsSheet._rows[1][4], 100);
+
+    res = callGasPost(gasContext, {
+      action: 'RECORD_PAYMENT',
+      payment: { id: 'PAY-BAD', amount: 50 }
+    });
+    assert.strictEqual(res.status, 'error');
+
+    const getAll = callGasGet(gasContext, { action: 'GET_ALL', force: '1' });
+    assert.ok(Array.isArray(getAll.payments) && getAll.payments.length === 1);
+    assert.strictEqual(getAll.payments[0].id, 'PAY-1');
+  });
+
+  testSync('GAS-12', 'ADD_SHOP writes phone/balance in Col 4-5 and GET_DAILY_GOODS / GET_SALES_LOG work', () => {
+    const res = callGasPost(gasContext, {
+      action: 'ADD_SHOP',
+      shop: { name: 'NEW BAKERY', area: 'Samayapuram', phone: '9998887776', previousBalance: 250 }
+    });
+    assert.strictEqual(res.status, 'success');
+    const nbRow = shopsSheet._rows.find(r => r[1] === 'NEW BAKERY');
+    assert.strictEqual(nbRow[3], '9998887776');
+    assert.strictEqual(nbRow[4], 250);
+
+    const dgRes = callGasGet(gasContext, { action: 'GET_DAILY_GOODS' });
+    assert.strictEqual(dgRes.status, 'success');
+    assert.ok(dgRes.dailyGoods.every(d => d.taken > 0));
+    const slRes = callGasGet(gasContext, { action: 'GET_SALES_LOG' });
+    assert.strictEqual(slRes.status, 'success');
+    assert.ok(slRes.salesLog.length >= 4);
+  });
+
+  testSync('GAS-13', 'RESET_DAILY_GOODS returns unsold RETURN back to warehouse stock', () => {
+    const stockBeforeReset = prodSheet._rows[3][4];
+    const unsoldReturn = dtSheet._rows[3][5];
+    const res = callGasPost(gasContext, { action: 'RESET_DAILY_GOODS' });
+    assert.strictEqual(res.status, 'success');
+    assert.strictEqual(prodSheet._rows[3][4], stockBeforeReset + unsoldReturn);
+    assert.strictEqual(dtSheet._rows[3][3], 0);
+    assert.strictEqual(dtSheet._rows[3][4], 0);
+    assert.strictEqual(dtSheet._rows[3][5], 0);
+    assert.strictEqual(dtSheet._rows[3][6], 0);
+  });
+
+  testSync('GAS-14', 'Direct Google Sheet manual edits trigger GET_IF_CHANGED and onEdit recalculates', () => {
+    const tokenBefore = callGasGet(gasContext, { action: 'PING' }).syncVersion;
+    callGasGet(gasContext, { action: 'GET_ALL' });
+    prodSheet._rows[1][2] = 199.5;
+    prodSheet._rows[1][4] = 88;
+    shopsSheet._rows[1][3] = '9092941154';
+    shopsSheet._rows[1][4] = 777;
+    dtSheet._rows[1][3] = 15;
+    dtSheet._rows[1][4] = 5;
+
+    const delta = callGasGet(gasContext, { action: 'GET_IF_CHANGED', since: tokenBefore });
+    assert.strictEqual(delta.changed, true);
+    assert.strictEqual(delta.products[0].rate, 199.5);
+    assert.strictEqual(delta.products[0].stock, 88);
+    assert.strictEqual(delta.shops[0].phone, '9092941154');
+    assert.strictEqual(delta.shops[0].previousBalance, 777);
+    assert.strictEqual(delta.dailyTaken[0].taken, 15);
+    assert.strictEqual(delta.dailyTaken[0].sales, 5);
+
+    gasContext.onEdit({ source: gasContext.SpreadsheetApp.getActiveSpreadsheet(), range: dtSheet.getRange(2, 4, 1, 1) });
+    assert.strictEqual(dtSheet._rows[1][5], 10);
+  });
+
+  testSync('GAS-15', 'Duplicate-name Shop IDs, pre-backfill routing (R2-07a), and UPDATE_SHOP key cascade', () => {
+    shopsSheet.appendRow([4, 'SRI BALAJI BHAVAN', 'SAMAYAPURAM', '', 45]);
+    callGasPost(gasContext, {
+      action: 'RECORD_PAYMENT',
+      payment: { id: 'PAY-BRANCH', shopName: 'SRI BALAJI BHAVAN', area: 'Samayapuram', amount: 25, remainingBalance: 20, mode: 'Cash' }
+    });
+    assert.strictEqual(shopsSheet._rows[1][4], 777);
+    const samBalaji = shopsSheet._rows.find(r => r[1] === 'SRI BALAJI BHAVAN' && r[2] === 'SAMAYAPURAM');
+    assert.strictEqual(samBalaji[4], 20);
+
+    let r1 = callGasPost(gasContext, { action: 'ADD_SHOP', shop: { name: 'SIVA TEA', area: 'Tollgate', landmark: '' } });
+    assert.strictEqual(r1.shop.shopKey, 'SIVA-TEA__TOLLGATE');
+    let r2 = callGasPost(gasContext, { action: 'ADD_SHOP', shop: { name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bypass Road' } });
+    assert.strictEqual(r2.shop.shopKey, 'SIVA-TEA__TOLLGATE__BYPASS-ROAD');
+    let r3 = callGasPost(gasContext, { action: 'ADD_SHOP', shop: { name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Gate' } });
+    assert.strictEqual(r3.shop.shopKey, 'SIVA-TEA__SAMAYAPURAM__TEMPLE-GATE');
+
+    // Append duplicate SIVA TEA Tollgate WITHOUT Col G Shop ID (pre-backfill!) and verify RECORD_SALE still targets __2 cleanly!
+    shopsSheet.appendRow([8, 'SIVA TEA', 'Tollgate', '', 0, '', '']);
+    const preBackfillSale = callGasPost(gasContext, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-PREBACKFILL-2',
+        shopName: 'SIVA TEA',
+        area: 'Tollgate',
+        shopKey: 'SIVA-TEA__TOLLGATE__2',
+        previousBalance: 0,
+        totalAmount: 199.5,
+        amountPaid: 0,
+        remainingBalance: 199.5,
+        paymentMode: 'Credit',
+        items: [{ name: '200GM BOOST(B)', qty: 1, rate: 199.5 }]
+      }
+    });
+    assert.strictEqual(preBackfillSale.status, 'success');
+    const sivaRowsPre = shopsSheet._rows.filter(r => r[1] === 'SIVA TEA');
+    assert.strictEqual(sivaRowsPre[0][4], 0, 'Pre-backfill #1 must stay 0');
+    assert.strictEqual(sivaRowsPre[3][4], 199.5, 'Pre-backfill #2 received ₹199.5 due directly');
+    assert.strictEqual(sivaRowsPre[3][6], 'SIVA-TEA__TOLLGATE__2', 'Col G backfilled on write');
+
+    callGasPost(gasContext, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-SIVA-SAM',
+        shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-GATE',
+        shopName: 'SIVA TEA',
+        area: 'Samayapuram',
+        landmark: 'Temple Gate',
+        previousBalance: 0,
+        totalAmount: 500,
+        amountPaid: 200,
+        remainingBalance: 300,
+        paymentMode: 'Cash',
+        items: [{ name: '200GM BOOST(B)', qty: 2, rate: 250 }]
+      }
+    });
+    callGasPost(gasContext, {
+      action: 'RECORD_PAYMENT',
+      payment: { id: 'PAY-SIVA-SAM', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-GATE', shopName: 'SIVA TEA', area: 'Samayapuram', amount: 200, remainingBalance: 100, mode: 'UPI' }
+    });
+    const updRes = callGasPost(gasContext, {
+      action: 'UPDATE_SHOP',
+      oldShopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-GATE',
+      shop: { name: 'SIVA TEA', area: 'Samayapuram', phone: '9876500001', landmark: 'East Tower', shopKey: 'SIVA-TEA__SAMAYAPURAM__EAST-TOWER' }
+    });
+    assert.strictEqual(updRes.status, 'success');
+    const refreshedSiva = shopsSheet._rows.filter(r => r[1] === 'SIVA TEA');
+    assert.strictEqual(refreshedSiva[2][4], 100);
+    assert.strictEqual(refreshedSiva[2][6], 'SIVA-TEA__SAMAYAPURAM__EAST-TOWER');
+    const sivaLog = sheetsMap['SALES LOG']._rows.find(r => r[1] === 'BILL-SIVA-SAM');
+    assert.strictEqual(sivaLog[11], 'SIVA-TEA__SAMAYAPURAM__EAST-TOWER');
+    const sivaPay = sheetsMap['PAYMENTS LOG']._rows.find(r => r[1] === 'PAY-SIVA-SAM');
+    assert.strictEqual(sivaPay[6], 'SIVA-TEA__SAMAYAPURAM__EAST-TOWER');
+  });
+
+  testSync('GAS-16', 'LockService acquires and releases lock cleanly on success and failure (QA-19)', () => {
+    const sheets = {
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '200GM BOOST(B)', 100, 'Health Drink', 50]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID']])
+    };
+    const { ctx: gas } = makeGasContext(sheets);
+    callGasPost(gas, { action: 'UPDATE_PRODUCT_STOCK', name: '200GM BOOST(B)', stock: 45 });
+    callGasPost(gas, { action: 'UPDATE_PRODUCT_PRICE', name: '200GM BOOST(B)', rate: -10 });
+    const counts = gas.__getLockCounts();
+    assert.strictEqual(counts.acquire, 2);
+    assert.strictEqual(counts.release, 2);
+  });
+
+  testSync('GAS-17', 'Formula injection cells prefixed cleanly before Sheet write (QA-21)', () => {
+    const sheets = { 'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID']]) };
+    const { ctx: gas } = makeGasContext(sheets);
+    callGasPost(gas, { action: 'ADD_SHOP', shop: { name: '=1+1', area: 'Tollgate' } });
+    assert.strictEqual(sheets['SHOPS']._rows[1][1], "'=1+1");
+  });
+
+  testSync('GAS-18', 'ADD_SUPPLIER persists supplier to SUPPLIERS sheet and returns updated list', () => {
+    const supRes = callGasPost(gasContext, {
+      action: 'ADD_SUPPLIER',
+      supplier: { id: 'SUP-90', name: 'TATA DEPOT', contact: 'Ramesh', phone: '9000111222', address: 'Trichy', products: 'Tea' }
+    });
+    assert.strictEqual(supRes.status, 'success');
+    assert.ok(supRes.suppliers.some(s => s.name === 'TATA DEPOT' && s.id === 'SUP-90'));
+  });
+
+  console.log('\n=== Suite B: Frontend Domain Logic, Offline Queue, Sync & Round-1/2 QA ===');
+
+  testSync('FE-01', 'Seed Data Integrity: 212 unique shopKeys & 52 valid products (QA-04)', () => {
+    const ctx = makeAppContext();
+    const st = ctx.__stateRef;
+    const keySet = new Set(st.shops.map(s => s.shopKey));
+    assert.strictEqual(st.shops.length, 212);
+    assert.strictEqual(keySet.size, 212);
+    assert.strictEqual(st.products.length, 52);
+    assert.ok(st.shops.every(s => Number(s.previousBalance) >= 0 && Number.isFinite(Number(s.previousBalance))));
+    assert.ok(st.products.every(p => Number(p.rate) > 0 && Number(p.stock) >= 0));
+  });
+
+  testSync('FE-02', 'Stock conservation across Daily Take -> Adjust -> Sale -> Remove Unsold -> Reset (QA-05)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'TEST SHOP', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 0, sales: 0, return: 0, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+    ctx.addProductToDailyGoods('PRD-001', 15);
+    assert.strictEqual(st.products[0].stock, 35);
+    assert.strictEqual(st.dailyTaken[0].taken, 15);
+    ctx.adjustDailyGoodQty('PRD-001', 12);
+    assert.strictEqual(st.products[0].stock, 38);
+    assert.strictEqual(st.dailyTaken[0].taken, 12);
+    st.currentShopId = 'SHP-001';
+    ctx.addToCart('PRD-001');
+    ctx.updateCartQty('PRD-001', 5);
+    ctx._elements.get('pos-amount-paid').value = '500';
+    ctx.completeSale('save');
+    assert.strictEqual(st.products[0].stock + st.dailyTaken[0].return + st.dailyTaken[0].sales, 50);
+    ctx.removeDailyGood('PRD-001');
+    assert.strictEqual(st.products[0].stock, 45);
+    assert.strictEqual(st.dailyTaken[0].taken, 5);
+  });
+
+  testSync('FE-03', 'Daily Goods rejects fractional (1.5) & blank quantity inputs (QA-06, 2l)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'TEST SHOP', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 10 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 2, sales: 0, return: 2, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+    ctx.addProductToDailyGoods('PRD-001', 1.5);
+    assert.ok(Number.isInteger(st.dailyTaken[0].taken) && st.dailyTaken[0].taken === 2);
+    ctx.adjustDailyGoodQty('PRD-001', '');
+    assert.strictEqual(st.dailyTaken[0].taken, 2);
+  });
+
+  testSync('FE-04', 'Shop balance validation, legacy phone 9092941154 & GAS URL migration (QA-08, 2f, 2p)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'BASE', area: 'Tollgate', previousBalance: 100 }],
+        products: [], dailyTaken: [], sales: [], salesLog: [], payments: [],
+        settings: {
+          phone: '9677353982',
+          googleSheetUrl: 'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec'
+        }
+      }
+    });
+    const st = ctx.__stateRef;
+    assert.strictEqual(st.settings.phone, '9092941154');
+    assert.strictEqual(st.settings.googleSheetUrl, ctx.__consts.DEFAULT_GOOGLE_SHEET_URL);
+
+    ctx._elements.set('new-shop-name', { ...ctx._makeEl('new-shop-name'), value: 'NEG BAL SHOP' });
+    ctx._elements.set('new-shop-area', { ...ctx._makeEl('new-shop-area'), value: 'Tollgate' });
+    ctx._elements.set('new-shop-phone', { ...ctx._makeEl('new-shop-phone'), value: '' });
+    ctx._elements.set('new-shop-landmark', { ...ctx._makeEl('new-shop-landmark'), value: '' });
+    ctx._elements.set('new-shop-balance', { ...ctx._makeEl('new-shop-balance'), value: '-500' });
+    ctx.handleAddShopSubmit({ preventDefault() {} });
+    const negAdded = st.shops.find(s => s.name === 'NEG BAL SHOP');
+    assert.ok(!negAdded || negAdded.previousBalance >= 0);
+  });
+
+  await testAsync('FE-05', 'Failed POST preserves pendingSyncQueue & newer price update bypasses stuck sale (2c, 2e)', async () => {
+    let failPost = true;
+    const remoteProds = [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 11, category: 'Health Drink', stock: 50 }];
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'TEST', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 11, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [], sales: [], salesLog: [], payments: [],
+        settings: { googleSheetUrl: 'https://example.test/exec' }
+      },
+      fetchImpl: async (url, opts = {}) => {
+        if (opts.method === 'POST') {
+          const b = JSON.parse(opts.body);
+          if (failPost || b.action === 'RECORD_SALE') {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'error', message: 'fail' }) };
+          }
+          if (b.action === 'UPDATE_PRODUCT_PRICE') {
+            remoteProds[0].rate = b.rate;
+            remoteProds[0].stock = b.stock;
+            return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'success', version: 8, syncVersion: '2' }) };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'success' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: 'success', version: 8, products: remoteProds }) };
+      }
+    });
+    const st = ctx.__stateRef;
+    await drainMicrotasks(4);
+    ctx._elements.set('edit-prod-rate', { ...ctx._makeEl('edit-prod-rate'), value: '125.5' });
+    ctx._elements.set('edit-prod-stock', { ...ctx._makeEl('edit-prod-stock'), value: '60' });
+    ctx.handleEditPriceSubmit({ preventDefault() {} }, 'PRD-001');
+    await drainMicrotasks();
+    assert.strictEqual(st.products[0].rate, 125.5);
+    assert.strictEqual(st.pendingSyncQueue.length, 1);
+
+    await ctx.autoSyncFromSheet(true);
+    assert.strictEqual(st.products[0].rate, 125.5, 'Pending local edit must survive autoSyncFromSheet');
+
+    failPost = false;
+    await ctx.retryPendingSync();
+    assert.strictEqual(st.pendingSyncQueue.length, 0);
+    assert.strictEqual(remoteProds[0].rate, 125.5);
+
+    // Queue stuck RECORD_SALE alongside new price update
+    st.pendingSyncQueue = [{ id: 'OLD-SALE', payload: { action: 'RECORD_SALE', sale: { id: 'BILL-OLD' } } }];
+    ctx._elements.get('edit-prod-rate').value = '130';
+    ctx._elements.get('edit-prod-stock').value = '50';
+    ctx.handleEditPriceSubmit({ preventDefault() {} }, 'PRD-001');
+    await drainMicrotasks();
+    assert.strictEqual(remoteProds[0].rate, 130);
+    assert.strictEqual(st.pendingSyncQueue.length, 1);
+    assert.strictEqual(st.pendingSyncQueue[0].id, 'OLD-SALE');
+  });
+
+  await testAsync('FE-06', 'Daily Goods delta coalescing, single-trip syncVersion & Unknown action fallback (2n, 2i)', async () => {
+    const calls = [];
+    let simulateOldBackend = false;
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'TEST', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 0, sales: 0, return: 0, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [],
+        settings: { googleSheetUrl: 'https://example.test/exec' }
+      },
+      fetchImpl: async (url, opts = {}) => {
+        calls.push({ method: opts.method || 'GET', url, body: opts.body ? JSON.parse(opts.body) : null });
+        if (opts.method === 'POST') {
+          const b = JSON.parse(opts.body);
+          if (simulateOldBackend && b.action === 'ADD_DAILY_GOOD') {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'error', message: 'Unknown action: ADD_DAILY_GOOD' }) };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'success', version: 8, syncVersion: '42', dailyTaken: ctx.__stateRef.dailyTaken }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: 'success', version: 8, syncVersion: '42', changed: false }) };
+      }
+    });
+    const st = ctx.__stateRef;
+    st.pendingSyncQueue = [];
+    ctx.enqueueSyncPayload({ action: 'ADD_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 3 });
+    ctx.enqueueSyncPayload({ action: 'ADD_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 2 });
+    assert.strictEqual(st.pendingSyncQueue.length, 1);
+    assert.strictEqual(st.pendingSyncQueue[0].payload.qty, 5);
+    ctx.enqueueSyncPayload({ action: 'REMOVE_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 2 });
+    assert.strictEqual(st.pendingSyncQueue[0].payload.qty, 3);
+    ctx.enqueueSyncPayload({ action: 'REMOVE_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 3 });
+    assert.strictEqual(st.pendingSyncQueue.length, 0);
+
+    calls.length = 0;
+    await ctx.syncWithGoogleSheet({ action: 'ADD_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 2 });
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(st.settings.sheetSyncVersion, '42');
+
+    await ctx.autoSyncFromSheet(true);
+    assert.ok(calls[1].url.includes('action=GET_IF_CHANGED&since=42'));
+    await ctx.autoSyncFromSheet(false);
+    assert.ok(calls[2].url.includes('action=GET_ALL&force=1'));
+
+    simulateOldBackend = true;
+    calls.length = 0;
+    await ctx.syncWithGoogleSheet({ action: 'ADD_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 5 });
+    assert.ok(calls.some(c => c.body && c.body.action === 'UPDATE_DAILY_TAKEN'));
+    assert.strictEqual(st.pendingSyncQueue.length, 0);
+  });
+
+  testSync('FE-07', 'Active cart unit rate updates automatically when Sheet price changes mid-billing (QA-10)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 118, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 118, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    ctx.addToCart('PRD-001');
+    ctx.applyRemotePayloadToState({
+      status: 'success', version: 8,
+      products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 150, category: 'Health Drink', stock: 50 }],
+      dailyTaken: [{ productName: '200GM BOOST(B)', rate: 150, taken: 10, sales: 0, return: 10, salesPrice: 0 }]
+    });
+    assert.strictEqual(ctx.__stateRef.cart[0].rate, 150);
+  });
+
+  testSync('FE-08', 'Multi-day due accumulation + partial collections + overpayment handling (QA-11, QA-13)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'ANNAPOORNA TEA', area: 'Samayapuram', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '3ROSE', rate: 1000, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 1000, taken: 20, sales: 0, return: 20, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+    st.currentShopId = 'SHP-001';
+    ctx.addToCart('PRD-001'); ctx.updateCartQty('PRD-001', 5);
+    ctx._elements.get('pos-amount-paid').value = '3000';
+    ctx.completeSale('save');
+    assert.strictEqual(st.shops[0].previousBalance, 2000);
+
+    ctx.addToCart('PRD-001');
+    ctx._elements.get('pos-amount-paid').value = '2500';
+    ctx.completeSale('save');
+    assert.strictEqual(st.shops[0].previousBalance, 500);
+
+    ctx._elements.set('payment-amount', { ...ctx._makeEl('payment-amount'), value: '200' });
+    ctx._elements.set('payment-mode', { ...ctx._makeEl('payment-mode'), value: 'Cash' });
+    ctx._elements.set('payment-notes', { ...ctx._makeEl('payment-notes'), value: 'Part 200' });
+    ctx.handleCollectPaymentSubmit({ preventDefault() {} }, 'SHP-001');
+    assert.strictEqual(st.shops[0].previousBalance, 300);
+
+    // Overpaying ₹500 when only ₹300 due warns user
+    ctx._elements.get('payment-amount').value = '500';
+    ctx.handleCollectPaymentSubmit({ preventDefault() {} }, 'SHP-001');
+    assert.ok(ctx._alerts.length >= 1, 'Overpayment triggers warning alert');
+    assert.strictEqual(st.shops[0].previousBalance, 300, 'Overpayment does not corrupt ledger');
+  });
+
+  testSync('FE-09', 'POS Credit mode zeroes paid amount (QA-12), clean decimals (QA-14) & no -0 money (R2-04)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'TEST', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: 'COLD COFFEE', rate: 37.3, category: 'Milk Drink', stock: 50 }],
+        dailyTaken: [{ productName: 'COLD COFFEE', rate: 37.3, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    assert.strictEqual(Object.is(ctx.roundMoney(-0), 0), true, 'roundMoney(-0) must return positive 0');
+    assert.strictEqual(Object.is(ctx.roundMoney(-0.001), 0), true, 'roundMoney(-0.001) must return positive 0');
+
+    const st = ctx.__stateRef;
+    st.currentShopId = 'SHP-001';
+    ctx.addToCart('PRD-001');
+    ctx.updateCartQty('PRD-001', 3);
+    const html = ctx.renderPOSView();
+    assert.ok(!html.includes('111.899999'), 'Decimal subtotal must render cleanly without binary float tail');
+    assert.ok(/value="Credit"[^>]*onchange="onChangePaymentMode\('Credit'\)"/i.test(html));
+
+    ctx._elements.get('pos-amount-paid').value = '111.9';
+    ctx.onChangePaymentMode('Credit');
+    assert.strictEqual(ctx._elements.get('pos-amount-paid').value, '0');
+    ctx._paymentModeRadios = [
+      { value: 'Cash', checked: false },
+      { value: 'UPI', checked: false },
+      { value: 'Credit', checked: true }
+    ];
+    ctx.completeSale('save');
+    assert.strictEqual(st.sales[0].amountPaid, 0);
+    assert.strictEqual(st.sales[0].remainingBalance, 111.9);
+  });
+
+  testSync('FE-10', 'Cross-device receipt rate vs prevBal (QA-15) & historical price-drop safe clamp (R2-07b)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-002', slNo: 2, name: 'ANNAPOORNA TEA', area: 'Samayapuram', previousBalance: 1500, shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM' }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '3ROSE', rate: 500, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 500, taken: 10, sales: 2, return: 8, salesPrice: 1000 }],
+        sales: [],
+        salesLog: [
+          {
+            date: new Date().toISOString(),
+            id: 'BILL-SYNC1',
+            shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+            shopName: 'ANNAPOORNA TEA',
+            area: 'Samayapuram',
+            productName: '3ROSE',
+            qty: 2,
+            remainingStock: 8,
+            total: 3000,
+            amountPaid: 1500,
+            balance: 1500,
+            cashType: 'Cash'
+          },
+          {
+            // Simulated price drop AFTER historical bill was recorded at ₹600/unit -> row total ₹1200, while current catalog rate is ₹500
+            date: new Date().toISOString(),
+            id: 'BILL-OLD-HIGHRATE',
+            shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+            shopName: 'ANNAPOORNA TEA',
+            area: 'Samayapuram',
+            productName: '3ROSE',
+            qty: 2,
+            remainingStock: 8,
+            total: 1200,
+            amountPaid: 1200,
+            balance: 0,
+            cashType: 'Cash'
+          }
+        ],
+        payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    ctx.viewReceipt('BILL-SYNC1');
+    const recHtml = ctx._elements.get('modal-container').innerHTML;
+    assert.ok(!recHtml.includes('₹1500'), 'Must not inflate unit rate using prevBal');
+    assert.ok(recHtml.includes('500') && recHtml.includes('2,000.00'));
+
+    const bills = ctx.getMergedBills({ ignoreRecentReset: true });
+    const oldHigh = bills.find(b => b.id === 'BILL-OLD-HIGHRATE');
+    assert.ok(oldHigh.previousBalance >= 0, 'Historical price drop must never yield negative previousBalance');
+    assert.ok(bills.every(b => b.subtotal >= 0 && b.previousBalance >= 0));
+  });
+
+  testSync('FE-11', 'Overview Cash Collected includes Pay Dues collections (QA-16)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'ANNAPOORNA TEA', area: 'Samayapuram', previousBalance: 1000, shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM' }],
+        products: [], dailyTaken: [], sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    ctx._elements.set('payment-amount', { ...ctx._makeEl('payment-amount'), value: '400' });
+    ctx._elements.set('payment-mode', { ...ctx._makeEl('payment-mode'), value: 'Cash' });
+    ctx._elements.set('payment-notes', { ...ctx._makeEl('payment-notes'), value: 'Due pay' });
+    ctx.handleCollectPaymentSubmit({ preventDefault() {} }, 'SHP-001');
+    const overview = ctx.renderOverviewView();
+    assert.ok(overview.includes('400.00'));
+  });
+
+  await testAsync('FE-12', 'Manual Sheet edits & deleted SALES LOG / PAYMENTS LOG rows prune locally (2p, R2-01)', async () => {
+    const nowIso = new Date().toISOString();
+    let phase = 1;
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SRI BALAJI BHAVAN', area: 'Tollgate', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', previousBalance: 136 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 118, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 118, taken: 5, sales: 2, return: 3, salesPrice: 236 }],
+        sales: [
+          { id: 'BILL-KEEP', date: nowIso, shopId: 'SHP-001', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', area: 'Tollgate', items: [{ name: '200GM BOOST(B)', qty: 2, rate: 118 }], totalAmount: 236, amountPaid: 100, remainingBalance: 136, paymentMode: 'Cash' },
+          { id: 'BILL-DEL', date: nowIso, shopId: 'SHP-001', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', area: 'Tollgate', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 118 }], totalAmount: 118, amountPaid: 118, remainingBalance: 0, paymentMode: 'Cash' }
+        ],
+        salesLog: [],
+        payments: [
+          { id: 'PAY-SYNCED-DEL', date: nowIso, shopName: 'SRI BALAJI BHAVAN', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', amount: 50, mode: 'Cash', _syncedToSheet: true },
+          { id: 'PAY-OFFLINE-KEEP', date: nowIso, shopName: 'SRI BALAJI BHAVAN', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', amount: 25, mode: 'Cash' }
+        ],
+        pendingSyncQueue: [{ id: 'Q-PAY-OFFLINE', payload: { action: 'RECORD_PAYMENT', payment: { id: 'PAY-OFFLINE-KEEP', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', amount: 25 } } }],
+        settings: { googleSheetUrl: 'https://example.test/exec', sheetSyncVersion: '50' }
+      },
+      fetchImpl: async (url, opts = {}) => {
+        if (opts.method === 'POST') {
+          const b = JSON.parse(opts.body);
+          if (b.action === 'RECORD_PAYMENT') {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'error', message: 'Offline pause' }) };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'success' }) };
+        }
+        if (phase === 1) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              status: 'success', version: 8, syncVersion: '51', timestamp: nowIso,
+              products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 118, category: 'Health Drink', stock: 50 }],
+              shops: [{ id: 'SHP-001', slNo: 1, name: 'SRI BALAJI BHAVAN', area: 'Tollgate', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', phone: '9876543210', previousBalance: 136 }],
+              dailyTaken: [{ productName: '200GM BOOST(B)', rate: 118, taken: 5, sales: 2, return: 3, salesPrice: 236 }],
+              salesLog: [
+                { date: nowIso, id: 'BILL-KEEP', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', area: 'Tollgate', productName: '200GM BOOST(B)', qty: 2, remainingStock: 3, total: 236, amountPaid: 100, balance: 136, cashType: 'Cash' },
+                { date: nowIso, id: 'BILL-DEL', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', area: 'Tollgate', productName: '200GM BOOST(B)', qty: 1, remainingStock: 2, total: 118, amountPaid: 118, balance: 0, cashType: 'Cash' }
+              ],
+              payments: [
+                { id: 'PAY-SYNCED-DEL', date: nowIso, shopName: 'SRI BALAJI BHAVAN', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', amount: 50, mode: 'Cash' }
+              ]
+            })
+          };
+        }
+        // Phase 2: BILL-DEL & PAY-SYNCED-DEL deleted directly in Google Sheet!
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            status: 'success', version: 8, syncVersion: '52', timestamp: nowIso,
+            products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 250, category: 'Health Drink', stock: 99 }],
+            shops: [{ id: 'SHP-001', slNo: 1, name: 'SRI BALAJI BHAVAN', area: 'Tollgate', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', phone: '', previousBalance: 55 }],
+            dailyTaken: [{ productName: '200GM BOOST(B)', rate: 250, taken: 12, sales: 2, return: 10, salesPrice: 500 }],
+            salesLog: [
+              { date: nowIso, id: 'BILL-KEEP', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', area: 'Tollgate', productName: '200GM BOOST(B)', qty: 2, remainingStock: 10, total: 236, amountPaid: 236, balance: 0, cashType: 'UPI' }
+            ],
+            payments: []
+          })
+        };
+      }
+    });
+    const st = ctx.__stateRef;
+    await drainMicrotasks(4);
+
+    // Verify R2-01 directly: unsynced local payment (!lp._syncedToSheet) is preserved while deleted _syncedToSheet payment is pruned
+    st.pendingSyncQueue = [];
+    ctx.applyRemotePayloadToState({
+      status: 'success', version: 8, syncVersion: '51b', timestamp: nowIso,
+      salesLog: [
+        { date: nowIso, id: 'BILL-KEEP', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', shopName: 'SRI BALAJI BHAVAN', area: 'Tollgate', productName: '200GM BOOST(B)', qty: 2, remainingStock: 3, total: 236, amountPaid: 100, balance: 136, cashType: 'Cash' }
+      ],
+      payments: []
+    });
+    assert.ok(st.payments.some(p => p.id === 'PAY-OFFLINE-KEEP'), 'Unsynced local payment preserved');
+    assert.ok(!st.payments.some(p => p.id === 'PAY-SYNCED-DEL'), 'R2-01: Deleted PAYMENTS LOG row pruned while keeping unsynced payment');
+
+    // Now test full Phase 1 -> Phase 2 autoSyncFromSheet flow deleting BOTH a bill & a synced payment directly in Sheet
+    st.payments = [{ id: 'PAY-SYNCED-DEL', date: nowIso, shopName: 'SRI BALAJI BHAVAN', shopKey: 'SRI-BALAJI-BHAVAN__TOLLGATE', amount: 50, mode: 'Cash', _syncedToSheet: true }];
+    phase = 1;
+    await ctx.autoSyncFromSheet(true, { forceFresh: true });
+    assert.strictEqual(ctx.getMergedBills().length, 2);
+    assert.ok(st.payments.some(p => p.id === 'PAY-SYNCED-DEL'));
+
+    phase = 2;
+    await ctx.autoSyncFromSheet(true, { forceFresh: true });
+    assert.strictEqual(ctx.getMergedBills().length, 1, 'Deleted SALES LOG row pruned');
+    assert.strictEqual(ctx.getMergedBills()[0].amountPaid, 236);
+    assert.ok(!st.payments.some(p => p.id === 'PAY-SYNCED-DEL'), 'R2-01: Deleted PAYMENTS LOG row pruned via autoSyncFromSheet');
+    assert.strictEqual(st.shops[0].previousBalance, 55);
+  });
+
+  testSync('FE-13', 'Deleted-shop completeSale guard (QA-17) & corrupted storage recovery (QA-23)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0 }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '3ROSE', rate: 500, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 500, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    ctx.__stateRef.currentShopId = 'SHP-DELETED';
+    ctx.addToCart('PRD-001');
+    ctx.completeSale('save');
+    assert.ok(ctx._alerts.length > 0);
+
+    const recovered = makeAppContext({ initialStorage: '{BROKEN_JSON' });
+    assert.strictEqual(recovered.__stateRef.shops.length, 212);
+    assert.strictEqual(recovered.__stateRef.products.length, 52);
+  });
+
+  testSync('FE-14', 'Duplicate-name Shop isolation & offline flush to Code.gs v8 (2q, QA-18)', () => {
+    const sheets = {
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '200GM BOOST(B)', 100, 'Health Drink', 50]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '200GM BOOST(B)', 100, 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [
+        ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'],
+        [1, 'SIVA TEA', 'TOLGATE', '', 100, '', 'SIVA-TEA__TOLLGATE'],
+        [2, 'SIVA TEA', 'TOLGATE', '', 0, 'Bypass', 'SIVA-TEA__TOLLGATE__BYPASS']
+      ])
+    };
+    const { ctx: gas } = makeGasContext(sheets);
+    const appCtx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 100, landmark: '', shopKey: 'SIVA-TEA__TOLLGATE' },
+          { id: 'SHP-002', slNo: 2, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0, landmark: 'Bypass', shopKey: 'SIVA-TEA__TOLLGATE__BYPASS' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 40 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = appCtx.__stateRef;
+    appCtx._elements.set('new-shop-name', { ...appCtx._makeEl('new-shop-name'), value: 'SIVA TEA' });
+    appCtx._elements.set('new-shop-area', { ...appCtx._makeEl('new-shop-area'), value: 'Samayapuram' });
+    appCtx._elements.set('new-shop-phone', { ...appCtx._makeEl('new-shop-phone'), value: '9876543210' });
+    appCtx._elements.set('new-shop-landmark', { ...appCtx._makeEl('new-shop-landmark'), value: 'Temple Road' });
+    appCtx._elements.set('new-shop-balance', { ...appCtx._makeEl('new-shop-balance'), value: '0' });
+    appCtx.handleAddShopSubmit({ preventDefault() {} });
+
+    const newShop = st.shops.find(s => s.area === 'Samayapuram');
+    st.currentShopId = newShop.id;
+    appCtx.addToCart('PRD-001');
+    appCtx.updateCartQty('PRD-001', 5);
+    appCtx._elements.get('pos-amount-paid').value = '200';
+    appCtx.completeSale('save');
+
+    appCtx._elements.set('edit-shop-name', { ...appCtx._makeEl('edit-shop-name'), value: 'SIVA TEA' });
+    appCtx._elements.set('edit-shop-area', { ...appCtx._makeEl('edit-shop-area'), value: 'Samayapuram' });
+    appCtx._elements.set('edit-shop-phone', { ...appCtx._makeEl('edit-shop-phone'), value: '9876543210' });
+    appCtx._elements.set('edit-shop-landmark', { ...appCtx._makeEl('edit-shop-landmark'), value: 'Main Gate' });
+    appCtx.handleEditShopSubmit({ preventDefault() {} }, newShop.id);
+
+    for (const q of st.pendingSyncQueue) {
+      const r = callGasPost(gas, q.payload);
+      assert.strictEqual(r.status, 'success');
+    }
+    const sivaSheet = sheets['SHOPS']._rows.filter(r => r[1] === 'SIVA TEA');
+    assert.strictEqual(sivaSheet[0][4], 100);
+    assert.strictEqual(sivaSheet[1][4], 0);
+    assert.strictEqual(sivaSheet[2][4], 300);
+    assert.strictEqual(sivaSheet[2][6], 'SIVA-TEA__SAMAYAPURAM__MAIN-GATE');
+    assert.strictEqual(sheets['SALES LOG']._rows[1][11], 'SIVA-TEA__SAMAYAPURAM__MAIN-GATE');
+  });
+
+  testSync('FE-15', 'R2-02: Switching POS Route clears mismatched selected shop from previous route', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE' },
+          { id: 'SHP-111', slNo: 111, name: 'SIVA TEA', area: 'Samayapuram', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM' }
+        ],
+        products: [], dailyTaken: [], sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+    ctx.setPOSRoute('Tollgate');
+    ctx.onSelectPOSShop('SHP-015');
+    assert.strictEqual(st.currentShopId, 'SHP-015');
+
+    // Switch to Samayapuram -> Tollgate shop must NOT stay billed secretly!
+    ctx.setPOSRoute('Samayapuram');
+    assert.strictEqual(st.currentShopId, '', 'Cross-route switch must clear non-matching Tollgate shop');
+    assert.strictEqual(st.currentShopKey, '');
+
+    // Switching back to 'All' keeps matching shop if already selected
+    ctx.onSelectPOSShop('SHP-111');
+    ctx.setPOSRoute('All');
+    assert.strictEqual(st.currentShopId, 'SHP-111', 'Route=All preserves selected shop');
+  });
+
+  testSync('FE-16', 'Mobile session workspace persistence & Escape closes modals/dialogs (2r)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-111', slNo: 111, name: 'SIVA TEA', area: 'Samayapuram', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM' }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+    st.activeRoute = 'Samayapuram';
+    st.currentShopId = 'SHP-111';
+    st.currentShopKey = 'SIVA-TEA__SAMAYAPURAM';
+    st.posPaymentMode = 'Credit';
+    st.cart = [{ productId: 'PRD-001', name: '200GM BOOST(B)', rate: 100, unit: 'pkt', qty: 4 }];
+    ctx.saveToStorage();
+
+    st.activeRoute = 'All';
+    st.currentShopId = '';
+    st.currentShopKey = '';
+    st.posPaymentMode = 'Cash';
+    st.cart = [];
+    ctx.loadFromStorage();
+
+    assert.strictEqual(st.activeRoute, 'Samayapuram');
+    assert.strictEqual(st.currentShopId, 'SHP-111');
+    assert.strictEqual(st.posPaymentMode, 'Credit');
+    assert.strictEqual(st.cart.length, 1);
+
+    ctx.openFreshListDialog();
+    assert.strictEqual(ctx._elements.get('fresh-list-dialog').open, true);
+    ctx._elements.get('modal-container').innerHTML = '<div>modal</div>';
+    ctx.closeAllDialogsAndModals();
+    assert.strictEqual(ctx._elements.get('fresh-list-dialog').open, false);
+    assert.strictEqual(ctx._elements.get('modal-container').innerHTML, '');
+  });
+
+  testSync('FE-17', 'R2-03: Cross-tab storage event reloads state without triggering saveToStorage loop', () => {
+    const ctx = makeAppContext();
+    const sk = ctx.__consts.STORAGE_KEY;
+    ctx._resetSetItemCalls();
+    const updatedPayload = JSON.stringify({
+      ...JSON.parse(ctx._localStore[sk]),
+      activeRoute: 'Tollgate'
+    });
+    ctx._localStore[sk] = updatedPayload;
+    ctx._dispatchWindowEvent('storage', { key: sk, newValue: updatedPayload });
+    assert.strictEqual(ctx.__stateRef.activeRoute, 'Tollgate');
+    assert.strictEqual(ctx._getSetItemCalls(), 0, 'Cross-tab storage handler must NOT write back to localStorage');
+  });
+
+  testSync('FE-18', 'Security & Persistence: XSS escaping (QA-20), CSV formula guard (QA-21), Supplier sync queue (QA-22)', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: '=HYPERLINK("https://evil.test","Click")', area: 'Tollgate', phone: '<img src=x onerror=alert(1)>', previousBalance: 100, shopKey: 'TEST__TOLLGATE' }],
+        products: [], dailyTaken: [],
+        sales: [{ id: "B1');alert(1);//", date: new Date().toISOString(), shopId: 'SHP-001', shopName: 'TEST', area: 'Tollgate', items: [], totalAmount: 100, amountPaid: 100, remainingBalance: 0 }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const overviewHtml = ctx.renderOverviewView();
+    assert.ok(!overviewHtml.includes("viewReceipt('B1');alert(1);//')"), 'Single quotes inside onclick must be escaped');
+    ctx.openShopLedger('SHP-001');
+    assert.ok(!ctx._elements.get('modal-container').innerHTML.includes('<img src=x onerror=alert(1)>'), 'HTML phone must be escaped');
+
+    ctx.exportShopsCSV();
+    const csv = ctx._getLastBlobParts().join('');
+    assert.ok(!csv.includes('"=HYPERLINK'), 'CSV formula injection must be prefixed');
+
+    const beforeQueue = ctx.__stateRef.pendingSyncQueue.length;
+    ctx._elements.set('new-sup-name', { ...ctx._makeEl('new-sup-name'), value: 'NEW QA SUPPLIER' });
+    ctx._elements.set('new-sup-contact', { ...ctx._makeEl('new-sup-contact'), value: 'Ravi' });
+    ctx._elements.set('new-sup-phone', { ...ctx._makeEl('new-sup-phone'), value: '9876543210' });
+    ctx._elements.set('new-sup-prods', { ...ctx._makeEl('new-sup-prods'), value: 'Tea' });
+    ctx.handleAddSupplierSubmit({ preventDefault() {} });
+    assert.strictEqual(ctx.__stateRef.pendingSyncQueue.length, beforeQueue + 1);
+  });
+
+  testSync('FE-19', 'R2-06: All modal dialogs emit accessible role="dialog" aria-modal="true" & numeric inputmodes', () => {
+    const nowIso = new Date().toISOString();
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 200, shopKey: 'SIVA-TEA__TOLLGATE' }],
+        products: [{ id: 'PRD-001', slNo: 1, name: '3ROSE', rate: 500, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 500, taken: 5, sales: 1, return: 4, salesPrice: 500 }],
+        sales: [{ id: 'BILL-A11Y', date: nowIso, shopId: 'SHP-001', shopKey: 'SIVA-TEA__TOLLGATE', shopName: 'SIVA TEA', area: 'Tollgate', items: [{ name: '3ROSE', qty: 1, rate: 500 }], totalAmount: 500, amountPaid: 300, remainingBalance: 200, paymentMode: 'Cash' }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const modal = ctx._elements.get('modal-container');
+    for (const [label, fn] of [
+      ['openAddProductModal', () => ctx.openAddProductModal()],
+      ['openEditPriceModal', () => ctx.openEditPriceModal('PRD-001')],
+      ['openAddShopModal', () => ctx.openAddShopModal()],
+      ['openEditShopModal', () => ctx.openEditShopModal('SHP-001')],
+      ['openCollectPaymentModal', () => ctx.openCollectPaymentModal('SHP-001')],
+      ['openShopLedger', () => ctx.openShopLedger('SHP-001')],
+      ['openAddSupplierModal', () => ctx.openAddSupplierModal()],
+      ['viewReceipt', () => ctx.viewReceipt('BILL-A11Y')]
+    ]) {
+      fn();
+      assert.ok(modal.innerHTML.includes('role="dialog"') && modal.innerHTML.includes('aria-modal="true"'), `${label} must include role="dialog" aria-modal="true"`);
+    }
+    const dgHtml = ctx.renderDailyGoodsView();
+    assert.ok(dgHtml.includes('inputmode="numeric"'), 'Daily Goods qty input must declare inputmode="numeric"');
+    ctx.openAddProductModal();
+    assert.ok(modal.innerHTML.includes('inputmode="decimal"') && modal.innerHTML.includes('inputmode="numeric"'));
+    ctx.openAddShopModal();
+    assert.ok(modal.innerHTML.includes('inputmode="decimal"'));
+  });
+
+  console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
+  if (failures.length > 0) {
+    process.exit(1);
+  }
+})().catch(err => {
+  console.error('Fatal regression test error:', err);
+  process.exit(1);
+});

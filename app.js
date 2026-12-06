@@ -116,7 +116,7 @@ function setupEventListeners() {
   // Synchronize open tabs/windows on the same device immediately when localStorage updates
   window.addEventListener('storage', (e) => {
     if (e && e.key === STORAGE_KEY && e.newValue) {
-      loadFromStorage();
+      loadFromStorage({ skipSave: true });
       updateNavCounts();
       updateSyncStatusBadge();
       if (!isInputFocusedInMain()) {

@@ -77,16 +77,52 @@ To enable automated two-way synchronization between your web dashboard and your 
 
 ```
 mohan-traders/
-├── index.html                   # Single-Page Web Dashboard
-├── app.js                       # Core application state, POS logic, and sync engine
+├── index.html                   # Single-Page Web Dashboard (Desktop & Mobile UI)
+├── app.js                       # Application bootstrap, router & global event wiring
+├── src/
+│   ├── core.js                  # Shared state, currency/date/shopKey utilities & localStorage persistence
+│   ├── sync.js                  # Offline queue, differential/delta sync engine & Google Sheet reconciler
+│   ├── overview.js              # Dashboard metrics, route cards & Daily/Recent Bills views
+│   ├── inventory.js             # Daily Vehicle Load (Daily Goods), Products & 11-col Sales Log
+│   ├── pos.js                   # Route POS checkout, duplicate-shop ID selector & receipts
+│   ├── customers.js             # Customer Shops directory, ledgers, due collections & Suppliers
+│   └── settings.js              # Web App settings, backup/restore & CSV exports
 ├── seedData.js                  # Preloaded data (212 shops, 52 products from sheet)
-├── style.css                    # Custom styles, responsive tables, thermal receipt CSS
+├── style.css                    # Custom styles, responsive stacked tables, thermal receipt CSS
 ├── google-apps-script/
-│   └── Code.gs                  # Google Apps Script Web App for 2-way sheet sync
+│   └── Code.gs                  # Google Apps Script Web App (v8) for 2-way sheet sync
+├── tests/
+│   ├── check-syntax.js          # Syntax & module load-order validator
+│   ├── regression.test.js       # 37 Backend (Code.gs v8) + Frontend + QA regression tests
+│   ├── e2e_chromium.test.js     # Full Chromium CDP Desktop & Mobile (360px/375px) E2E suite
+│   ├── live_smoke.test.js       # Read-only health check against live GitHub Pages & Apps Script
+│   └── helpers/                 # Shared Mock Sheet/GAS & Chromium CDP harnesses
+├── package.json                 # Zero-dependency Node test scripts (`npm test`, `npm run test:e2e`)
 ├── .github/
 │   └── workflows/
+│       ├── ci.yml               # Automated QA & Chromium E2E test workflow
 │       └── deploy.yml           # Automated GitHub Pages CI/CD workflow
 └── README.md                    # Project documentation
+```
+
+---
+
+## 🧪 Automated QA & Regression Tests
+
+Requires **Node.js >= 18** (zero npm installs required):
+
+```bash
+# 1. Syntax check + 37 Backend (Code.gs) & Frontend Regression Tests
+npm test
+
+# 2. Full Headless Chromium Desktop + 360px/375px Mobile E2E Suite
+npm run test:e2e
+
+# 3. Run all automated suites together
+npm run test:all
+
+# 4. Read-only health check against live GitHub Pages & Apps Script
+npm run test:live
 ```
 
 ---

@@ -1722,6 +1722,7 @@ function addSupplier(ss, supplier) {
 
 function recordSale(ss, sale) {
   if (!sale) throw new Error('Sale payload is required');
+  var billId = String(sale.id || ('BILL-' + Date.now())).trim();
   var logSheet = ensureSalesLogSheet_(ss);
   var dtSheet = ss.getSheetByName('DAILY TAKEN');
   var prodSheet = ss.getSheetByName('PRODUCT RATE');
@@ -1801,7 +1802,7 @@ function recordSale(ss, sale) {
   if (items.length === 0) {
     logRowsToAppend.push([
       dateStr,
-      sanitizeSheetCell_(sale.id),
+      sanitizeSheetCell_(billId),
       sanitizeSheetCell_(sale.shopName),
       sanitizeSheetCell_(sale.area),
       '',
@@ -1869,7 +1870,7 @@ function recordSale(ss, sale) {
       var lineTotal = Number((qty * itemRate).toFixed(2)) + (i === 0 ? prevBal : 0);
       logRowsToAppend.push([
         dateStr,
-        sanitizeSheetCell_(sale.id),
+        sanitizeSheetCell_(billId),
         sanitizeSheetCell_(sale.shopName),
         sanitizeSheetCell_(sale.area),
         sanitizeSheetCell_(it.name),
@@ -1906,7 +1907,7 @@ function recordSale(ss, sale) {
   return {
     status: 'success',
     message: 'Sale recorded and Daily Taken updated successfully',
-    saleId: sale.id,
+    saleId: billId,
     shopKey: resolvedShopKey,
     products: prodSheet ? getProducts(ss, true) : [],
     dailyTaken: getDailyTakenFromData_(dtData),
@@ -1916,6 +1917,7 @@ function recordSale(ss, sale) {
 
 function recordPayment(ss, payment) {
   if (!payment) throw new Error('Payment payload is required');
+  if (!payment.shopName && !payment.shopKey) throw new Error('Shop name or Shop ID is required');
   var amt = Number(payment.amount) || 0;
   if (isNaN(amt) || amt <= 0) throw new Error('Payment amount must be greater than 0');
   var paySheet = ensurePaymentsLogSheet_(ss, true, false);

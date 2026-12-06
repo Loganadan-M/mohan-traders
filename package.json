@@ -1,0 +1,16 @@
+{
+  "name": "mohana-traders-pos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Mohana Traders offline-first wholesale FMCG & beverage POS, inventory & Google Sheets sync web app",
+  "scripts": {
+    "lint:syntax": "node tests/check-syntax.js",
+    "test": "node tests/check-syntax.js && node tests/regression.test.js",
+    "test:e2e": "node tests/e2e_chromium.test.js",
+    "test:live": "node tests/live_smoke.test.js",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

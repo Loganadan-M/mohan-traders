@@ -213,7 +213,7 @@ function renderDailyGoodsView() {
                     <td class="font-semibold ${e.taken > 0 ? 'text-blue-600' : 'text-slate-400'}">${e.taken}</td>
                     <td>
                       <div class="flex items-center gap-1.5">
-                        <input type="number" step="1" min="1" max="${Math.max(1, e.warehouseStock)}" value="1" id="wh-take-qty-${escapeHtml(p.id)}" ${noStock ? 'disabled' : ''} aria-label="Quantity of ${escapeHtml(p.name)} to add to Daily Goods" class="w-16 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white">
+                        <input type="number" step="1" min="1" max="${Math.max(1, e.warehouseStock)}" inputmode="numeric" value="1" id="wh-take-qty-${escapeHtml(p.id)}" ${noStock ? 'disabled' : ''} aria-label="Quantity of ${escapeHtml(p.name)} to add to Daily Goods" class="w-16 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white">
                         <button type="button" ${noStock ? 'disabled' : `onclick="addProductToDailyGoods('${safeJsArg(p.id)}')"`} class="px-3 py-1.5 text-xs font-semibold rounded-lg transition whitespace-nowrap ${
                           noStock
                             ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
@@ -693,7 +693,7 @@ function openAddProductModal() {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Add New Product">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
@@ -723,7 +723,7 @@ function openAddProductModal() {
             </div>
             <div>
               <label for="new-prod-rate" class="block font-semibold text-slate-700 mb-1">Rate (₹) *</label>
-              <input type="number" step="any" min="0" id="new-prod-rate" required placeholder="0.00" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <input type="number" step="any" min="0" inputmode="decimal" id="new-prod-rate" required placeholder="0.00" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
             </div>
           </div>
 
@@ -734,7 +734,7 @@ function openAddProductModal() {
             </div>
             <div>
               <label for="new-prod-stock" class="block font-semibold text-slate-700 mb-1">Initial Warehouse Stock</label>
-              <input type="number" step="1" min="0" id="new-prod-stock" value="50" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <input type="number" step="1" min="0" inputmode="numeric" id="new-prod-stock" value="50" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
             </div>
           </div>
 

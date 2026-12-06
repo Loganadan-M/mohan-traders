@@ -1,0 +1,703 @@
+const assert = require('assert');
+const {
+  ROOT,
+  createMockSheet,
+  makeGasContext
+} = require('./helpers/mock_env');
+const {
+  launchHeadlessChrome,
+  createWorkspaceAndGasServer
+} = require('./helpers/cdp_browser');
+
+function buildE2ESheets() {
+  return {
+    'PRODUCT RATE': createMockSheet('PRODUCT RATE', [
+      ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'],
+      [1, '200GM BOOST(B)', 150, 'Health Drink', 50],
+      [2, '3ROSE', 620, 'Tea', 50],
+      [3, 'A B C MALT-200G', 75, 'Health Drink', 50],
+      [4, 'COLD COFFEE', 37.3, 'Coffee', 50]
+    ]),
+    'DAILY TAKEN': createMockSheet('DAILY TAKEN', [
+      ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'],
+      [1, '200GM BOOST(B)', 150, 0, 0, 0, 0],
+      [2, '3ROSE', 620, 0, 0, 0, 0],
+      [3, 'A B C MALT-200G', 75, 0, 0, 0, 0],
+      [4, 'COLD COFFEE', 37.3, 0, 0, 0, 0],
+      ['TOTAL', '', '', 0, 0, 0, 0]
+    ]),
+    'SHOPS': createMockSheet('SHOPS', [
+      ['SL', 'NAME', 'AREA'],
+      [1, 'SRI BALAJI BHAVAN', 'Tollgate'],
+      [2, 'ANNAPOORNA TEA', 'Samayapuram']
+    ]),
+    'SALES LOG': createMockSheet('SALES LOG', [
+      ['DATE', 'BILL ID', 'SHOP NAME', 'AREA / ROUTE', 'ITEMS COUNT', 'TOTAL BILL (₹)', 'PAID (₹)', 'BALANCE (₹)', 'MODE'],
+      ['Tue Jan 13 2026', 'BILL-OLD1', 'MANI COFFEE', 'Tollgate', 1, 150, 150, 0, 'Cash']
+    ])
+  };
+}
+
+function extractCardVal(text, label) {
+  const idx = text.indexOf(label);
+  if (idx === -1) return '';
+  const slice = text.slice(idx, idx + 120);
+  const m = slice.match(/₹[\d,]+\.\d{2}/);
+  return m ? m[0] : '';
+}
+
+(async () => {
+  const sheetsMap = buildE2ESheets();
+  const { ctx: gasCtx } = makeGasContext(sheetsMap);
+  const { server } = createWorkspaceAndGasServer(ROOT, gasCtx);
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const gasUrl = `${baseUrl}/mock-gas`;
+
+  let browser = null;
+  const passLog = (id, msg) => console.log(`  [PASS] ${id}: ${msg}`);
+
+  try {
+    browser = await launchHeadlessChrome({
+      viewportWidth: 1280,
+      viewportHeight: 900,
+      mobile: false,
+      profilePrefix: 'mohan-e2e-'
+    });
+    const { cdp } = browser;
+
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
+        if (!localStorage.getItem('mohan_traders_store_v1')) {
+          localStorage.setItem('mohan_traders_store_v1', JSON.stringify({
+            settings: { googleSheetUrl: ${JSON.stringify(gasUrl)} }
+          }));
+        }
+        window.__alerts = [];
+        window.alert = (m) => window.__alerts.push(String(m));
+        window.confirm = () => true;
+      `
+    });
+
+    await cdp.send('Page.navigate', { url: `${baseUrl}/index.html` });
+    await new Promise(r => setTimeout(r, 800));
+
+    const waitStateReady = async () => {
+      for (let i = 0; i < 80; i++) {
+        if (await cdp.eval(`typeof state !== 'undefined'`)) return;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      throw new Error('Timed out waiting for app bootstrap');
+    };
+
+    const waitOnline = async () => {
+      for (let i = 0; i < 100; i++) {
+        const s = await cdp.eval(`(typeof state === 'undefined' ? null : { status: state.syncStatus, prods: state.products.length, pending: state.pendingSyncQueue.length })`);
+        if (s && s.status === 'online' && s.pending === 0 && s.prods >= 4) return s;
+        await new Promise(r => setTimeout(r, 150));
+      }
+      throw new Error('Timed out waiting for sync online (errors=' + JSON.stringify(cdp.errors) + ')');
+    };
+
+    const initStatus = await waitOnline();
+    assert.strictEqual(initStatus.prods, 4);
+    console.log('\n=== Chromium CDP End-to-End Test Suite ===');
+
+    // E2E-01: Add New Product via UI Modal (#products), normal + 0-stock
+    await cdp.eval(`document.querySelector('[data-nav-tab="products"]').click()`);
+    assert.strictEqual(await cdp.eval(`window.location.hash`), '#products');
+    await cdp.eval(`document.querySelector('button[onclick="openAddProductModal()"]').click()`);
+    const addModalDialogAttr = await cdp.eval(`(() => {
+      const dlg = document.querySelector('#modal-container [role="dialog"]');
+      return dlg ? dlg.getAttribute('aria-modal') : '';
+    })()`);
+    assert.strictEqual(addModalDialogAttr, 'true', 'R2-06: Add Product modal sets role="dialog" aria-modal="true"');
+    await cdp.eval(`(() => {
+      document.getElementById('new-prod-name').value = 'E2E GREEN TEA';
+      document.getElementById('new-prod-cat').value = 'Tea';
+      document.getElementById('new-prod-rate').value = '88.5';
+      document.getElementById('new-prod-unit').value = 'pkt';
+      document.getElementById('new-prod-stock').value = '40';
+      document.querySelector('#add-product-form button[type="submit"]').click();
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows.length, 6);
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][1], 'E2E GREEN TEA');
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][2], 88.5);
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][4], 40);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[6][0], 'TOTAL');
+
+    await cdp.eval(`document.querySelector('button[onclick="openAddProductModal()"]').click()`);
+    await cdp.eval(`(() => {
+      document.getElementById('new-prod-name').value = 'ZERO STOCK TEST';
+      document.getElementById('new-prod-cat').value = 'Other';
+      document.getElementById('new-prod-rate').value = '15';
+      document.getElementById('new-prod-unit').value = 'pkt';
+      document.getElementById('new-prod-stock').value = '0';
+      document.querySelector('#add-product-form button[type="submit"]').click();
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[6][1], 'ZERO STOCK TEST');
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[6][4], 0);
+    passLog('E2E-01', 'Add Product (standard + 0-stock) & accessible dialog attributes');
+
+    // E2E-02: Edit Rate & Stock + filter persistence + reload
+    await cdp.eval(`(() => {
+      document.getElementById('product-search-input').value = 'E2E GREEN';
+      document.getElementById('product-search-input').dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.strictEqual(await cdp.eval(`document.querySelectorAll('#products-catalog-table tbody tr').length`), 1);
+    await cdp.eval(`document.querySelector('#products-catalog-table tbody button').click()`);
+    await cdp.eval(`(() => {
+      document.getElementById('edit-prod-rate').value = '95.25';
+      document.getElementById('edit-prod-stock').value = '60';
+      document.querySelector('#edit-price-form button[type="submit"]').click();
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][2], 95.25);
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][4], 60);
+
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+    const afterReloadProd = await cdp.eval(`state.products.find(p => p.name === 'E2E GREEN TEA')`);
+    assert.strictEqual(afterReloadProd.rate, 95.25);
+    assert.strictEqual(afterReloadProd.stock, 60);
+    passLog('E2E-02', 'Edit Rate & Stock persists to sheet and survives Page.reload');
+
+    // E2E-03: Add & Adjust in #daily-goods
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.getElementById('wh-take-qty-' + green.id).value = '10';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + green.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      document.getElementById('wh-take-qty-' + boost.id).value = '5';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + boost.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.querySelector('button[onclick="adjustDailyGoodQty(\\'' + green.id + '\\', 11)"]').click();
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][4], 49);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][3], 11);
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[1][4], 45);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][3], 5);
+    passLog('E2E-03', 'Daily Goods add & adjust conserve warehouse stock');
+
+    // E2E-04: POS Filtering & Multi-Item Billing
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    assert.strictEqual(await cdp.eval(`document.querySelectorAll('#pos-product-grid > button').length`), 2);
+    const posGridText = await cdp.eval(`document.getElementById('pos-product-grid').innerText`);
+    assert.ok(posGridText.includes('E2E GREEN TEA') && posGridText.includes('200GM BOOST(B)'));
+    assert.ok(!posGridText.includes('3ROSE') && !posGridText.includes('COLD COFFEE'));
+
+    await cdp.eval(`(() => {
+      const sel = document.getElementById('pos-shop-select');
+      const shopOpt = Array.from(sel.options).find(o => o.value);
+      sel.value = shopOpt.value;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      addToCart(boost.id);
+      updateCartQty(boost.id, 2);
+      addToCart(green.id);
+      updateCartQty(green.id, 3);
+      document.getElementById('pos-amount-paid').value = '500';
+      document.querySelector('input[name="pos-payment-mode"][value="UPI"]').checked = true;
+      completeSale('save');
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[1][4], 45);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][4], 2);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][5], 3);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][6], 300);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][4], 3);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][6], 285.75);
+    passLog('E2E-04', 'POS taken-only filter & multi-item UPI bill with zero double deduction');
+
+    // E2E-05: 11-Col Sales Log UI + 12-Col Sheet Migration
+    await cdp.eval(`document.querySelector('[data-nav-tab="sales-log"]').click()`);
+    const slHeaders = await cdp.eval(`Array.from(document.querySelectorAll('#sales-log-table thead th')).map(th => th.innerText.trim())`);
+    assert.strictEqual(slHeaders.length, 11);
+    const slSheet = sheetsMap['SALES LOG']._rows;
+    assert.strictEqual(slSheet[0].length, 12);
+    assert.strictEqual(slSheet.length, 4);
+    assert.strictEqual(slSheet[2][6], 3);
+    assert.strictEqual(slSheet[3][6], 8);
+    passLog('E2E-05', '11-col Sales Log UI + 12-col Sheet migration');
+
+    // E2E-06: Return Unsold Item + Clear & Make Fresh Cancel/Confirm + Save & Sync
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      document.querySelector('button[onclick="removeDailyGood(\\'' + boost.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[1][4], 48);
+
+    await cdp.eval(`document.querySelector('button[onclick="openClearDailyGoodsDialog()"]').click()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('clear-daily-goods-dialog').open`), true);
+    await cdp.eval(`document.querySelector('#clear-daily-goods-dialog button[value="cancel"]').click()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('clear-daily-goods-dialog').open`), false);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][3], 11);
+
+    await cdp.eval(`document.querySelector('button[onclick="openClearDailyGoodsDialog()"]').click()`);
+    await cdp.eval(`document.querySelector('#clear-daily-goods-dialog button[value="confirm"]').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][4], 57);
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][3], 0);
+
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + green.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+    await cdp.eval(`document.querySelector('button[onclick="saveDailyGoodsSheet()"]').click()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][4], 0);
+    passLog('E2E-06', 'Return Unsold + Clear & Make Fresh Cancel/Confirm + Save & Sync');
+
+    // E2E-08: Blank Daily Taken input guard & decrement to 0
+    await cdp.eval(`adjustDailyGoodQty(state.products.find(p => p.name === 'E2E GREEN TEA').id, '')`);
+    assert.strictEqual(await cdp.eval(`state.dailyTaken.find(d => d.productName === 'E2E GREEN TEA').taken`), 1);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.querySelector('button[onclick="adjustDailyGoodQty(\\'' + green.id + '\\', 0)"]').click();
+    })()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][3], 0);
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[5][4], 57);
+    passLog('E2E-08', 'Blank quantity guard & decrement to 0 returns stock');
+
+    // E2E-09: Empty POS CTA -> Shops -> Bill carries previousBalance across reload
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    assert.ok((await cdp.eval(`document.getElementById('pos-product-grid').innerText`)).includes('Open Daily Goods'));
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      document.getElementById('wh-take-qty-' + boost.id).value = '3';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + boost.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    await cdp.eval(`startSaleForShop('SHP-002')`);
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      addToCart(boost.id);
+      document.getElementById('pos-amount-paid').value = '100';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), 50);
+
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), 50);
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    await cdp.eval(`startSaleForShop('SHP-002')`);
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      addToCart(boost.id);
+      document.getElementById('pos-amount-paid').value = '200';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), 0);
+    passLog('E2E-09', 'Previous balance persists across reload & settles cleanly');
+
+    // E2E-10: Multi-day 5000/3000 -> 2000 due -> next bill pay less -> Collect 1500 -> 500 -> Ledger -> Clear
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    await cdp.eval(`openCollectPaymentModal('SHP-001')`);
+    await cdp.eval(`document.querySelector('#collect-payment-form button[type="submit"]').click()`);
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="products"]').click()`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      openEditPriceModal(green.id);
+      document.getElementById('edit-prod-rate').value = '500';
+      document.getElementById('edit-prod-stock').value = '40';
+      document.querySelector('#edit-price-form button[type="submit"]').click();
+    })()`);
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.getElementById('wh-take-qty-' + green.id).value = '20';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + green.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    await cdp.eval(`onSelectPOSShop('SHP-002')`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      addToCart(green.id);
+      updateCartQty(green.id, 10);
+      document.getElementById('pos-amount-paid').value = '3000';
+      updateChangeCalculation();
+    })()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('pos-remaining-bal-text').innerText.trim()`), '₹2,000.00');
+    await cdp.eval(`completeSale('print')`);
+    await waitOnline();
+    const recText = await cdp.eval(`document.getElementById('printable-receipt').innerText`);
+    assert.ok(recText.includes('5,000.00') && recText.includes('3,000.00') && recText.includes('2,000.00'));
+    await cdp.eval(`closeModal()`);
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    await cdp.eval(`toggleShopsDueFilter()`);
+    assert.strictEqual(await cdp.eval(`document.querySelectorAll('#shops-directory-table tbody tr').length`), 1);
+    await cdp.eval(`toggleShopsDueFilter()`);
+
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    await cdp.eval(`onSelectPOSShop('SHP-002')`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      addToCart(green.id);
+      updateCartQty(green.id, 2);
+      document.getElementById('pos-amount-paid').value = '500';
+      updateChangeCalculation();
+    })()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('pos-remaining-bal-text').innerText.trim()`), '₹2,500.00');
+    await cdp.eval(`completeSale('save')`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], 2500);
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    await cdp.eval(`openCollectPaymentModal('SHP-002')`);
+    await cdp.eval(`(() => {
+      document.getElementById('payment-amount').value = '1500';
+      document.getElementById('payment-amount').dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.ok((await cdp.eval(`document.getElementById('payment-due-preview-text').innerText`)).includes('1,000.00 Still Due'));
+    await cdp.eval(`document.querySelector('#collect-payment-form button[type="submit"]').click()`);
+    await waitOnline();
+
+    await cdp.eval(`openCollectPaymentModal('SHP-002')`);
+    await cdp.eval(`(() => {
+      document.getElementById('payment-amount').value = '500';
+      document.getElementById('payment-amount').dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.ok((await cdp.eval(`document.getElementById('payment-due-preview-text').innerText`)).includes('500.00 Still Due'));
+    await cdp.eval(`document.querySelector('#collect-payment-form button[type="submit"]').click()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], 500);
+
+    await cdp.eval(`openShopLedger('SHP-002')`);
+    const ledgerText = await cdp.eval(`document.getElementById('modal-container').innerText`);
+    assert.ok(ledgerText.includes('Past Delivery Bills (4)') && ledgerText.includes('Due Payments Collected (2)'));
+    await cdp.eval(`closeModal()`);
+
+    await cdp.eval(`openCollectPaymentModal('SHP-002')`);
+    await cdp.eval(`document.querySelector('#collect-payment-form button[onclick*="setPaymentQuickAmount"]').click()`);
+    await cdp.eval(`document.querySelector('#collect-payment-form button[type="submit"]').click()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], 0);
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`document.querySelector('button[onclick="openClearDailyGoodsDialog()"]').click()`);
+    await cdp.eval(`document.querySelector('#clear-daily-goods-dialog button[value="confirm"]').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    passLog('E2E-10', 'Multi-day billing, partial collection, ledger history & full clearance');
+
+    // E2E-07 (incl QA-UI-01 & QA-UI-02): Mobile 375x812 + 360x780 Responsive, Overflow across ALL 8 views & Suppliers access
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
+    await cdp.eval(`document.querySelector('[data-mobile-tab="sales-log"]').click()`);
+    await new Promise(r => setTimeout(r, 150));
+    const mobileMetrics = await cdp.eval(`(() => ({
+      theadDisplay: getComputedStyle(document.querySelector('#sales-log-table thead')).display,
+      docOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
+      innerWidth: window.innerWidth,
+      tabs: Array.from(document.querySelectorAll('[data-mobile-tab]')).map(el => {
+        const r = el.getBoundingClientRect();
+        return { tab: el.getAttribute('data-mobile-tab'), left: r.left, right: r.right, width: r.width, height: r.height };
+      })
+    }))()`);
+    assert.strictEqual(mobileMetrics.theadDisplay, 'none');
+    assert.strictEqual(mobileMetrics.docOverflow, true);
+    assert.strictEqual(mobileMetrics.tabs.length, 7);
+    mobileMetrics.tabs.forEach(t => {
+      assert.ok(t.left >= -1 && t.right <= mobileMetrics.innerWidth + 1, `Tab ${t.tab} clipped`);
+      assert.ok(t.width >= 44 && t.height >= 44, `Tab ${t.tab} smaller than 44px`);
+    });
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await cdp.eval(`switchTab('overview')`);
+    await new Promise(r => setTimeout(r, 120));
+    const suppliersReachableMobile = await cdp.eval(`Array.from(document.querySelectorAll('a,button')).some(el => /suppliers/i.test(el.getAttribute('onclick') || el.getAttribute('href') || '') && el.offsetParent !== null)`);
+    assert.strictEqual(suppliersReachableMobile, true, 'QA-UI-01: Suppliers accessible from 360px mobile UI');
+
+    for (const tab of ['overview', 'daily-goods', 'pos', 'sales-log', 'products', 'shops', 'suppliers', 'settings']) {
+      await cdp.eval(`switchTab('${tab}')`);
+      await new Promise(r => setTimeout(r, 100));
+      const ov = await cdp.eval(`({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })`);
+      assert.ok(ov.sw <= ov.iw + 2, `QA-UI-02: Horizontal overflow on mobile tab ${tab} (${ov.sw} > ${ov.iw})`);
+    }
+    passLog('E2E-07', 'Mobile 375px & 360px zero overflow across all 8 views + Suppliers mobile access + 44px touch tabs');
+
+    // E2E-11: Multi-Device Laptop <-> Mobile Sync Parity
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.getElementById('wh-take-qty-' + green.id).value = '10';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + green.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    await cdp.eval(`onSelectPOSShop('SHP-002')`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      addToCart(green.id);
+      updateCartQty(green.id, 4);
+      document.getElementById('pos-amount-paid').value = '1200';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+
+    const laptopSnapshot = await cdp.eval(`localStorage.getItem('mohan_traders_store_v1')`);
+    await cdp.eval(`document.querySelector('[data-nav-tab="overview"]').click()`);
+    const laptopOverviewText = await cdp.eval(`document.getElementById('main-content').innerText`);
+    const latestLaptopBillId = await cdp.eval(`state.sales[state.sales.length - 1].id`);
+    assert.ok(laptopOverviewText.includes('800.00'));
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await cdp.eval(`localStorage.clear()`);
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-mobile-tab="overview"]').click()`);
+    const mobileOverviewText = await cdp.eval(`document.getElementById('main-content').innerText`);
+    assert.strictEqual(extractCardVal(mobileOverviewText, "TODAY'S SALES"), extractCardVal(laptopOverviewText, "TODAY'S SALES"));
+    assert.strictEqual(extractCardVal(mobileOverviewText, 'CASH COLLECTED'), extractCardVal(laptopOverviewText, 'CASH COLLECTED'));
+    assert.strictEqual(extractCardVal(mobileOverviewText, 'TOTAL CUSTOMER DUES'), extractCardVal(laptopOverviewText, 'TOTAL CUSTOMER DUES'));
+
+    await cdp.eval(`viewReceipt('${latestLaptopBillId}')`);
+    const mobileRecText = await cdp.eval(`document.getElementById('printable-receipt').innerText`);
+    assert.ok(mobileRecText.includes('2,000.00'));
+    assert.ok(mobileRecText.includes('9092941154'));
+    assert.ok(!mobileRecText.includes('9677353982'));
+    await cdp.eval(`closeModal()`);
+
+    await cdp.eval(`document.querySelector('[data-mobile-tab="shops"]').click()`);
+    await cdp.eval(`openCollectPaymentModal('SHP-002')`);
+    await cdp.eval(`document.querySelector('#collect-payment-form button[type="submit"]').click()`);
+    await waitOnline();
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], 0);
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.eval(`localStorage.setItem('mohan_traders_store_v1', ${JSON.stringify(laptopSnapshot)})`);
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await cdp.eval(`autoSyncFromSheet(false)`);
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), 0);
+    await cdp.eval(`document.querySelector('[data-nav-tab="overview"]').click()`);
+    assert.strictEqual(extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES'), '₹0.00');
+    passLog('E2E-11', 'Laptop <-> 360px Mobile Sync Parity & Receipt Phone Verification');
+
+    // E2E-12 + E2E-17 (R2-01): Direct Google Sheet Edits & Row Deletion (SALES LOG + PAYMENTS LOG) Sync to Web App
+    sheetsMap['SHOPS']._rows[2][4] = 432.5;
+    sheetsMap['SHOPS']._rows[2][3] = '9111222333';
+    sheetsMap['PRODUCT RATE']._rows[1][2] = 175;
+    sheetsMap['PRODUCT RATE']._rows[1][4] = 77;
+    sheetsMap['DAILY TAKEN']._rows[1][3] = 9;
+    const logCountBefore = sheetsMap['SALES LOG']._rows.length;
+    sheetsMap['SALES LOG']._rows.pop();
+    assert.strictEqual(sheetsMap['SALES LOG']._rows.length, logCountBefore - 1);
+
+    // Record initial synced PAYMENTS LOG count in SHP-002 ledger before deleting the newest payment row in Google Sheet
+    await cdp.eval(`openShopLedger('SHP-002')`);
+    const payCountBefore = await cdp.eval(`state.payments.filter(p => p.shopName === 'ANNAPOORNA TEA').length`);
+    assert.ok(payCountBefore >= 1);
+    await cdp.eval(`closeModal()`);
+    sheetsMap['PAYMENTS LOG']._rows.pop();
+
+    await cdp.eval(`autoSyncFromSheet(true, { forceFresh: true })`);
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), 432.5);
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').phone`), '9111222333');
+    assert.strictEqual(await cdp.eval(`state.products.find(p => p.name === '200GM BOOST(B)').rate`), 175);
+    assert.strictEqual(await cdp.eval(`state.products.find(p => p.name === '200GM BOOST(B)').stock`), 77);
+    assert.strictEqual(await cdp.eval(`state.dailyTaken.find(d => d.productName === '200GM BOOST(B)').taken`), 9);
+    const payCountAfter = await cdp.eval(`state.payments.filter(p => p.shopName === 'ANNAPOORNA TEA').length`);
+    assert.strictEqual(payCountAfter, payCountBefore - 1, 'R2-01: Deleted PAYMENTS LOG row pruned in browser UI after sync');
+    assert.strictEqual(extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES'), '₹432.50');
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`document.querySelector('button[onclick="openClearDailyGoodsDialog()"]').click()`);
+    await cdp.eval(`document.querySelector('#clear-daily-goods-dialog button[value="confirm"]').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    passLog('E2E-12/17', 'Direct Google Sheet edits & deleted SALES LOG / PAYMENTS LOG rows sync & prune cleanly');
+
+    // E2E-13 (incl QA-UI-03 & R2-02): Same-Name Shop Isolation + Cross-Route Shop Selection Reset
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      document.getElementById('wh-take-qty-' + green.id).value = '10';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + green.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    const addDupShop = async (area, landmark) => {
+      await cdp.eval(`openAddShopModal()`);
+      await cdp.eval(`(() => {
+        document.getElementById('new-shop-name').value = 'SIVA TEA';
+        document.getElementById('new-shop-area').value = ${JSON.stringify(area)};
+        document.getElementById('new-shop-landmark').value = ${JSON.stringify(landmark)};
+        document.querySelector('#add-shop-form button[type="submit"]').click();
+      })()`);
+      await waitOnline();
+    };
+    await addDupShop('Tollgate', 'Bus Stand');
+    await addDupShop('Tollgate', 'Railway Gate');
+    await addDupShop('Samayapuram', 'Temple Road');
+
+    const sivaSheetRows = sheetsMap['SHOPS']._rows.filter(r => r[1] === 'SIVA TEA');
+    assert.strictEqual(sivaSheetRows.length, 3);
+    assert.strictEqual(sivaSheetRows[0][6], 'SIVA-TEA__TOLLGATE__BUS-STAND');
+    assert.strictEqual(sivaSheetRows[1][6], 'SIVA-TEA__TOLLGATE__RAILWAY-GATE');
+    assert.strictEqual(sivaSheetRows[2][6], 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD');
+
+    await cdp.eval(`(() => {
+      const samShop = state.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD');
+      startSaleForShop(samShop.id);
+    })()`);
+    const posSivaOptions = await cdp.eval(`Array.from(document.querySelectorAll('#pos-shop-select option')).filter(o => o.textContent.includes('SIVA TEA')).map(o => o.textContent.trim())`);
+    assert.strictEqual(posSivaOptions.length, 3, 'QA-UI-03: POS dropdown distinguishes all 3 SIVA TEA shops');
+    assert.strictEqual(new Set(posSivaOptions).size, 3);
+
+    // R2-02: Switch POS route from All/Samayapuram -> Tollgate -> verify previously selected Samayapuram shop clears
+    await cdp.eval(`setPOSRoute('Tollgate')`);
+    assert.strictEqual(await cdp.eval(`state.currentShopId`), '', 'R2-02: Switching to Tollgate cleared Samayapuram shop');
+
+    // Bill Samayapuram Temple Road -> 1000 / paid 400 -> 600 due
+    await cdp.eval(`setPOSRoute('All')`);
+    await cdp.eval(`(() => {
+      const samShop = state.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD');
+      onSelectPOSShop(samShop.id);
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      addToCart(green.id);
+      updateCartQty(green.id, 2);
+      document.getElementById('pos-amount-paid').value = '400';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+
+    // Bill Tollgate Railway Gate -> 500 / paid 250 -> 250 due
+    await cdp.eval(`(() => {
+      const railShop = state.shops.find(s => s.shopKey === 'SIVA-TEA__TOLLGATE__RAILWAY-GATE');
+      onSelectPOSShop(railShop.id);
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      addToCart(green.id);
+      document.getElementById('pos-amount-paid').value = '250';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+
+    // Collect 200 on Samayapuram -> leaves 400
+    await cdp.eval(`document.querySelector('[data-nav-tab="shops"]').click()`);
+    await cdp.eval(`(() => {
+      const samShop = state.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD');
+      openCollectPaymentModal(samShop.id);
+      document.getElementById('payment-amount').value = '200';
+      document.getElementById('payment-amount').dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#collect-payment-form button[type="submit"]').click();
+    })()`);
+    await waitOnline();
+
+    // Edit Landmark Bus Stand -> Main Arch
+    await cdp.eval(`(() => {
+      const busShop = state.shops.find(s => s.shopKey === 'SIVA-TEA__TOLLGATE__BUS-STAND');
+      openEditShopModal(busShop.id);
+      document.getElementById('edit-shop-landmark').value = 'Main Arch';
+      document.querySelector('#edit-shop-form button[type="submit"]').click();
+    })()`);
+    await waitOnline();
+
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await cdp.eval(`autoSyncFromSheet(false)`);
+    await waitOnline();
+
+    const finalSivaState = await cdp.eval(`state.shops.filter(s => s.name === 'SIVA TEA').map(s => ({ key: s.shopKey, bal: s.previousBalance }))`);
+    assert.strictEqual(finalSivaState.find(x => x.key === 'SIVA-TEA__TOLLGATE__MAIN-ARCH').bal, 0);
+    assert.strictEqual(finalSivaState.find(x => x.key === 'SIVA-TEA__TOLLGATE__RAILWAY-GATE').bal, 250);
+    assert.strictEqual(finalSivaState.find(x => x.key === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD').bal, 400);
+    passLog('E2E-13/16', 'Duplicate SIVA TEA isolation, landmark cascade & cross-route shop reset');
+
+    // E2E-14 (QA-UI-05): Credit Mode Auto-Zero & Interrupted Mobile POS Draft Survival Across Reload
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await cdp.eval(`(() => {
+      switchTab('pos');
+      setPOSRoute('Samayapuram');
+      const samShop = state.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD');
+      onSelectPOSShop(samShop.id);
+      const green = state.products.find(p => p.name === 'E2E GREEN TEA');
+      addToCart(green.id);
+      updateCartQty(green.id, 2);
+      document.querySelector('input[name="pos-payment-mode"][value="Credit"]').click();
+    })()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('pos-amount-paid').value`), '0');
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+    const afterMobileReload = await cdp.eval(`({
+      tab: state.currentTab,
+      route: state.activeRoute,
+      shopKey: state.currentShopKey,
+      cartQty: state.cart[0] ? state.cart[0].qty : 0,
+      mode: state.posPaymentMode,
+      paidVal: document.getElementById('pos-amount-paid') ? document.getElementById('pos-amount-paid').value : ''
+    })`);
+    assert.strictEqual(afterMobileReload.tab, 'pos');
+    assert.strictEqual(afterMobileReload.route, 'Samayapuram');
+    assert.strictEqual(afterMobileReload.shopKey, 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD');
+    assert.strictEqual(afterMobileReload.cartQty, 2);
+    assert.strictEqual(afterMobileReload.mode, 'Credit');
+    assert.strictEqual(afterMobileReload.paidVal, '0');
+    await cdp.eval(`clearCart()`);
+    passLog('E2E-14', 'Mobile POS Credit auto-zero + interrupted cart/route/shop session survives reload');
+
+    // E2E-15 (QA-UI-06 + R2-06): Escape Closes Dialogs & Modals + Modal ARIA Dialog Check
+    await cdp.eval(`openFreshListDialog()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('fresh-list-dialog').open`), true);
+    await cdp.pressKey('Escape', 'Escape', 27);
+    assert.strictEqual(await cdp.eval(`document.getElementById('fresh-list-dialog').open`), false);
+
+    await cdp.eval(`openAddShopModal()`);
+    assert.strictEqual(await cdp.eval(`document.querySelector('#modal-container [role="dialog"]').getAttribute('aria-modal')`), 'true');
+    await cdp.pressKey('Escape', 'Escape', 27);
+    assert.strictEqual(await cdp.eval(`document.getElementById('modal-container').innerHTML`), '');
+    passLog('E2E-15', 'Escape key & ARIA role="dialog" verified across modal and native dialog');
+
+    assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));
+    assert.strictEqual(cdp.consoleErrors.length, 0, 'Zero browser console errors: ' + cdp.consoleErrors.join('; '));
+
+    console.log('\nALL CHROMIUM CDP E2E & MOBILE QA TESTS PASSED!');
+  } finally {
+    if (browser) browser.cleanup();
+    server.close();
+  }
+})().catch(err => {
+  console.error('\nE2E TEST FAILURE:', err);
+  process.exit(1);
+});
