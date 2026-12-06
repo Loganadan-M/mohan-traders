@@ -454,6 +454,30 @@ function renderOverviewView() {
         </div>
       </div>
 
+      ${(typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled()) ? `
+        <div class="bg-indigo-50 border border-indigo-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 text-xs text-indigo-900">
+            <span class="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-sync shrink-0"></span>
+            <div>
+              <span class="font-bold">Real-Time Shared Session Active (Seq #${Number(state.settings.sharedSessionSeq) || 0})</span>
+              <span class="text-indigo-700 block sm:inline sm:ml-2">
+                ${Number(state.settings.sharedSessionDirtyCount) > 0
+                  ? `${Number(state.settings.sharedSessionDirtyCount)} update(s) synced across devices — queued for batch Google Sheet commit.`
+                  : 'All devices synchronized • Google Sheet up-to-date.'}
+              </span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="flushSharedSessionToSheet({ interactive: true })" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
+              Commit to Sheet${Number(state.settings.sharedSessionDirtyCount) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}
+            </button>
+            <button type="button" onclick="switchTab('settings')" class="px-3 py-1.5 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold rounded-xl text-xs transition whitespace-nowrap">
+              Session Settings
+            </button>
+          </div>
+        </div>
+      ` : ''}
+
       <!-- KPI Metric Cards -->
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">

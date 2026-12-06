@@ -638,12 +638,7 @@ function viewReceipt(saleId) {
   const modalContainer = document.getElementById('modal-container');
   if (!modalContainer) return;
 
-  const dtParsed = parseFlexibleDate(sale.date);
-  const receiptDateLabel = dtParsed ? escapeHtml(dtParsed.toLocaleDateString()) : escapeHtml(sale.displayDate || sale.date || '');
-  const hasSeparateSubtotal = sale.subtotal !== undefined;
-  const receiptShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
-  const receiptLandmark = sale.landmark || (receiptShop && receiptShop.landmark) || '';
-  const receiptShopKey = normalizeShopKey(sale.shopKey) || (receiptShop && normalizeShopKey(receiptShop.shopKey)) || '';
+  const vm = buildReceiptViewModel(sale);
 
   modalContainer.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Sales Receipt">
@@ -654,20 +649,20 @@ function viewReceipt(saleId) {
 
         <div id="printable-receipt" class="receipt-paper p-4 text-xs font-mono text-slate-800 space-y-2">
           <div class="text-center pb-2 border-b border-dashed border-slate-300">
-            <h2 class="text-base font-extrabold uppercase tracking-wide">MOHANA TRADERS</h2>
-            <p class="text-[10px] text-slate-600">Wholesale FMCG &amp; Beverage Distribution</p>
-            <p class="text-[10px] text-slate-500">Tollgate / Samayapuram • Ph: ${escapeHtml((state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE)}</p>
+            <h2 class="text-base font-extrabold uppercase tracking-wide">${escapeHtml(vm.businessName)}</h2>
+            <p class="text-[10px] text-slate-600">${escapeHtml(vm.businessSubtitle)}</p>
+            <p class="text-[10px] text-slate-500">Tollgate / Samayapuram • Ph: ${escapeHtml(vm.businessPhone)}</p>
           </div>
 
           <div class="flex justify-between text-[11px] py-1 border-b border-dashed border-slate-300">
             <div>
-              <span class="block font-bold">To: ${escapeHtml(sale.shopName)}</span>
-              <span class="text-slate-500">Route: ${escapeHtml(sale.area)}${receiptLandmark ? ` • ${escapeHtml(receiptLandmark)}` : ''}</span>
-              ${receiptShopKey ? `<span class="block text-[9px] text-slate-400">ID: ${escapeHtml(receiptShopKey)}</span>` : ''}
+              <span class="block font-bold">To: ${escapeHtml(vm.shopName)}</span>
+              <span class="text-slate-500">Route: ${escapeHtml(vm.area)}${vm.landmark ? ` • ${escapeHtml(vm.landmark)}` : ''}</span>
+              ${vm.shopKey ? `<span class="block text-[9px] text-slate-400">ID: ${escapeHtml(vm.shopKey)}</span>` : ''}
             </div>
             <div class="text-right">
-              <span class="block">Bill #: ${escapeHtml(sale.id)}</span>
-              <span class="text-slate-500">${receiptDateLabel}</span>
+              <span class="block">Bill #: ${escapeHtml(vm.billId)}</span>
+              <span class="text-slate-500">${escapeHtml(vm.dateLabel)}</span>
             </div>
           </div>
 
@@ -681,69 +676,68 @@ function viewReceipt(saleId) {
               </tr>
             </thead>
             <tbody>
-              ${(sale.items || []).map(it => {
-                const qty = Number(it.qty) || 0;
-                const lineTotal = it.lineTotal !== undefined ? roundMoney(it.lineTotal) : roundMoney(qty * (Number(it.rate) || 0));
-                const displayRate = Number(it.rate) || (qty > 0 ? roundMoney(lineTotal / qty) : 0);
-                return `
-                  <tr class="border-b border-slate-100">
-                    <td class="py-1">${escapeHtml(it.name)}</td>
-                    <td class="text-center font-bold">${qty}</td>
-                    <td class="text-right">₹${displayRate}</td>
-                    <td class="text-right font-bold">₹${formatCurrency(lineTotal)}</td>
-                  </tr>
-                `;
-              }).join('')}
+              ${vm.items.map(it => `
+                <tr class="border-b border-slate-100">
+                  <td class="py-1">${escapeHtml(it.name)}</td>
+                  <td class="text-center font-bold">${it.qty}</td>
+                  <td class="text-right">₹${it.displayRate}</td>
+                  <td class="text-right font-bold">₹${formatCurrency(it.lineTotal)}</td>
+                </tr>
+              `).join('')}
             </tbody>
           </table>
 
           <div class="border-t border-dashed border-slate-300 pt-2 space-y-1 text-[11px]">
-            ${hasSeparateSubtotal ? `
+            ${vm.hasSeparateSubtotal ? `
               <div class="flex justify-between">
                 <span>Items Total:</span>
-                <span class="font-bold">₹${formatCurrency(sale.subtotal)}</span>
+                <span class="font-bold">₹${formatCurrency(vm.subtotal)}</span>
               </div>
-              ${Number(sale.previousBalance) > 0 ? `
+              ${vm.previousBalance > 0 ? `
                 <div class="flex justify-between text-amber-700">
                   <span>Previous Balance:</span>
-                  <span>₹${formatCurrency(sale.previousBalance)}</span>
+                  <span>₹${formatCurrency(vm.previousBalance)}</span>
                 </div>
               ` : ''}
             ` : ''}
             <div class="flex justify-between font-extrabold text-sm border-t border-slate-200 pt-1">
               <span>Net Payable:</span>
-              <span>₹${formatCurrency(sale.totalAmount)}</span>
+              <span>₹${formatCurrency(vm.totalAmount)}</span>
             </div>
             <div class="flex justify-between text-emerald-700 font-bold">
-              <span>Amount Paid (${escapeHtml(sale.paymentMode || 'Cash')}):</span>
-              <span>₹${formatCurrency(sale.amountPaid)}</span>
+              <span>Amount Paid (${escapeHtml(vm.paymentMode)}):</span>
+              <span>₹${formatCurrency(vm.amountPaid)}</span>
             </div>
-            ${Number(sale.changeReturned) > 0 ? `
+            ${vm.changeReturned > 0 ? `
               <div class="flex justify-between text-slate-600">
                 <span>Change Returned:</span>
-                <span>₹${formatCurrency(sale.changeReturned)}</span>
+                <span>₹${formatCurrency(vm.changeReturned)}</span>
               </div>
             ` : ''}
             <div class="flex justify-between font-bold border-t border-dashed border-slate-300 pt-1 text-slate-900">
               <span>Balance Remaining:</span>
-              <span>₹${formatCurrency(sale.remainingBalance)}</span>
+              <span>₹${formatCurrency(vm.remainingBalance)}</span>
             </div>
           </div>
 
           <div class="text-center pt-3 text-[10px] text-slate-500 border-t border-dashed border-slate-300">
-            <p>Thank you for your business!</p>
+            <p>${escapeHtml(vm.footerLines[0])}</p>
             <p>Mohana Traders • Wholesale &amp; Retail Delivery</p>
           </div>
         </div>
 
-        <div class="flex gap-2 pt-2 no-print">
-          <button type="button" onclick="window.print()" class="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+        <div class="flex flex-wrap gap-2 pt-2 no-print">
+          <button type="button" onclick="window.print()" class="flex-1 min-w-[96px] py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
             <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
-            <span>Print Receipt</span>
+            <span>Print</span>
           </button>
-          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+          <button type="button" onclick="downloadReceiptPdf('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[96px] py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+            <i data-lucide="file-down" class="w-4 h-4" aria-hidden="true"></i>
+            <span>PDF Bill</span>
+          </button>
+          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[110px] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
             <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
-            <span>WhatsApp</span>
+            <span>WhatsApp PDF</span>
           </button>
         </div>
       </div>
@@ -754,43 +748,5 @@ function viewReceipt(saleId) {
 }
 
 function shareViaWhatsApp(saleId) {
-  const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
-    state.sales.find(s => s.id === saleId);
-  if (!sale) return;
-
-  const dtParsed = parseFlexibleDate(sale.date);
-  const dateStr = dtParsed ? dtParsed.toLocaleDateString() : String(sale.displayDate || sale.date || '');
-  const hasSeparateSubtotal = sale.subtotal !== undefined;
-  const waShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
-  const waLandmark = sale.landmark || (waShop && waShop.landmark) || '';
-  const waShopKey = normalizeShopKey(sale.shopKey) || (waShop && normalizeShopKey(waShop.shopKey)) || '';
-  let text = `🧾 *MOHANA TRADERS - DELIVERY BILL*\n`;
-  text += `Shop: *${sale.shopName}* (${sale.area}${waLandmark ? ' • ' + waLandmark : ''})\n`;
-  if (waShopKey) text += `Shop ID: ${waShopKey}\n`;
-  text += `Bill #: ${sale.id} | Date: ${dateStr}\n`;
-  text += `------------------------------------\n`;
-
-  (sale.items || []).forEach((it, idx) => {
-    const lineTotal = it.lineTotal !== undefined ? Number(it.lineTotal) : ((Number(it.qty) || 0) * (Number(it.rate) || 0));
-    text += `${idx + 1}. ${it.name} x ${it.qty} = ₹${lineTotal.toFixed(2)}\n`;
-  });
-
-  text += `------------------------------------\n`;
-  if (hasSeparateSubtotal) {
-    text += `Today's Bill: ₹${Number(sale.subtotal || 0).toFixed(2)}\n`;
-    if (Number(sale.previousBalance) > 0) {
-      text += `Previous Balance: ₹${Number(sale.previousBalance).toFixed(2)}\n`;
-      text += `*Total Amount:* ₹${Number(sale.totalAmount || 0).toFixed(2)}\n`;
-    }
-  } else {
-    text += `*Total Amount:* ₹${Number(sale.totalAmount || 0).toFixed(2)}\n`;
-  }
-  text += `Amount Paid: ₹${Number(sale.amountPaid || 0).toFixed(2)} (${sale.paymentMode || 'Cash'})\n`;
-  text += `*Remaining Balance: ₹${Number(sale.remainingBalance || 0).toFixed(2)}*\n`;
-  text += `------------------------------------\n`;
-  text += `Thank you for your business!\nMohana Traders - Ph: ${(state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE}`;
-
-  const encoded = encodeURIComponent(text);
-  const url = `https://api.whatsapp.com/send?text=${encoded}`;
-  window.open(url, '_blank');
+  return shareReceiptAsPdf(saleId);
 }

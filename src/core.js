@@ -61,7 +61,13 @@ const state = {
     liveSheetId: null,
     liveSheetName: null,
     sheetSyncVersion: null,
-    backendVersion: null
+    backendVersion: null,
+    sharedSessionEnabled: false,
+    sharedSessionSeq: 0,
+    sharedSessionDirtyCount: 0,
+    lastSheetFlushAt: null,
+    lastSessionOpAt: null,
+    clientId: ''
   }
 };
 

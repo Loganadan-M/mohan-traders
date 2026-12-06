@@ -8,7 +8,9 @@ const ROOT = path.resolve(__dirname, '..');
 const EXPECTED_SCRIPT_ORDER = [
   'seedData.js',
   'src/core.js',
+  'src/pdf.js',
   'src/sync.js',
+  'src/session.js',
   'src/overview.js',
   'src/inventory.js',
   'src/pos.js',

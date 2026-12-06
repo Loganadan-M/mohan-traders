@@ -21,6 +21,58 @@ function renderSettingsView() {
         <p class="text-sm text-slate-500">Connect directly with your Google Sheet for 100% free, two-way automated data storage.</p>
       </div>
 
+      <!-- Shared Live Cross-Device Session Engine -->
+      <div class="bg-white p-6 rounded-2xl border border-indigo-200/80 shadow-sm space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div class="flex items-center gap-3">
+            <div class="p-2.5 bg-indigo-50 text-indigo-600 rounded-xl">
+              <i data-lucide="zap" class="w-6 h-6"></i>
+            </div>
+            <div>
+              <h2 class="font-bold text-slate-900 text-base">Real-Time Shared Session (Fast Cross-Device Cache + Thread Lock)</h2>
+              <p class="text-xs text-slate-500">Syncs all Mobile &amp; Desktop apps in milliseconds with zero instant Google Sheet writes, using idempotent atomic replay onto Sheets.</p>
+            </div>
+          </div>
+          <button type="button" id="toggle-shared-session-btn" onclick="toggleSharedSessionMode(${!Boolean(state.settings && state.settings.sharedSessionEnabled)})" class="px-4 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap shadow-sm ${
+            (state.settings && state.settings.sharedSessionEnabled)
+              ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+              : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+          }">
+            ${(state.settings && state.settings.sharedSessionEnabled) ? 'Shared Session: ON' : 'Enable Shared Session'}
+          </button>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Sync Mode</span>
+            <span class="font-bold text-slate-900 mt-0.5 block">${(state.settings && state.settings.sharedSessionEnabled) ? 'Shared Live Session' : 'Direct Sheet Sync'}</span>
+          </div>
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Session Sequence</span>
+            <span class="font-bold text-indigo-700 mt-0.5 block">#${Number(state.settings && state.settings.sharedSessionSeq) || 0}</span>
+          </div>
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Unflushed Ops</span>
+            <span class="font-bold ${(Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'} mt-0.5 block">${Number(state.settings && state.settings.sharedSessionDirtyCount) || 0} Pending</span>
+          </div>
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Last Sheet Commit</span>
+            <span class="font-bold text-slate-700 mt-0.5 block truncate">${state.settings && state.settings.lastSheetFlushAt ? escapeHtml(new Date(state.settings.lastSheetFlushAt).toLocaleTimeString()) : 'Not committed yet'}</span>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <button type="button" id="flush-shared-session-btn" onclick="flushSharedSessionToSheet({ interactive: true })" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs shadow-sm transition">
+            <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
+            <span>Commit Session to Google Sheet${(Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}</span>
+          </button>
+          <button type="button" onclick="refreshSharedSessionFromSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs transition">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            <span>Merge Manual Sheet Edits into Session</span>
+          </button>
+        </div>
+      </div>
+
       <!-- Google Sheet Connection Box -->
       <div class="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-5">
         <div class="flex items-center justify-between border-b border-slate-100 pb-3">

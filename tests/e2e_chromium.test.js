@@ -689,6 +689,99 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`document.getElementById('modal-container').innerHTML`), '');
     passLog('E2E-15', 'Escape key & ARIA role="dialog" verified across modal and native dialog');
 
+    // E2E-18: Real-Time Cross-Device Shared Session (Zero Instant Sheet Writes -> Live Mobile Sync -> Batch Sheet Flush)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.eval(`switchTab('settings')`);
+    await cdp.eval(`document.getElementById('toggle-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.settings.sharedSessionEnabled`), true);
+
+    const sheetRowsBeforeShared = sheetsMap['SALES LOG']._rows.length;
+    const sheetStockBeforeShared = sheetsMap['PRODUCT RATE']._rows[1][4];
+    const sheetShopBalBeforeShared = sheetsMap['SHOPS']._rows[2][4];
+
+    // Add 3 BOOST in Daily Goods & Bill ANNAPOORNA TEA while Shared Session is ON -> Sheet rows MUST remain untouched!
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      document.getElementById('wh-take-qty-' + boost.id).value = '3';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + boost.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    await cdp.eval(`(() => {
+      onSelectPOSShop('SHP-002');
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      addToCart(boost.id);
+      updateCartQty(boost.id, 2); // 2 * 175 = 350 (plus prevBalance from earlier step)
+      document.getElementById('pos-amount-paid').value = '100';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+
+    // Verify Google Sheets were NOT written instantaneously during Shared Session work!
+    assert.strictEqual(sheetsMap['SALES LOG']._rows.length, sheetRowsBeforeShared, 'Shared Session eliminated instant SALES LOG write');
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[1][4], sheetStockBeforeShared, 'Shared Session eliminated instant warehouse write');
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], sheetShopBalBeforeShared, 'Shared Session eliminated instant SHOPS balance write');
+    assert.ok((await cdp.eval(`state.settings.sharedSessionDirtyCount`)) >= 2, 'Shared session tracks uncommitted ops cleanly');
+    const expectedSharedShopBal = await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`);
+    const latestSharedBillId = await cdp.eval(`state.sales[state.sales.length - 1].id`);
+
+    // Switch to a brand-new 360px Mobile device joining Shared Session -> receives uncommitted bill & dues immediately!
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await cdp.eval(`localStorage.setItem('mohan_traders_store_v1', JSON.stringify({ settings: { googleSheetUrl: ${JSON.stringify(gasUrl)}, sharedSessionEnabled: true } }))`);
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), expectedSharedShopBal, 'Mobile sees Laptop Shared Session due immediately without Sheet write');
+    assert.ok(await cdp.eval(`state.salesLog.some(r => r.id === ${JSON.stringify(latestSharedBillId)})`), 'Mobile receives real-time uncommitted bill via Shared Session');
+
+    // Verify 360px Mobile Receipt + Vector PDF Generation + WhatsApp PDF Web Share!
+    await cdp.eval(`viewReceipt(${JSON.stringify(latestSharedBillId)})`);
+    const mobileReceiptOverflow = await cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth + 2`);
+    assert.strictEqual(mobileReceiptOverflow, true, 'Receipt modal + PDF/WhatsApp buttons fit 360px cleanly');
+    const pdfCheck = await cdp.eval(`(() => {
+      const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === ${JSON.stringify(latestSharedBillId)});
+      const pdf = createReceiptPdfFile(sale);
+      const text = new TextDecoder('latin1').decode(pdf.bytes);
+      let sharedFileType = '';
+      let sharedFileName = '';
+      navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
+      navigator.share = async (d) => { sharedFileType = d.files[0].type; sharedFileName = d.files[0].name; };
+      shareViaWhatsApp(sale.id);
+      return {
+        startsWithPdf: text.startsWith('%PDF-1.4'),
+        endsWithEof: text.endsWith('%%EOF'),
+        hasBillId: text.includes(sale.id),
+        hasShop: text.includes('ANNAPOORNA TEA'),
+        sharedFileType,
+        sharedFileName
+      };
+    })()`);
+    assert.strictEqual(pdfCheck.startsWithPdf, true, 'Generated real %PDF-1.4 file in browser');
+    assert.strictEqual(pdfCheck.endsWithEof, true);
+    assert.strictEqual(pdfCheck.hasBillId, true);
+    assert.strictEqual(pdfCheck.hasShop, true);
+    assert.strictEqual(pdfCheck.sharedFileType, 'application/pdf');
+    assert.ok(pdfCheck.sharedFileName.endsWith('.pdf'));
+    await cdp.eval(`closeModal()`);
+    passLog('E2E-18/19', 'Real-Time Shared Session cross-device sync (0 instant Sheet writes) + Print-matched %PDF-1.4 & WhatsApp File Share');
+
+    // E2E-20: Atomic Batch Flush to Google Sheet + Disabling Shared Session cleanly restores Direct Mode
+    await cdp.eval(`switchTab('settings')`);
+    await cdp.eval(`document.getElementById('flush-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 300));
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.settings.sharedSessionDirtyCount`), 0);
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], expectedSharedShopBal, 'FLUSH_SESSION_TO_SHEET persisted shop balance to Google Sheet');
+    assert.ok(sheetsMap['SALES LOG']._rows.some(r => r[1] === latestSharedBillId), 'FLUSH_SESSION_TO_SHEET wrote bill row to SALES LOG');
+    await cdp.eval(`document.getElementById('toggle-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    assert.strictEqual(await cdp.eval(`state.settings.sharedSessionEnabled`), false);
+    passLog('E2E-20', 'Atomic Session Flush to Google Sheets + Clean Return to Direct Mode');
+
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));
     assert.strictEqual(cdp.consoleErrors.length, 0, 'Zero browser console errors: ' + cdp.consoleErrors.join('; '));
 

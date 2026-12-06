@@ -128,6 +128,7 @@ function enqueueSyncPayload(payload, options = {}) {
           productName: existing.payload.productName || payload.productName,
           qty: Math.abs(netDelta)
         };
+        existing.opId = typeof generateSessionOpId === 'function' ? generateSessionOpId() : existing.opId;
         existing.successMessage = options.successMessage || existing.successMessage;
       }
       saveToStorage();
@@ -203,6 +204,7 @@ function enqueueSyncPayload(payload, options = {}) {
 
   state.pendingSyncQueue.push({
     id: 'SYNC-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+    opId: typeof generateSessionOpId === 'function' ? generateSessionOpId() : ('OP-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
     payload: payload,
     successMessage: options.successMessage || ''
   });
@@ -549,13 +551,30 @@ function flushSyncQueue(options = {}) {
         for (let idx = 0; idx < queueSnapshot.length; idx++) {
           const entry = queueSnapshot[idx];
           attemptedIds.add(entry.id);
+          const useSharedSession = typeof isSharedSessionEnabled === 'function' &&
+            isSharedSessionEnabled() &&
+            typeof buildSharedSessionWirePayload === 'function';
           try {
-            const res = await postToGoogleSheet(entry.payload, { keepalive: Boolean(options.keepalive) });
+            let wirePayload = useSharedSession ? buildSharedSessionWirePayload(entry) : entry.payload;
+            let res;
+            try {
+              res = await postToGoogleSheet(wirePayload, { keepalive: Boolean(options.keepalive) });
+            } catch (wireErr) {
+              if (useSharedSession && /Unknown action:\s*SESSION_PUSH_OP/i.test(String(wireErr && wireErr.message || ''))) {
+                state.settings.sharedSessionEnabled = false;
+                res = await postToGoogleSheet(entry.payload, { keepalive: Boolean(options.keepalive) });
+              } else {
+                throw wireErr;
+              }
+            }
             lastSuccessRes = res;
-            if (!res || res.syncVersion === undefined) {
+            if (typeof syncSharedSessionMetaFromResponse === 'function') {
+              syncSharedSessionMetaFromResponse(res);
+            }
+            if (!res || (res.syncVersion === undefined && res.sessionSeq === undefined)) {
               lastFlushNeedsFullPull = true;
             }
-            if (entry.payload.action === 'RECORD_SALE' && (!res || !Array.isArray(res.dailyTaken))) {
+            if (!useSharedSession && entry.payload.action === 'RECORD_SALE' && (!res || !Array.isArray(res.dailyTaken))) {
               lastFlushNeedsFullPull = true;
               try {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
@@ -833,26 +852,37 @@ async function autoSyncFromSheet(silent = false, options = {}) {
       state.syncStatus = 'syncing';
       updateSyncStatusBadge();
 
-      const hasDeltaBase =
-        !forceFresh &&
-        !!state.settings.sheetSyncVersion &&
-        state.products && state.products.length > 0 &&
-        state.shops && state.shops.length > 0;
-      if (hasDeltaBase) backgroundPollCounter++;
-      const canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 2 !== 0);
+      const sharedMode = typeof isSharedSessionEnabled === 'function' &&
+        isSharedSessionEnabled() &&
+        typeof pullSharedSessionDelta === 'function';
 
-      const sep = activeUrl.includes('?') ? '&' : '?';
-      let fetchUrl = canDeltaCheck
-        ? `${activeUrl}${sep}action=GET_IF_CHANGED&since=${encodeURIComponent(state.settings.sheetSyncVersion)}&_t=${Date.now()}`
-        : `${activeUrl}${sep}action=GET_ALL&force=1&_t=${Date.now()}`;
+      let result;
+      let canDeltaCheck = false;
+      if (sharedMode) {
+        result = await pullSharedSessionDelta({ force: !silent });
+        canDeltaCheck = Boolean(silent && state.settings.sharedSessionSeq !== undefined);
+      } else {
+        const hasDeltaBase =
+          !forceFresh &&
+          !!state.settings.sheetSyncVersion &&
+          state.products && state.products.length > 0 &&
+          state.shops && state.shops.length > 0;
+        if (hasDeltaBase) backgroundPollCounter++;
+        canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 2 !== 0);
 
-      let res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
-      let result = await res.json();
+        const sep = activeUrl.includes('?') ? '&' : '?';
+        let fetchUrl = canDeltaCheck
+          ? `${activeUrl}${sep}action=GET_IF_CHANGED&since=${encodeURIComponent(state.settings.sheetSyncVersion)}&_t=${Date.now()}`
+          : `${activeUrl}${sep}action=GET_ALL&force=1&_t=${Date.now()}`;
 
-      if (canDeltaCheck && result && result.status === 'error' && /Unknown action/i.test(result.message || '')) {
-        fetchUrl = `${activeUrl}${sep}action=GET_ALL&_t=${Date.now()}`;
-        res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
+        let res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
         result = await res.json();
+
+        if (canDeltaCheck && result && result.status === 'error' && /Unknown action/i.test(result.message || '')) {
+          fetchUrl = `${activeUrl}${sep}action=GET_ALL&_t=${Date.now()}`;
+          res = await fetch(fetchUrl, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }));
+          result = await res.json();
+        }
       }
 
       if (result.status === 'success') {
@@ -963,13 +993,22 @@ function updateSyncStatusBadge() {
   if (!pill) return;
   const pendingCount = (state.pendingSyncQueue || []).length;
   const blockingCount = (state.pendingSyncQueue || []).filter(q => q && !q._unsupportedOnBackendVersion).length;
+  const sharedActive = typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled();
+  const dirtySheetCount = sharedActive ? (Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) : 0;
+  const sessionSeq = sharedActive ? (Number(state.settings && state.settings.sharedSessionSeq) || 0) : 0;
+
   if (state.syncStatus === 'syncing') {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200"><span class="w-2 h-2 rounded-full bg-blue-500 animate-sync"></span>Syncing Sheet...</span>`;
+    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200"><span class="w-2 h-2 rounded-full bg-blue-500 animate-sync"></span>${sharedActive ? 'Syncing Session...' : 'Syncing Sheet...'}</span>`;
   } else if (state.syncStatus === 'error' || blockingCount > 0) {
     pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-2 h-2 rounded-full bg-rose-500"></span>${blockingCount > 0 ? `Sync Pending (${blockingCount})` : 'Sync Error'}</span>`;
   } else if (state.syncStatus === 'online') {
-    const note = pendingCount > 0 ? ' (Code.gs Update Needed)' : '';
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Sheet Synced${note}</span>`;
+    if (sharedActive) {
+      const sheetLabel = dirtySheetCount > 0 ? `${dirtySheetCount} Unsaved to Sheet` : 'Sheet Clean';
+      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"><span class="w-2 h-2 rounded-full bg-indigo-500 animate-sync"></span>Live #${sessionSeq} • ${sheetLabel}</span>`;
+    } else {
+      const note = pendingCount > 0 ? ' (Code.gs Update Needed)' : '';
+      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Sheet Synced${note}</span>`;
+    }
   } else {
     pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200"><span class="w-2 h-2 rounded-full bg-amber-500"></span>Offline (Local)</span>`;
   }

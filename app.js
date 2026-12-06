@@ -89,8 +89,10 @@ function renderCurrentTab() {
  */
 function scheduleAdaptivePoll() {
   if (adaptivePollTimer) clearTimeout(adaptivePollTimer);
+  const sharedFastMode = typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled();
+  const baseInterval = sharedFastMode ? 5000 : 30000;
   const backoffMultiplier = Math.min(4, Math.pow(2, Math.max(0, consecutiveSyncFailures - 1)));
-  const delayMs = consecutiveSyncFailures > 0 ? 30000 * backoffMultiplier : 30000;
+  const delayMs = consecutiveSyncFailures > 0 ? 30000 * backoffMultiplier : baseInterval;
   adaptivePollTimer = setTimeout(async () => {
     if (document.visibilityState === 'visible' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       await autoSyncFromSheet(true);
