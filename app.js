@@ -197,6 +197,7 @@ function loadFromStorage() {
   if (!state.shops || state.shops.length === 0) {
     state.shops = typeof INITIAL_SHOPS !== 'undefined' ? [...INITIAL_SHOPS] : [];
   }
+  ensureAllShopKeys(state.shops);
   if (!state.products || state.products.length === 0) {
     state.products = typeof INITIAL_PRODUCTS !== 'undefined' ? [...INITIAL_PRODUCTS] : [];
   }
@@ -388,28 +389,128 @@ function normalizeAreaName(area) {
   return 'Tollgate';
 }
 
-function resolveMatchingShop(shopName, area) {
+function slugShopPart(val) {
+  let raw = String(val || '').trim();
+  if (typeof raw.normalize === 'function') {
+    raw = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+  const slug = raw.toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'NA';
+}
+
+function normalizeShopKey(key) {
+  return String(key || '').trim().toUpperCase();
+}
+
+function buildShopKey(name, area, landmark, usedKeys) {
+  const nameSlug = slugShopPart(name);
+  const areaSlug = slugShopPart(normalizeAreaName(area));
+  const lmStr = String(landmark || '').trim();
+  const lmSlug = lmStr ? slugShopPart(lmStr) : '';
+  let base = `${nameSlug}__${areaSlug}`;
+  if (lmSlug && lmSlug !== 'NA' && lmSlug !== areaSlug) {
+    base += `__${lmSlug}`;
+  }
+  if (!usedKeys) return base;
+  let candidate = base;
+  let n = 2;
+  while (usedKeys.has(candidate)) {
+    candidate = `${base}__${n}`;
+    n++;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
+function ensureAllShopKeys(shops) {
+  if (!Array.isArray(shops)) return;
+  const usedKeys = new Set();
+  shops.forEach(s => {
+    if (!s) return;
+    const k = normalizeShopKey(s.shopKey);
+    if (k && !usedKeys.has(k)) {
+      s.shopKey = k;
+      usedKeys.add(k);
+    } else if (k) {
+      s.shopKey = '';
+    }
+  });
+  shops.forEach(s => {
+    if (!s) return;
+    s.landmark = (s.landmark === undefined || s.landmark === null) ? '' : String(s.landmark).trim();
+    if (!s.shopKey) {
+      s.shopKey = buildShopKey(s.name, s.area, s.landmark, usedKeys);
+    }
+  });
+}
+
+function getShopDuplicateNameSet(shops) {
+  const counts = new Map();
+  (shops || []).forEach(s => {
+    const n = normalizeProductName(s && s.name);
+    if (n) counts.set(n, (counts.get(n) || 0) + 1);
+  });
+  const dupSet = new Set();
+  counts.forEach((c, n) => {
+    if (c > 1) dupSet.add(n);
+  });
+  return dupSet;
+}
+
+function resolveMatchingShop(shopName, area, shopKey, landmark) {
+  const shops = state.shops || [];
+  const normKey = normalizeShopKey(shopKey);
+  if (normKey) {
+    const exactByKey = shops.find(s => normalizeShopKey(s.shopKey) === normKey);
+    if (exactByKey) return exactByKey;
+  }
   const normShop = normalizeProductName(shopName);
   if (!normShop) return null;
-  const matches = (state.shops || []).filter(s => normalizeProductName(s.name) === normShop);
+  const matches = shops.filter(s => normalizeProductName(s.name) === normShop);
   if (matches.length === 0) return null;
-  if (matches.length === 1 || !area) return matches[0];
-  const stdArea = normalizeAreaName(area);
-  return matches.find(s => normalizeAreaName(s.area) === stdArea) || matches[0];
+  if (matches.length === 1) return matches[0];
+  let pool = matches;
+  if (area) {
+    const stdArea = normalizeAreaName(area);
+    const areaMatches = matches.filter(s => normalizeAreaName(s.area) === stdArea);
+    if (areaMatches.length > 0) pool = areaMatches;
+  }
+  if (landmark) {
+    const normLm = normalizeProductName(landmark);
+    const lmMatch = pool.find(s => normalizeProductName(s.landmark) === normLm);
+    if (lmMatch) return lmMatch;
+  }
+  return pool[0];
 }
 
 function billMatchesShop(sale, shop) {
   if (!sale || !shop) return false;
+  const saleKey = normalizeShopKey(sale.shopKey);
+  const targetKey = normalizeShopKey(shop.shopKey);
+  if (saleKey && targetKey) {
+    return saleKey === targetKey;
+  }
   const normShop = normalizeProductName(shop.name);
   const normSaleShop = normalizeProductName(sale.shopName);
-  if (normSaleShop && normSaleShop === normShop) {
-    const duplicates = (state.shops || []).filter(s => normalizeProductName(s.name) === normShop);
-    if (duplicates.length > 1 && sale.area) {
-      return normalizeAreaName(sale.area) === normalizeAreaName(shop.area);
+  if (normSaleShop && normSaleShop !== normShop) return false;
+  if (sale.shopId && shop.id) {
+    return sale.shopId === shop.id;
+  }
+  if (normSaleShop) {
+    const sameArea = !sale.area || normalizeAreaName(sale.area) === normalizeAreaName(shop.area);
+    if (!sameArea) return false;
+    const sameAreaDups = (state.shops || []).filter(
+      s => normalizeProductName(s.name) === normShop && normalizeAreaName(s.area) === normalizeAreaName(shop.area)
+    );
+    if (sameAreaDups.length > 1) {
+      if (sale.landmark && shop.landmark) {
+        return normalizeProductName(sale.landmark) === normalizeProductName(shop.landmark);
+      }
+      return sameAreaDups[0].id === shop.id;
     }
     return true;
   }
-  return Boolean(!normSaleShop && sale.shopId && sale.shopId === shop.id);
+  return false;
 }
 
 function inferProductRateByName(productName, fallbackQty, fallbackLineTotal) {
@@ -441,6 +542,7 @@ function getMergedBills(options = {}) {
     if (!row || (!row.id && !row.shopName && !row.date)) return;
     const rowId = String(row.id || '').trim();
     const rowNormShop = normalizeProductName(row.shopName);
+    const rowShopKey = normalizeShopKey(row.shopKey);
     const rowDateStr = String(row.date || '').trim();
     const rowPaid = Number(row.amountPaid) || 0;
     const rowBal = Number(row.balance) || 0;
@@ -450,6 +552,7 @@ function getMergedBills(options = {}) {
       rowId &&
       activeGroup.id === rowId &&
       activeGroup._normShop === rowNormShop &&
+      !(rowShopKey && activeGroup.shopKey && rowShopKey !== activeGroup.shopKey) &&
       activeGroup.date === rowDateStr &&
       !(rowPaid > 0 && activeGroup._hasPaidRow) &&
       !(rowBal > 0 && activeGroup._hasBalanceRow)
@@ -457,6 +560,7 @@ function getMergedBills(options = {}) {
 
     if (canAppendToActive) {
       activeGroup.rows.push(row);
+      if (!activeGroup.shopKey && rowShopKey) activeGroup.shopKey = rowShopKey;
       activeGroup.totalAmount = Number((activeGroup.totalAmount + (Number(row.total) || 0)).toFixed(2));
       activeGroup.amountPaid = Number((activeGroup.amountPaid + rowPaid).toFixed(2));
       if (rowPaid > 0) activeGroup._hasPaidRow = true;
@@ -470,6 +574,7 @@ function getMergedBills(options = {}) {
     activeGroup = {
       id: rowId || `LOG-${sheetGroups.length + 1}`,
       date: rowDateStr,
+      shopKey: rowShopKey,
       shopName: row.shopName || '',
       _normShop: rowNormShop,
       area: row.area ? normalizeAreaName(row.area) : 'Tollgate',
@@ -497,10 +602,13 @@ function getMergedBills(options = {}) {
       const localMatch = queue.shift();
       consumedLocalRefs.add(localMatch);
       const isPending = pendingSaleIds.has(g.id);
+      const gKey = normalizeShopKey(g.shopKey);
+      const lKey = normalizeShopKey(localMatch.shopKey);
       const sheetDiffers =
         Math.abs(g.totalAmount - (Number(localMatch.totalAmount) || 0)) > 0.01 ||
         Math.abs(g.amountPaid - (Number(localMatch.amountPaid) || 0)) > 0.01 ||
         Math.abs(g.remainingBalance - (Number(localMatch.remainingBalance) || 0)) > 0.01 ||
+        (gKey && lKey && gKey !== lKey) ||
         normalizeProductName(g.shopName) !== normalizeProductName(localMatch.shopName) ||
         normalizeAreaName(g.area) !== normalizeAreaName(localMatch.area) ||
         String(g.cashType || 'Cash') !== String(localMatch.paymentMode || 'Cash') ||
@@ -511,15 +619,17 @@ function getMergedBills(options = {}) {
       }
     }
 
-    const matchedShop = resolveMatchingShop(g.shopName, g.area);
+    const matchedShop = resolveMatchingShop(g.shopName, g.area, g.shopKey);
     const parsedDt = parseFlexibleDate(g.date);
     merged.push({
       id: g.id,
       date: parsedDt ? parsedDt.toISOString() : g.date,
       displayDate: g.date,
       shopId: matchedShop ? matchedShop.id : '',
+      shopKey: normalizeShopKey(g.shopKey) || (matchedShop ? normalizeShopKey(matchedShop.shopKey) : ''),
       shopName: g.shopName || (matchedShop ? matchedShop.name : ''),
       area: g.area || (matchedShop ? matchedShop.area : 'Tollgate'),
+      landmark: matchedShop ? (matchedShop.landmark || '') : '',
       items: g.rows.map(r => {
         const qty = Number(r.qty) || 0;
         const lineTotal = Number(r.total) || 0;
@@ -1077,6 +1187,7 @@ function renderPOSView() {
   const filteredShops = state.activeRoute === 'All'
     ? state.shops
     : state.shops.filter(s => s.area === state.activeRoute);
+  const dupShopNames = getShopDuplicateNameSet(state.shops);
 
   const buyableAll = getBuyableDailyProducts();
   const filteredBuyable = getFilteredPOSProducts();
@@ -1110,22 +1221,32 @@ function renderPOSView() {
             <label for="pos-shop-select" class="block text-xs font-semibold text-slate-500 mb-1">Search or Choose from ${filteredShops.length} Shops</label>
             <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
               <option value="">-- Choose a Shop --</option>
-              ${filteredShops.map(s => `
-                <option value="${s.id}" ${s.id === state.currentShopId ? 'selected' : ''}>
-                  ${escapeHtml(s.name)} (${escapeHtml(s.area)}) ${Number(s.previousBalance) > 0 ? ' • Due: ₹' + s.previousBalance : ''}
-                </option>
-              `).join('')}
+              ${filteredShops.map(s => {
+                const isDup = dupShopNames.has(normalizeProductName(s.name));
+                const locParts = [escapeHtml(s.area)];
+                if (s.landmark) locParts.push(escapeHtml(s.landmark));
+                const idHint = (isDup && s.shopKey) ? ` [${escapeHtml(s.shopKey)}]` : '';
+                return `
+                  <option value="${s.id}" ${s.id === state.currentShopId ? 'selected' : ''}>
+                    ${escapeHtml(s.name)} (${locParts.join(' • ')})${idHint}${Number(s.previousBalance) > 0 ? ' • Due: ₹' + s.previousBalance : ''}
+                  </option>
+                `;
+              }).join('')}
             </select>
           </div>
 
           ${currentShop ? `
-            <div class="p-3 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex items-center justify-between text-xs">
+            <div class="p-3 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex items-center justify-between text-xs gap-2">
               <div>
                 <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
                 <span class="text-slate-500 ml-2">(${escapeHtml(currentShop.area)})</span>
-                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-700 mt-0.5">Pending Due will be added to today's bill</span>` : ''}
+                <div class="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                  ${currentShop.landmark ? `<span class="font-medium text-slate-700">Landmark: ${escapeHtml(currentShop.landmark)}</span><span>•</span>` : ''}
+                  <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200 text-slate-600">ID: ${escapeHtml(currentShop.shopKey || currentShop.id)}</span>
+                </div>
+                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-700 mt-1">Pending Due will be added to today's bill</span>` : ''}
               </div>
-              <div class="text-right">
+              <div class="text-right shrink-0">
                 <span class="text-slate-600 block">Previous Balance Due:</span>
                 <span class="font-extrabold text-sm ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
                   ₹${formatCurrency(shopPrevBalance)}
@@ -2022,6 +2143,7 @@ function saleToLogRows(sale) {
     return {
       date: dateStr,
       id: sale.id,
+      shopKey: normalizeShopKey(sale.shopKey),
       shopName: sale.shopName,
       area: sale.area || 'Tollgate',
       productName: it.name,
@@ -2067,6 +2189,7 @@ function renderSalesLogView() {
     const matchRoute = route === 'All' || r.area === route;
     const matchQuery = !query ||
       String(r.shopName || '').toLowerCase().includes(query) ||
+      String(r.shopKey || '').toLowerCase().includes(query) ||
       String(r.id || '').toLowerCase().includes(query) ||
       String(r.productName || '').toLowerCase().includes(query) ||
       String(r.cashType || '').toLowerCase().includes(query);
@@ -2154,7 +2277,10 @@ function renderSalesLogView() {
                   <tr>
                     <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
                     <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
-                    <th scope="row" class="font-bold text-slate-900">${escapeHtml(r.shopName)}</th>
+                    <th scope="row" class="font-bold text-slate-900">
+                      <div>${escapeHtml(r.shopName)}</div>
+                      ${r.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(r.shopKey)}</div>` : ''}
+                    </th>
                     <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
                     <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
                     <td class="font-bold text-blue-600">${r.qty}</td>
@@ -2323,6 +2449,9 @@ function renderShopsView() {
     const matchDue = !state.shopsDueOnly || (Number(s.previousBalance) || 0) > 0;
     const matchQuery = !query ||
       String(s.name || '').toLowerCase().includes(query) ||
+      String(s.landmark || '').toLowerCase().includes(query) ||
+      String(s.shopKey || '').toLowerCase().includes(query) ||
+      String(s.area || '').toLowerCase().includes(query) ||
       String(s.phone || '').toLowerCase().includes(query);
     return matchDue && matchQuery;
   });
@@ -2373,7 +2502,7 @@ function renderShopsView() {
         <!-- Search Input -->
         <div class="relative w-full md:w-80">
           <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name or phone..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name, landmark, ID or phone..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
         </div>
       </div>
 
@@ -2399,9 +2528,15 @@ function renderShopsView() {
               ` : list.map((s, idx) => {
                 const due = Number(s.previousBalance) || 0;
                 return `
-                  <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}">
+                  <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}" data-shop-key="${escapeHtml(s.shopKey || '')}">
                     <td class="text-slate-400 text-xs">${s.slNo || idx + 1}</td>
-                    <td class="font-bold text-slate-900">${escapeHtml(s.name)}</td>
+                    <td>
+                      <div class="font-bold text-slate-900">${escapeHtml(s.name)}</div>
+                      <div class="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                        ${s.landmark ? `<span class="font-medium text-slate-600">${escapeHtml(s.landmark)}</span><span class="text-slate-300">•</span>` : ''}
+                        <span class="font-mono text-[10px] text-slate-400">${escapeHtml(s.shopKey || '')}</span>
+                      </div>
+                    </td>
                     <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(s.area)}</span></td>
                     <td class="text-slate-500 text-xs">${s.phone ? escapeHtml(s.phone) : '—'}</td>
                     <td>
@@ -2417,7 +2552,10 @@ function renderShopsView() {
                         <button type="button" onclick="openCollectPaymentModal('${s.id}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
                           Pay Dues
                         </button>
-                        <button type="button" onclick="openShopLedger('${s.id}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History">
+                        <button type="button" onclick="openEditShopModal('${s.id}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Edit Shop / Landmark" aria-label="Edit Shop">
+                          <i data-lucide="pencil" class="w-4 h-4"></i>
+                        </button>
+                        <button type="button" onclick="openShopLedger('${s.id}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History" aria-label="Ledger History">
                           <i data-lucide="eye" class="w-4 h-4"></i>
                         </button>
                       </div>
@@ -2721,8 +2859,10 @@ function completeSale(actionType) {
       id: generateUniqueBillId(),
       date: getSyncedNow().toISOString(),
       shopId: shop.id,
+      shopKey: normalizeShopKey(shop.shopKey),
       shopName: shop.name,
       area: shop.area,
+      landmark: shop.landmark || '',
       items: [...state.cart],
       subtotal: cartSubtotal,
       previousBalance: prevBal,
@@ -2796,6 +2936,9 @@ function viewReceipt(saleId) {
   const dtParsed = parseFlexibleDate(sale.date);
   const receiptDateLabel = dtParsed ? dtParsed.toLocaleDateString() : escapeHtml(sale.displayDate || sale.date || '');
   const hasSeparateSubtotal = sale.subtotal !== undefined && !sale._fromSheet;
+  const receiptShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+  const receiptLandmark = sale.landmark || (receiptShop && receiptShop.landmark) || '';
+  const receiptShopKey = normalizeShopKey(sale.shopKey) || (receiptShop && normalizeShopKey(receiptShop.shopKey)) || '';
 
   modalContainer.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
@@ -2816,7 +2959,8 @@ function viewReceipt(saleId) {
           <div class="flex justify-between text-[11px] py-1 border-b border-dashed border-slate-300">
             <div>
               <span class="block font-bold">To: ${escapeHtml(sale.shopName)}</span>
-              <span class="text-slate-500">Route: ${escapeHtml(sale.area)}</span>
+              <span class="text-slate-500">Route: ${escapeHtml(sale.area)}${receiptLandmark ? ` • ${escapeHtml(receiptLandmark)}` : ''}</span>
+              ${receiptShopKey ? `<span class="block text-[9px] text-slate-400">ID: ${escapeHtml(receiptShopKey)}</span>` : ''}
             </div>
             <div class="text-right">
               <span class="block">Bill #: ${escapeHtml(sale.id)}</span>
@@ -2913,8 +3057,12 @@ function shareViaWhatsApp(saleId) {
   const dtParsed = parseFlexibleDate(sale.date);
   const dateStr = dtParsed ? dtParsed.toLocaleDateString() : String(sale.displayDate || sale.date || '');
   const hasSeparateSubtotal = sale.subtotal !== undefined && !sale._fromSheet;
+  const waShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+  const waLandmark = sale.landmark || (waShop && waShop.landmark) || '';
+  const waShopKey = normalizeShopKey(sale.shopKey) || (waShop && normalizeShopKey(waShop.shopKey)) || '';
   let text = `🧾 *MOHANA TRADERS - DELIVERY BILL*\n`;
-  text += `Shop: *${sale.shopName}* (${sale.area})\n`;
+  text += `Shop: *${sale.shopName}* (${sale.area}${waLandmark ? ' • ' + waLandmark : ''})\n`;
+  if (waShopKey) text += `Shop ID: ${waShopKey}\n`;
   text += `Bill #: ${sale.id} | Date: ${dateStr}\n`;
   text += `------------------------------------\n`;
 
@@ -3203,6 +3351,30 @@ function handleEditPriceSubmit(e, productId) {
   showToast(`Updated "${prod.name}" to ₹${newRate} & ${prod.stock} warehouse stock — syncing...`);
 }
 
+function previewShopKey(mode, excludeShopId = '') {
+  const prefix = mode === 'edit' ? 'edit-shop' : 'new-shop';
+  const nameEl = document.getElementById(`${prefix}-name`);
+  const areaEl = document.getElementById(`${prefix}-area`);
+  const landmarkEl = document.getElementById(`${prefix}-landmark`);
+  const previewEl = document.getElementById(`${prefix}-key-preview`);
+  if (!previewEl) return;
+
+  const name = nameEl ? nameEl.value.trim() : '';
+  const area = areaEl ? areaEl.value : 'Tollgate';
+  const landmark = landmarkEl ? landmarkEl.value.trim() : '';
+  if (!name) {
+    previewEl.textContent = 'AUTO-GENERATED';
+    return;
+  }
+  const usedKeys = new Set(
+    (state.shops || [])
+      .filter(s => !excludeShopId || s.id !== excludeShopId)
+      .map(s => normalizeShopKey(s.shopKey))
+      .filter(Boolean)
+  );
+  previewEl.textContent = buildShopKey(name, area, landmark, usedKeys);
+}
+
 function openAddShopModal() {
   const container = document.getElementById('modal-container');
   if (!container) return;
@@ -3210,7 +3382,7 @@ function openAddShopModal() {
   container.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
-        <button onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+        <button type="button" onclick="closeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
           <i data-lucide="x" class="w-5 h-5"></i>
         </button>
 
@@ -3221,27 +3393,37 @@ function openAddShopModal() {
 
         <form id="add-shop-form" onsubmit="handleAddShopSubmit(event)" class="space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Shop / Bakery Name *</label>
-            <input type="text" id="new-shop-name" required placeholder="e.g. ANNAPOORNA TEA STALL" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <label for="new-shop-name" class="block font-semibold text-slate-700 mb-1">Shop / Bakery Name *</label>
+            <input type="text" id="new-shop-name" required oninput="previewShopKey('new')" placeholder="e.g. SIVA TEA" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Route / Area *</label>
-              <select id="new-shop-area" required class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <label for="new-shop-area" class="block font-semibold text-slate-700 mb-1">Route / Area *</label>
+              <select id="new-shop-area" required onchange="previewShopKey('new')" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
                 <option value="Tollgate">Tollgate</option>
                 <option value="Samayapuram">Samayapuram</option>
                 <option value="Manachanallur">Manachanallur</option>
               </select>
             </div>
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Phone Number</label>
+              <label for="new-shop-phone" class="block font-semibold text-slate-700 mb-1">Phone Number</label>
               <input type="tel" id="new-shop-phone" placeholder="9876543210" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
             </div>
           </div>
 
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Initial Outstanding Balance (₹)</label>
+            <label for="new-shop-landmark" class="block font-semibold text-slate-700 mb-1">Landmark / Street (Separates same-name shops)</label>
+            <input type="text" id="new-shop-landmark" oninput="previewShopKey('new')" placeholder="e.g. Near Temple / Main Road / Bus Stand" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-slate-600">Distinct Shop ID:</span>
+            <span id="new-shop-key-preview" class="font-mono text-[11px] font-bold text-blue-700">AUTO-GENERATED</span>
+          </div>
+
+          <div>
+            <label for="new-shop-balance" class="block font-semibold text-slate-700 mb-1">Initial Outstanding Balance (₹)</label>
             <input type="number" step="0.01" id="new-shop-balance" value="0" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
           </div>
 
@@ -3259,9 +3441,30 @@ function openAddShopModal() {
 function handleAddShopSubmit(e) {
   e.preventDefault();
   const name = document.getElementById('new-shop-name').value.trim();
-  const area = document.getElementById('new-shop-area').value;
-  const phone = document.getElementById('new-shop-phone').value.trim();
-  const balance = Number(document.getElementById('new-shop-balance').value) || 0;
+  const area = normalizeAreaName(document.getElementById('new-shop-area').value);
+  const phoneEl = document.getElementById('new-shop-phone');
+  const landmarkEl = document.getElementById('new-shop-landmark');
+  const balanceEl = document.getElementById('new-shop-balance');
+  const phone = phoneEl ? phoneEl.value.trim() : '';
+  const landmark = landmarkEl ? landmarkEl.value.trim() : '';
+  const balance = Number(balanceEl ? balanceEl.value : 0) || 0;
+
+  if (!name) return;
+
+  const normName = normalizeProductName(name);
+  const normLm = normalizeProductName(landmark);
+  const exactDup = (state.shops || []).find(s =>
+    normalizeProductName(s.name) === normName &&
+    normalizeAreaName(s.area) === area &&
+    normalizeProductName(s.landmark) === normLm
+  );
+  if (exactDup) {
+    alert(`Shop "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists (ID: ${exactDup.shopKey}). Add a different Landmark to separate them.`);
+    return;
+  }
+
+  const usedKeys = new Set((state.shops || []).map(s => normalizeShopKey(s.shopKey)).filter(Boolean));
+  const shopKey = buildShopKey(name, area, landmark, usedKeys);
 
   const newShop = {
     id: nextEntityId(state.shops, 'SHP'),
@@ -3269,6 +3472,8 @@ function handleAddShopSubmit(e) {
     name: name,
     area: area,
     phone: phone,
+    landmark: landmark,
+    shopKey: shopKey,
     previousBalance: balance,
     _preserveBalance: balance > 0,
     totalPurchased: 0,
@@ -3283,9 +3488,166 @@ function handleAddShopSubmit(e) {
   if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'ADD_SHOP', shop: newShop },
-    { successMessage: `Shop "${name}" added to Google Sheet!` }
+    { successMessage: `Shop "${name}" (${shopKey}) added to Google Sheet!` }
   );
-  showToast(`Shop ${name} added to ${area} — syncing to sheet...`);
+  showToast(`Shop ${name} (${shopKey}) added to ${area} — syncing to sheet...`);
+}
+
+function openEditShopModal(shopId) {
+  const shop = state.shops.find(s => s.id === shopId);
+  if (!shop) return;
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+
+        <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+          <i data-lucide="pencil" class="w-5 h-5 text-blue-600"></i>
+          <span>Edit Shop &amp; Landmark</span>
+        </h2>
+
+        <form id="edit-shop-form" onsubmit="handleEditShopSubmit(event, '${escapeHtml(shop.id)}')" class="space-y-3 text-xs">
+          <div>
+            <label for="edit-shop-name" class="block font-semibold text-slate-700 mb-1">Shop / Bakery Name *</label>
+            <input type="text" id="edit-shop-name" required value="${escapeHtml(shop.name)}" oninput="previewShopKey('edit', '${escapeHtml(shop.id)}')" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="edit-shop-area" class="block font-semibold text-slate-700 mb-1">Route / Area *</label>
+              <select id="edit-shop-area" required onchange="previewShopKey('edit', '${escapeHtml(shop.id)}')" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <option value="Tollgate" ${shop.area === 'Tollgate' ? 'selected' : ''}>Tollgate</option>
+                <option value="Samayapuram" ${shop.area === 'Samayapuram' ? 'selected' : ''}>Samayapuram</option>
+                <option value="Manachanallur" ${shop.area === 'Manachanallur' ? 'selected' : ''}>Manachanallur</option>
+              </select>
+            </div>
+            <div>
+              <label for="edit-shop-phone" class="block font-semibold text-slate-700 mb-1">Phone Number</label>
+              <input type="tel" id="edit-shop-phone" value="${escapeHtml(shop.phone || '')}" placeholder="9876543210" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+            </div>
+          </div>
+
+          <div>
+            <label for="edit-shop-landmark" class="block font-semibold text-slate-700 mb-1">Landmark / Street</label>
+            <input type="text" id="edit-shop-landmark" value="${escapeHtml(shop.landmark || '')}" oninput="previewShopKey('edit', '${escapeHtml(shop.id)}')" placeholder="e.g. Near Bus Stand / Opposite Temple" class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+
+          <div class="bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-slate-600">Distinct Shop ID:</span>
+            <span id="edit-shop-key-preview" class="font-mono text-[11px] font-bold text-blue-700">${escapeHtml(shop.shopKey || '')}</span>
+          </div>
+
+          <div class="pt-3 flex gap-2">
+            <button type="button" onclick="closeModal()" class="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition">Cancel</button>
+            <button type="submit" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl shadow transition">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function handleEditShopSubmit(e, shopId) {
+  e.preventDefault();
+  const shop = state.shops.find(s => s.id === shopId);
+  if (!shop) return;
+
+  const name = document.getElementById('edit-shop-name').value.trim();
+  const area = normalizeAreaName(document.getElementById('edit-shop-area').value);
+  const phoneEl = document.getElementById('edit-shop-phone');
+  const landmarkEl = document.getElementById('edit-shop-landmark');
+  const phone = phoneEl ? phoneEl.value.trim() : '';
+  const landmark = landmarkEl ? landmarkEl.value.trim() : '';
+
+  if (!name) return;
+
+  const normName = normalizeProductName(name);
+  const normLm = normalizeProductName(landmark);
+  const conflict = (state.shops || []).find(s =>
+    s.id !== shop.id &&
+    normalizeProductName(s.name) === normName &&
+    normalizeAreaName(s.area) === area &&
+    normalizeProductName(s.landmark) === normLm
+  );
+  if (conflict) {
+    alert(`Another shop named "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists (ID: ${conflict.shopKey}). Add a different Landmark to keep them separate.`);
+    return;
+  }
+
+  const oldShopKey = normalizeShopKey(shop.shopKey);
+  const usedKeys = new Set(
+    (state.shops || [])
+      .filter(s => s.id !== shop.id)
+      .map(s => normalizeShopKey(s.shopKey))
+      .filter(Boolean)
+  );
+  const newShopKey = buildShopKey(name, area, landmark, usedKeys);
+
+  shop.name = name;
+  shop.area = area;
+  shop.phone = phone;
+  shop.landmark = landmark;
+  shop.shopKey = newShopKey;
+
+  const matchesUpdatedShop = (rec) =>
+    rec && ((oldShopKey && normalizeShopKey(rec.shopKey) === oldShopKey) || (!rec.shopKey && rec.shopId === shop.id));
+
+  (state.sales || []).forEach(s => {
+    if (matchesUpdatedShop(s)) {
+      s.shopKey = newShopKey;
+      s.shopName = name;
+      s.area = area;
+      s.landmark = landmark;
+    }
+  });
+  (state.salesLog || []).forEach(r => {
+    if (r && oldShopKey && normalizeShopKey(r.shopKey) === oldShopKey) {
+      r.shopKey = newShopKey;
+      r.shopName = name;
+      r.area = area;
+    }
+  });
+  (state.payments || []).forEach(p => {
+    if (matchesUpdatedShop(p)) {
+      p.shopKey = newShopKey;
+      p.shopName = name;
+      p.area = area;
+      p.landmark = landmark;
+    }
+  });
+
+  saveToStorage();
+  updateNavCounts();
+  closeModal();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  syncWithGoogleSheet(
+    {
+      action: 'UPDATE_SHOP',
+      oldShopKey: oldShopKey,
+      newShopKey: newShopKey,
+      shop: {
+        id: shop.id,
+        oldShopKey: oldShopKey,
+        newShopKey: newShopKey,
+        name: shop.name,
+        area: shop.area,
+        phone: shop.phone,
+        landmark: shop.landmark,
+        shopKey: shop.shopKey,
+        previousBalance: shop.previousBalance
+      }
+    },
+    { successMessage: `Shop "${shop.name}" (${shop.shopKey}) updated in Google Sheet!` }
+  );
+  showToast(`Updated "${shop.name}" • ID: ${shop.shopKey}`);
 }
 
 function openCollectPaymentModal(shopId) {
@@ -3311,7 +3673,8 @@ function openCollectPaymentModal(shopId) {
 
         <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
           <div class="font-bold text-slate-900 text-sm">${escapeHtml(shop.name)}</div>
-          <div class="text-slate-500">${escapeHtml(shop.area)}</div>
+          <div class="text-slate-500">${escapeHtml(shop.area)}${shop.landmark ? ` • ${escapeHtml(shop.landmark)}` : ''}</div>
+          ${shop.shopKey ? `<div class="font-mono text-[10px] text-slate-400 mt-0.5">ID: ${escapeHtml(shop.shopKey)}</div>` : ''}
           <div class="mt-2 flex justify-between font-bold">
             <span class="text-slate-600">Current Outstanding Due:</span>
             <span class="${currentDue > 0 ? 'text-amber-600' : 'text-emerald-600'} text-sm">₹${formatCurrency(currentDue)}</span>
@@ -3401,8 +3764,10 @@ function handleCollectPaymentSubmit(e, shopId) {
       id: 'PAY-' + Date.now().toString().slice(-6),
       date: getSyncedNow().toISOString(),
       shopId: shop.id,
+      shopKey: normalizeShopKey(shop.shopKey),
       shopName: shop.name,
       area: shop.area,
+      landmark: shop.landmark || '',
       amount: amount,
       remainingBalance: remainingDue,
       mode: mode,
@@ -3431,7 +3796,13 @@ function openShopLedger(shopId) {
   if (!shop) return;
 
   const shopSales = getMergedBills({ ignoreRecentReset: true }).filter(s => billMatchesShop(s, shop));
-  const shopPayments = state.payments.filter(p => billMatchesShop({ shopName: p.shopName, shopId: p.shopId, area: shop.area }, shop));
+  const shopPayments = state.payments.filter(p => billMatchesShop({
+    shopName: p.shopName,
+    shopId: p.shopId,
+    shopKey: p.shopKey || '',
+    area: p.area || '',
+    landmark: p.landmark || ''
+  }, shop));
 
   const computedPurchases = shopSales.reduce((acc, s) => acc + (Number(s.subtotal !== undefined ? s.subtotal : s.totalAmount) || 0), 0);
   const computedPaid = shopSales.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0) +
@@ -3450,11 +3821,12 @@ function openShopLedger(shopId) {
         </button>
 
         <div>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-lg font-bold text-slate-900">${escapeHtml(shop.name)}</h2>
             <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800">${escapeHtml(shop.area)}</span>
+            ${shop.shopKey ? `<span class="px-2 py-0.5 text-[10px] font-mono font-semibold rounded-full bg-slate-100 text-slate-600">${escapeHtml(shop.shopKey)}</span>` : ''}
           </div>
-          <p class="text-xs text-slate-500">Contact: ${shop.phone || 'Not specified'}</p>
+          <p class="text-xs text-slate-500">${shop.landmark ? `Landmark: ${escapeHtml(shop.landmark)} • ` : ''}Contact: ${shop.phone || 'Not specified'}</p>
         </div>
 
         <div class="grid grid-cols-3 gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200 text-center">
@@ -3739,6 +4111,34 @@ function enqueueSyncPayload(payload, options = {}) {
       q => currentAttemptedSyncIds.has(q.id) ||
         !['ADD_DAILY_GOOD', 'REMOVE_DAILY_GOOD', 'SET_DAILY_GOODS', 'UPDATE_DAILY_TAKEN', 'RESET_DAILY_GOODS'].includes(q.payload.action)
     );
+  } else if (payload.action === 'UPDATE_SHOP' && payload.shop) {
+    const oldKey = normalizeShopKey(payload.oldShopKey || payload.shop.shopKey);
+    const queuedAdd = state.pendingSyncQueue.find(
+      q => !currentAttemptedSyncIds.has(q.id) &&
+        q.payload.action === 'ADD_SHOP' &&
+        q.payload.shop &&
+        ((oldKey && normalizeShopKey(q.payload.shop.shopKey) === oldKey) ||
+         (payload.shop.id && q.payload.shop.id === payload.shop.id))
+    );
+    if (queuedAdd) {
+      queuedAdd.payload.shop = { ...queuedAdd.payload.shop, ...payload.shop };
+      queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
+      saveToStorage();
+      return;
+    }
+    const existingUpdate = state.pendingSyncQueue.find(
+      q => !currentAttemptedSyncIds.has(q.id) &&
+        q.payload.action === 'UPDATE_SHOP' &&
+        q.payload.shop &&
+        ((oldKey && normalizeShopKey(q.payload.shop.shopKey) === oldKey) ||
+         (payload.shop.id && q.payload.shop.id === payload.shop.id))
+    );
+    if (existingUpdate) {
+      existingUpdate.payload.shop = { ...existingUpdate.payload.shop, ...payload.shop };
+      existingUpdate.successMessage = options.successMessage || existingUpdate.successMessage;
+      saveToStorage();
+      return;
+    }
   } else if (payload.action === 'SYNC_ALL') {
     state.pendingSyncQueue = state.pendingSyncQueue.filter(
       q => currentAttemptedSyncIds.has(q.id) || q.payload.action !== 'SYNC_ALL'
@@ -3786,9 +4186,18 @@ async function syncDiffFallbackToSheet() {
     }
   }
 
-  const remoteShops = new Set((remote.shops || []).map(s => normalizeProductName(s.name)));
+  const remoteShopKeys = new Set();
+  const remoteShopSignatures = new Set();
+  (remote.shops || []).forEach(s => {
+    const k = normalizeShopKey(s.shopKey);
+    if (k) remoteShopKeys.add(k);
+    remoteShopSignatures.add(`${normalizeProductName(s.name)}||${normalizeAreaName(s.area)}||${normalizeProductName(s.landmark)}`);
+  });
   for (const shop of state.shops) {
-    if (!remoteShops.has(normalizeProductName(shop.name))) {
+    const k = normalizeShopKey(shop.shopKey);
+    const sig = `${normalizeProductName(shop.name)}||${normalizeAreaName(shop.area)}||${normalizeProductName(shop.landmark)}`;
+    const existsRemotely = (k && remoteShopKeys.size > 0) ? remoteShopKeys.has(k) : remoteShopSignatures.has(sig);
+    if (!existsRemotely) {
       await postToGoogleSheet({ action: 'ADD_SHOP', shop: shop });
     }
   }
@@ -3821,7 +4230,8 @@ function applyRemotePayloadToState(result) {
   }
 
   const pendingSaleIds = new Set();
-  const pendingShopNames = new Set();
+  const pendingShopKeys = new Set();
+  const pendingLegacyShopNames = new Set();
   let hasPendingSyncAll = false;
   (state.pendingSyncQueue || []).forEach(q => {
     const p = q && q.payload;
@@ -3829,11 +4239,19 @@ function applyRemotePayloadToState(result) {
     if (p.action === 'SYNC_ALL') hasPendingSyncAll = true;
     else if (p.action === 'RECORD_SALE' && p.sale) {
       if (p.sale.id) pendingSaleIds.add(p.sale.id);
-      if (p.sale.shopName) pendingShopNames.add(normalizeProductName(p.sale.shopName));
-    } else if (p.action === 'RECORD_PAYMENT' && p.payment && p.payment.shopName) {
-      pendingShopNames.add(normalizeProductName(p.payment.shopName));
-    } else if (p.action === 'ADD_SHOP' && p.shop && p.shop.name) {
-      pendingShopNames.add(normalizeProductName(p.shop.name));
+      const k = normalizeShopKey(p.sale.shopKey);
+      if (k) pendingShopKeys.add(k);
+      else if (p.sale.shopName) pendingLegacyShopNames.add(normalizeProductName(p.sale.shopName));
+    } else if (p.action === 'RECORD_PAYMENT' && p.payment) {
+      const k = normalizeShopKey(p.payment.shopKey);
+      if (k) pendingShopKeys.add(k);
+      else if (p.payment.shopName) pendingLegacyShopNames.add(normalizeProductName(p.payment.shopName));
+    } else if ((p.action === 'ADD_SHOP' || p.action === 'UPDATE_SHOP') && p.shop) {
+      const k = normalizeShopKey(p.shop.shopKey);
+      const ok = normalizeShopKey(p.oldShopKey);
+      if (k) pendingShopKeys.add(k);
+      if (ok) pendingShopKeys.add(ok);
+      if (!k && !ok && p.shop.name) pendingLegacyShopNames.add(normalizeProductName(p.shop.name));
     }
   });
 
@@ -3857,33 +4275,81 @@ function applyRemotePayloadToState(result) {
   }
 
   if (Array.isArray(result.shops) && result.shops.length > 0) {
+    const prevSelectedShop = (state.shops || []).find(s => s.id === state.currentShopId);
+    const prevSelectedKey = prevSelectedShop ? normalizeShopKey(prevSelectedShop.shopKey) : '';
+
+    const localShopByKey = new Map();
+    const localShopByIdAndName = new Map();
+    const localShopByNameAreaLm = new Map();
+    const localNameAreaLmCounts = new Map();
     const localShopByAreaKey = new Map();
+    const localAreaCounts = new Map();
     const localShopByNorm = new Map();
+    const localNormCounts = new Map();
+
     (state.shops || []).forEach(s => {
+      const k = normalizeShopKey(s.shopKey);
+      if (k && !localShopByKey.has(k)) localShopByKey.set(k, s);
       const normName = normalizeProductName(s.name);
-      const areaKey = `${normName}||${normalizeAreaName(s.area)}`;
+      if (s.id && normName) localShopByIdAndName.set(`${s.id}||${normName}`, s);
+      const stdArea = normalizeAreaName(s.area);
+      const fullKey = `${normName}||${stdArea}||${normalizeProductName(s.landmark)}`;
+      localNameAreaLmCounts.set(fullKey, (localNameAreaLmCounts.get(fullKey) || 0) + 1);
+      if (!localShopByNameAreaLm.has(fullKey)) localShopByNameAreaLm.set(fullKey, s);
+      const areaKey = `${normName}||${stdArea}`;
+      localAreaCounts.set(areaKey, (localAreaCounts.get(areaKey) || 0) + 1);
       if (!localShopByAreaKey.has(areaKey)) localShopByAreaKey.set(areaKey, s);
+      localNormCounts.set(normName, (localNormCounts.get(normName) || 0) + 1);
       if (!localShopByNorm.has(normName)) localShopByNorm.set(normName, s);
     });
 
     const serverSupportsShopBalances = Number(result.version) >= 4;
+    const serverSupportsShopKeys = Number(result.version) >= 7;
     state.shops = result.shops.map(rs => {
+      const rsKey = normalizeShopKey(rs.shopKey);
       const normShop = normalizeProductName(rs.name);
-      const areaKey = `${normShop}||${normalizeAreaName(rs.area)}`;
-      const ls = localShopByAreaKey.get(areaKey) || localShopByNorm.get(normShop);
+      const stdArea = normalizeAreaName(rs.area);
+      const fullKey = `${normShop}||${stdArea}||${normalizeProductName(rs.landmark)}`;
+      const areaKey = `${normShop}||${stdArea}`;
+      const idNameKey = rs.id ? `${rs.id}||${normShop}` : '';
+
+      const ls =
+        (rsKey && localShopByKey.get(rsKey)) ||
+        (idNameKey && localShopByIdAndName.get(idNameKey)) ||
+        (localNameAreaLmCounts.get(fullKey) === 1 ? localShopByNameAreaLm.get(fullKey) : null) ||
+        (localAreaCounts.get(areaKey) === 1 ? localShopByAreaKey.get(areaKey) : null) ||
+        (localNormCounts.get(normShop) === 1 && !rs.area ? localShopByNorm.get(normShop) : null);
+
       if (!ls) return rs;
 
       const hasLocalLedgerActivity =
         (Number(ls.totalPurchased) || 0) > 0 ||
         (Number(ls.totalPaid) || 0) > 0 ||
-        (state.sales || []).some(sale => normalizeProductName(sale.shopName) === normShop) ||
-        (state.payments || []).some(pay => normalizeProductName(pay.shopName) === normShop);
+        (state.sales || []).some(sale => billMatchesShop(sale, ls)) ||
+        (state.payments || []).some(pay => billMatchesShop({
+          shopName: pay.shopName,
+          shopId: pay.shopId,
+          shopKey: pay.shopKey || '',
+          area: pay.area || '',
+          landmark: pay.landmark || ''
+        }, ls));
 
-      const hasPendingShopWrite = hasPendingSyncAll || pendingShopNames.has(normShop);
+      const lsKey = normalizeShopKey(ls.shopKey);
+      const hasPendingShopWrite =
+        hasPendingSyncAll ||
+        (rsKey && pendingShopKeys.has(rsKey)) ||
+        (lsKey && pendingShopKeys.has(lsKey)) ||
+        pendingLegacyShopNames.has(normShop);
       const preserveLegacyOnly = !serverSupportsShopBalances && (hasLocalLedgerActivity || ls._preserveBalance);
 
       return {
         ...rs,
+        name: (hasPendingShopWrite && ls.name) ? ls.name : rs.name,
+        area: (hasPendingShopWrite && ls.area) ? ls.area : rs.area,
+        landmark: (hasPendingShopWrite || !serverSupportsShopKeys)
+          ? ((ls.landmark !== undefined && ls.landmark !== '') ? ls.landmark : (rs.landmark || ''))
+          : (rs.landmark || ''),
+        shopKey: (hasPendingShopWrite && lsKey) ? lsKey : (rsKey || lsKey || ''),
         phone: (serverSupportsShopBalances && !hasPendingShopWrite) ? (rs.phone || '') : (rs.phone || ls.phone || ''),
         previousBalance: (hasPendingShopWrite || preserveLegacyOnly)
           ? (Number(ls.previousBalance) || 0)
@@ -3892,6 +4358,12 @@ function applyRemotePayloadToState(result) {
         totalPaid: (Number(ls.totalPaid) || 0) || (Number(rs.totalPaid) || 0)
       };
     });
+
+    ensureAllShopKeys(state.shops);
+    if (prevSelectedKey) {
+      const reMatched = state.shops.find(s => normalizeShopKey(s.shopKey) === prevSelectedKey);
+      if (reMatched) state.currentShopId = reMatched.id;
+    }
   }
 }
 
@@ -4142,6 +4614,7 @@ function hasPendingCatalogWrites() {
       'UPDATE_PRODUCT_PRICE',
       'UPDATE_PRODUCT_STOCK',
       'ADD_SHOP',
+      'UPDATE_SHOP',
       'ADD_DAILY_GOOD',
       'REMOVE_DAILY_GOOD',
       'SET_DAILY_GOODS',
@@ -4340,7 +4813,7 @@ function exportJSONBackup() {
 function exportSalesCSV() {
   const csvCell = (val) => `"${String(val === undefined || val === null ? '' : val).replace(/"/g, '""')}"`;
   const rows = getConsolidatedSalesLogRows().slice().reverse();
-  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type\n';
+  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type,Shop ID\n';
   rows.forEach(r => {
     csv += [
       csvCell(r.date),
@@ -4353,16 +4826,26 @@ function exportSalesCSV() {
       csvCell(r.total),
       csvCell(r.amountPaid),
       csvCell(r.balance),
-      csvCell(r.cashType || 'Cash')
+      csvCell(r.cashType || 'Cash'),
+      csvCell(r.shopKey || '')
     ].join(',') + '\n';
   });
   downloadCSV(csv, 'mohan_traders_sales_log.csv');
 }
 
 function exportShopsCSV() {
-  let csv = 'Sl,Shop Name,Route,Phone,Outstanding Balance (INR)\n';
+  const csvCell = (val) => `"${String(val === undefined || val === null ? '' : val).replace(/"/g, '""')}"`;
+  let csv = 'Sl,Shop Name,Route,Phone,Outstanding Balance (INR),Landmark,Shop ID\n';
   state.shops.forEach((s, idx) => {
-    csv += `"${s.slNo || idx + 1}","${s.name.replace(/"/g, '""')}","${s.area}","${s.phone || ''}","${s.previousBalance || 0}"\n`;
+    csv += [
+      csvCell(s.slNo || idx + 1),
+      csvCell(s.name || ''),
+      csvCell(s.area || ''),
+      csvCell(s.phone || ''),
+      csvCell(s.previousBalance || 0),
+      csvCell(s.landmark || ''),
+      csvCell(s.shopKey || '')
+    ].join(',') + '\n';
   });
   downloadCSV(csv, 'mohan_traders_shops_ledger.csv');
 }

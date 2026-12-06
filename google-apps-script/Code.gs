@@ -11,15 +11,15 @@
  * 6. Paste the Web app URL in the Mohana Traders Dashboard under "Google Sheet" tab
  */
 
-var API_VERSION = 6;
-var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V6';
+var API_VERSION = 7;
+var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V7';
 var CACHE_TTL_SEC = 120;
 var PROP_SYNC_VER = 'SYNC_VERSION';
 
 var PRODUCT_RATE_HEADERS = ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'];
 var DAILY_TAKEN_HEADERS = ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'];
-var SHOPS_HEADERS = ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE'];
-var PAYMENTS_LOG_HEADERS = ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode'];
+var SHOPS_HEADERS = ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'];
+var PAYMENTS_LOG_HEADERS = ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID'];
 var SALES_LOG_HEADERS = [
   'Date',
   'ID',
@@ -31,7 +31,8 @@ var SALES_LOG_HEADERS = [
   'Total',
   'Amount Paid',
   'Balance',
-  'Cash Type'
+  'Cash Type',
+  'Shop ID'
 ];
 
 function getSyncVersion_() {
@@ -94,9 +95,9 @@ function readAllSheetMatrices_(ss, ensureHeaders) {
 
   var h = 2166136261;
   h = hashMatrix_(h, prodData, 5);
-  h = hashMatrix_(h, shopsData, 5);
+  h = hashMatrix_(h, shopsData, 7);
   h = hashMatrix_(h, dtData, 7);
-  h = hashMatrix_(h, logData, 11);
+  h = hashMatrix_(h, logData, 12);
   if (tgData) h = hashMatrix_(h, tgData, 8);
 
   return {
@@ -333,6 +334,8 @@ function doPost(e) {
       output = updateProductStock(ss, data.productId, data.name, data.stock);
     } else if (action === 'ADD_SHOP') {
       output = addShop(ss, data.shop);
+    } else if (action === 'UPDATE_SHOP') {
+      output = updateShop(ss, data.shop, data.oldShopKey, data.newShopKey);
     } else if (action === 'RECORD_SALE') {
       output = recordSale(ss, data.sale);
     } else if (action === 'UPDATE_DAILY_TAKEN') {
@@ -485,7 +488,12 @@ function ensureAllSheetHeaders_(ss, forceCanonical) {
 
   var shopsSheet = ss.getSheetByName('SHOPS');
   if (!shopsSheet && forceCanonical) shopsSheet = ss.insertSheet('SHOPS');
-  if (shopsSheet) ensureShopsHeaders_(shopsSheet, forceCanonical);
+  if (shopsSheet) {
+    ensureShopsHeaders_(shopsSheet, forceCanonical);
+    if (forceCanonical) {
+      ensureShopsShopIds_(shopsSheet);
+    }
+  }
 
   var logSheet = ss.getSheetByName('SALES LOG');
   if (logSheet || forceCanonical) {
@@ -549,12 +557,68 @@ function normalizeArea_(area) {
   return 'Tollgate';
 }
 
-function getShopsFromData_(data, tgData) {
-  if (!data || !data.length) return [];
-  var shops = [];
-  var hasExplicitBal = {};
-  var shopIdxByNorm = {};
-  var shopIdxByAreaNorm = {};
+function toAreaCode_(area) {
+  var std = normalizeArea_(area);
+  if (std === 'Samayapuram') return 'SAMAYAPURAM';
+  if (std === 'Manachanallur') return 'MANACHANALLUR';
+  return 'TOLGATE';
+}
+
+function slugShopPart_(val) {
+  var raw = String(val || '').trim();
+  if (typeof raw.normalize === 'function') {
+    raw = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+  var slug = raw.toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'NA';
+}
+
+function normalizeShopKey_(key) {
+  return String(key || '').trim().toUpperCase();
+}
+
+function buildShopKey_(name, area, landmark, usedKeys) {
+  var nameSlug = slugShopPart_(name);
+  var areaSlug = slugShopPart_(normalizeArea_(area));
+  var lmStr = String(landmark || '').trim();
+  var lmSlug = lmStr ? slugShopPart_(lmStr) : '';
+  var base = nameSlug + '__' + areaSlug;
+  if (lmSlug && lmSlug !== 'NA' && lmSlug !== areaSlug) {
+    base += '__' + lmSlug;
+  }
+  if (!usedKeys) return base;
+  var candidate = base;
+  var n = 2;
+  while (usedKeys[candidate]) {
+    candidate = base + '__' + n;
+    n++;
+  }
+  usedKeys[candidate] = true;
+  return candidate;
+}
+
+function computeShopsMetadata_(data, excludeRowIdx) {
+  var entries = [];
+  var byKey = {};
+  var byName = {};
+  var byNameArea = {};
+  var usedKeys = {};
+
+  if (!data || !data.length) {
+    return { entries: entries, byKey: byKey, byName: byName, byNameArea: byNameArea, usedKeys: usedKeys, missingAnyExplicitBal: false };
+  }
+
+  // Reserve explicit unique SHOP IDs first so generated keys never collide with existing ones
+  for (var pass = 0; pass < data.length; pass++) {
+    if (pass === 0 || pass === excludeRowIdx) continue;
+    var pName = data[pass][1];
+    var pKey = data[pass].length > 6 ? normalizeShopKey_(data[pass][6]) : '';
+    if (pName && String(pName).trim() && normalizeName_(pName) !== 'total' && pKey && !usedKeys[pKey]) {
+      usedKeys[pKey] = true;
+    }
+  }
+
+  var secondPassSeenKeys = {};
   var missingAnyExplicitBal = false;
 
   for (var r = 1; r < data.length; r++) {
@@ -564,40 +628,142 @@ function getShopsFromData_(data, tgData) {
     var phone = data[r].length > 3 && data[r][3] ? String(data[r][3]).trim() : '';
     var balCell = data[r].length > 4 ? data[r][4] : '';
     var hasBal = balCell !== '' && balCell !== null && balCell !== undefined && !isNaN(Number(balCell));
+    var landmark = (data[r].length > 5 && data[r][5] !== null && data[r][5] !== undefined) ? String(data[r][5]).trim() : '';
+    var explicitKey = data[r].length > 6 ? normalizeShopKey_(data[r][6]) : '';
+
     if (name && String(name).trim() && normalizeName_(name) !== 'total') {
-      var stdArea = normalizeArea_(area);
-      var shopIdx = shops.length;
       var trimmedName = String(name).trim();
       var normName = normalizeName_(trimmedName);
-      if (hasBal) hasExplicitBal[shopIdx] = true;
-      else missingAnyExplicitBal = true;
-      shopIdxByNorm[normName] = shopIdx;
-      shopIdxByAreaNorm[normName + '||' + stdArea] = shopIdx;
+      var stdArea = normalizeArea_(area);
+      var normLandmark = normalizeName_(landmark);
+      var shopIdx = entries.length;
+      if (!hasBal) missingAnyExplicitBal = true;
 
-      shops.push({
-        id: 'SHP-' + pad(shopIdx + 1, 3),
-        slNo: sl || (shopIdx + 1),
+      var rowKey = explicitKey;
+      var hadExplicitKey = !!explicitKey && !secondPassSeenKeys[explicitKey];
+      if (!hadExplicitKey) {
+        rowKey = buildShopKey_(trimmedName, stdArea, landmark, usedKeys);
+      }
+      secondPassSeenKeys[rowKey] = true;
+      usedKeys[rowKey] = true;
+
+      var entry = {
+        rIdx: r,
+        rowNum: r + 1,
+        shopIdx: shopIdx,
+        sl: sl || (shopIdx + 1),
         name: trimmedName,
+        normName: normName,
         area: stdArea,
+        landmark: landmark,
+        normLandmark: normLandmark,
         phone: phone,
         previousBalance: hasBal ? Math.max(0, Number(balCell)) : 0,
-        totalPurchased: 0,
-        totalPaid: 0
-      });
+        hasBal: hasBal,
+        shopKey: rowKey,
+        hadExplicitKey: hadExplicitKey
+      };
+      entries.push(entry);
+      byKey[rowKey] = entry;
+      if (!byName[normName]) byName[normName] = [];
+      byName[normName].push(entry);
+      var naKey = normName + '||' + stdArea;
+      if (!byNameArea[naKey]) byNameArea[naKey] = [];
+      byNameArea[naKey].push(entry);
     }
   }
 
-  // Fallback balances from TOLLGATE sheet only when any SHOPS col 5 is empty
-  if (missingAnyExplicitBal && tgData) {
+  return {
+    entries: entries,
+    byKey: byKey,
+    byName: byName,
+    byNameArea: byNameArea,
+    usedKeys: usedKeys,
+    missingAnyExplicitBal: missingAnyExplicitBal
+  };
+}
+
+function findShopEntry_(meta, shopKey, shopName, shopArea, shopLandmark) {
+  var normKey = normalizeShopKey_(shopKey);
+  if (normKey && meta.byKey[normKey]) {
+    return meta.byKey[normKey];
+  }
+  var normName = normalizeName_(shopName);
+  if (!normName || !meta.byName[normName]) return null;
+  var candidates = meta.byName[normName];
+  var normArea = shopArea ? normalizeArea_(shopArea) : '';
+  var normLm = shopLandmark ? normalizeName_(shopLandmark) : '';
+
+  if (normArea && normLm) {
+    for (var i = 0; i < candidates.length; i++) {
+      if (candidates[i].area === normArea && candidates[i].normLandmark === normLm) {
+        return candidates[i];
+      }
+    }
+  }
+  if (normArea) {
+    for (var j = 0; j < candidates.length; j++) {
+      if (candidates[j].area === normArea) {
+        return candidates[j];
+      }
+    }
+  }
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+function ensureShopsShopIds_(shopSheet) {
+  if (!shopSheet) return;
+  var data = shopSheet.getDataRange().getValues();
+  if (data.length <= 1) return;
+  var meta = computeShopsMetadata_(data);
+  var dirtyRows = [];
+  var keyVals = {};
+  for (var i = 0; i < meta.entries.length; i++) {
+    var ent = meta.entries[i];
+    if (!ent.hadExplicitKey) {
+      dirtyRows.push(ent.rIdx);
+      keyVals[ent.rIdx] = ent.shopKey;
+    }
+  }
+  if (dirtyRows.length > 0) {
+    batchWriteColumn_(shopSheet, 7, dirtyRows, keyVals, null, 0);
+  }
+}
+
+function getShopsFromData_(data, tgData) {
+  if (!data || !data.length) return [];
+  var meta = computeShopsMetadata_(data);
+  var shops = [];
+  for (var i = 0; i < meta.entries.length; i++) {
+    var e = meta.entries[i];
+    shops.push({
+      id: 'SHP-' + pad(e.shopIdx + 1, 3),
+      shopKey: e.shopKey,
+      slNo: e.sl,
+      name: e.name,
+      area: e.area,
+      landmark: e.landmark,
+      phone: e.phone,
+      previousBalance: e.previousBalance,
+      totalPurchased: 0,
+      totalPaid: 0
+    });
+  }
+
+  // Fallback balances from TOLLGATE sheet only for Tollgate branch rows without explicit Col 5 balance
+  if (meta.missingAnyExplicitBal && tgData) {
+    var consumedByNorm = {};
     for (var t = 5; t < tgData.length; t++) {
       var sName = tgData[t][1];
       var prevBal = tgData[t][7]; // Col H: PREVIOUS BALANCE
       if (sName && prevBal) {
         var normKey = normalizeName_(sName);
-        var idxMatch = shopIdxByAreaNorm[normKey + '||Tollgate'];
-        if (idxMatch === undefined) idxMatch = shopIdxByNorm[normKey];
-        if (idxMatch !== undefined && !hasExplicitBal[idxMatch]) {
-          shops[idxMatch].previousBalance = Number(prevBal) || 0;
+        var tollgateMatches = meta.byNameArea[normKey + '||Tollgate'] || [];
+        var usedCount = consumedByNorm[normKey] || 0;
+        var targetEntry = tollgateMatches[usedCount];
+        consumedByNorm[normKey] = usedCount + 1;
+        if (targetEntry && !targetEntry.hasBal) {
+          shops[targetEntry.shopIdx].previousBalance = Number(prevBal) || 0;
         }
       }
     }
@@ -1096,74 +1262,171 @@ function addShop(ss, shop) {
   var name = String((shop && shop.name) || '').trim();
   if (!name) throw new Error('Shop name is required');
 
-  var areaCode = 'TOLGATE';
-  if (shop.area === 'Samayapuram') areaCode = 'SAMAYAPURAM';
-  else if (shop.area === 'Manachanallur') areaCode = 'MANACHANALLUR';
-
+  var stdArea = normalizeArea_(shop && shop.area);
+  var areaCode = toAreaCode_(stdArea);
   var phoneStr = (shop && shop.phone) ? String(shop.phone).trim() : '';
   var balNum = (shop && shop.previousBalance !== undefined && shop.previousBalance !== '') ? Math.max(0, Number(shop.previousBalance) || 0) : 0;
+  var landmarkStr = (shop && shop.landmark) ? String(shop.landmark).trim() : '';
+  var requestedKey = normalizeShopKey_(shop && shop.shopKey);
 
   var data = sheet.getDataRange().getValues();
+  var meta = computeShopsMetadata_(data);
   var targetNorm = normalizeName_(name);
-  var count = 0;
+  var targetLmNorm = normalizeName_(landmarkStr);
 
-  for (var r = 1; r < data.length; r++) {
-    var existing = data[r][1];
-    if (existing && String(existing).trim() && normalizeName_(existing) !== 'total') {
-      count++;
-      if (normalizeName_(existing) === targetNorm) {
-        sheet.getRange(r + 1, 3).setValue(areaCode);
-        if (phoneStr) sheet.getRange(r + 1, 4).setValue(phoneStr);
-        if (shop.previousBalance !== undefined && shop.previousBalance !== '') {
-          sheet.getRange(r + 1, 5).setValue(balNum);
-        }
-        SpreadsheetApp.flush();
-        return { status: 'success', message: 'Shop already existed; updated', updated: true };
+  // Match strictly by SHOP ID, or by exact (name + area + landmark) — never overwrite a different branch/landmark
+  var existingMatch = null;
+  if (requestedKey && meta.byKey[requestedKey]) {
+    existingMatch = meta.byKey[requestedKey];
+  } else {
+    var areaMatches = meta.byNameArea[targetNorm + '||' + stdArea] || [];
+    for (var i = 0; i < areaMatches.length; i++) {
+      if (areaMatches[i].normLandmark === targetLmNorm) {
+        existingMatch = areaMatches[i];
+        break;
       }
     }
   }
 
+  if (existingMatch) {
+    sheet.getRange(existingMatch.rowNum, 3).setValue(areaCode);
+    if (phoneStr) sheet.getRange(existingMatch.rowNum, 4).setValue(phoneStr);
+    if (shop.previousBalance !== undefined && shop.previousBalance !== '') {
+      sheet.getRange(existingMatch.rowNum, 5).setValue(balNum);
+    }
+    if (landmarkStr) sheet.getRange(existingMatch.rowNum, 6).setValue(landmarkStr);
+    sheet.getRange(existingMatch.rowNum, 7).setValue(existingMatch.shopKey);
+    SpreadsheetApp.flush();
+    return {
+      status: 'success',
+      message: 'Shop already existed; updated',
+      updated: true,
+      shopKey: existingMatch.shopKey,
+      shop: {
+        name: existingMatch.name,
+        area: existingMatch.area,
+        phone: phoneStr || existingMatch.phone,
+        landmark: landmarkStr || existingMatch.landmark,
+        shopKey: existingMatch.shopKey,
+        previousBalance: (shop.previousBalance !== undefined && shop.previousBalance !== '') ? balNum : existingMatch.previousBalance
+      },
+      shops: getShops(ss, true)
+    };
+  }
+
+  var nextKey = (requestedKey && !meta.usedKeys[requestedKey])
+    ? requestedKey
+    : buildShopKey_(name, stdArea, landmarkStr, meta.usedKeys);
   var lastShopRow = getLastDataRow_(data, 1);
   var targetRow = lastShopRow + 1;
   if (targetRow > sheet.getMaxRows()) {
     sheet.insertRowAfter(sheet.getMaxRows());
   }
 
-  sheet.getRange(targetRow, 1, 1, 5).setValues([[count + 1, name, areaCode, phoneStr, balNum]]);
+  sheet.getRange(targetRow, 1, 1, 7).setValues([[meta.entries.length + 1, name, areaCode, phoneStr, balNum, landmarkStr, nextKey]]);
   SpreadsheetApp.flush();
-  return { status: 'success', message: 'Shop added successfully' };
+  return {
+    status: 'success',
+    message: 'Shop added successfully',
+    shopKey: nextKey,
+    shop: {
+      name: name,
+      area: stdArea,
+      phone: phoneStr,
+      landmark: landmarkStr,
+      shopKey: nextKey,
+      previousBalance: balNum
+    },
+    shops: getShops(ss, true)
+  };
 }
 
-function updateShopBalanceInSheet_(ss, shopName, nextBalance, deltaPaid, shopArea) {
+function replaceShopKeyInLog_(sheet, colIdx1Based, oldKey, newKey) {
+  if (!sheet || !oldKey || !newKey || oldKey === newKey || sheet.getLastRow() <= 1) return;
+  var data = sheet.getDataRange().getValues();
+  var dirtyRows = [];
+  var vals = {};
+  var targetOld = normalizeShopKey_(oldKey);
+  for (var r = 1; r < data.length; r++) {
+    var cellKey = data[r].length >= colIdx1Based ? normalizeShopKey_(data[r][colIdx1Based - 1]) : '';
+    if (cellKey === targetOld) {
+      dirtyRows.push(r);
+      vals[r] = newKey;
+    }
+  }
+  if (dirtyRows.length > 0) {
+    batchWriteColumn_(sheet, colIdx1Based, dirtyRows, vals, null, 0);
+  }
+}
+
+function updateShop(ss, shop, oldShopKeyParam, newShopKeyParam) {
+  var sheet = ss.getSheetByName('SHOPS');
+  if (!sheet || !shop) throw new Error('Shop update payload is required');
+  ensureShopsHeaders_(sheet, false);
+
+  var data = sheet.getDataRange().getValues();
+  var meta = computeShopsMetadata_(data);
+  var oldKey = normalizeShopKey_(oldShopKeyParam || shop.oldShopKey || shop.shopKey);
+  var target = findShopEntry_(meta, oldKey, shop.oldName || shop.name, shop.oldArea || shop.area, shop.oldLandmark);
+  if (!target) throw new Error('Shop not found for update: ' + (shop.name || oldKey));
+
+  var nextName = String(shop.name || target.name).trim();
+  var nextArea = normalizeArea_(shop.area || target.area);
+  var nextAreaCode = toAreaCode_(nextArea);
+  var nextPhone = shop.phone !== undefined ? String(shop.phone || '').trim() : target.phone;
+  var nextLandmark = shop.landmark !== undefined ? String(shop.landmark || '').trim() : target.landmark;
+
+  var otherMeta = computeShopsMetadata_(data, target.rIdx);
+  var desiredKey = normalizeShopKey_(newShopKeyParam || shop.newShopKey || (oldKey !== normalizeShopKey_(shop.shopKey) ? shop.shopKey : '') || '');
+  var newKey = (desiredKey && !otherMeta.usedKeys[desiredKey])
+    ? desiredKey
+    : buildShopKey_(nextName, nextArea, nextLandmark, otherMeta.usedKeys);
+
+  sheet.getRange(target.rowNum, 2, 1, 6).setValues([[
+    nextName,
+    nextAreaCode,
+    nextPhone,
+    target.previousBalance,
+    nextLandmark,
+    newKey
+  ]]);
+
+  if (target.shopKey && newKey !== target.shopKey) {
+    replaceShopKeyInLog_(ss.getSheetByName('SALES LOG'), 12, target.shopKey, newKey);
+    replaceShopKeyInLog_(ss.getSheetByName('PAYMENTS LOG'), 7, target.shopKey, newKey);
+  }
+
+  SpreadsheetApp.flush();
+  return {
+    status: 'success',
+    message: 'Shop updated with distinct ID ' + newKey,
+    shopKey: newKey,
+    shops: getShops(ss, true),
+    salesLog: getSalesLog(ss)
+  };
+}
+
+function updateShopBalanceInSheet_(ss, shopName, nextBalance, deltaPaid, shopArea, shopKey, shopLandmark) {
   var shopSheet = ss.getSheetByName('SHOPS');
-  if (!shopSheet || !shopName) return;
+  if (!shopSheet || (!shopName && !shopKey)) return '';
   ensureShopsHeaders_(shopSheet, false);
   var data = shopSheet.getDataRange().getValues();
-  var targetNorm = normalizeName_(shopName);
-  var targetArea = shopArea ? normalizeArea_(shopArea) : '';
-  var matchedRowIdx = -1;
+  var meta = computeShopsMetadata_(data);
+  var match = findShopEntry_(meta, shopKey, shopName, shopArea, shopLandmark);
+  if (!match) return '';
 
-  for (var r = 1; r < data.length; r++) {
-    var existing = data[r][1];
-    if (existing && normalizeName_(existing) === targetNorm) {
-      if (matchedRowIdx === -1) matchedRowIdx = r;
-      if (targetArea && normalizeArea_(data[r][2]) === targetArea) {
-        matchedRowIdx = r;
-        break;
-      }
-    }
+  var val;
+  if (nextBalance !== null && nextBalance !== undefined) {
+    val = Math.max(0, Number(nextBalance) || 0);
+  } else {
+    var cur = match.previousBalance || 0;
+    val = Math.max(0, cur - (Number(deltaPaid) || 0));
   }
-
-  if (matchedRowIdx !== -1) {
-    var val;
-    if (nextBalance !== null && nextBalance !== undefined) {
-      val = Math.max(0, Number(nextBalance) || 0);
-    } else {
-      var cur = Number(data[matchedRowIdx].length > 4 ? data[matchedRowIdx][4] : 0) || 0;
-      val = Math.max(0, cur - (Number(deltaPaid) || 0));
-    }
-    shopSheet.getRange(matchedRowIdx + 1, 5).setValue(Number(val.toFixed(2)));
+  shopSheet.getRange(match.rowNum, 5).setValue(Number(val.toFixed(2)));
+  if (!match.hadExplicitKey) {
+    shopSheet.getRange(match.rowNum, 7).setValue(match.shopKey);
   }
+  return match.shopKey;
 }
 
 function ensureSalesLogSheet_(ss) {
@@ -1171,24 +1434,25 @@ function ensureSalesLogSheet_(ss) {
   if (!logSheet) {
     logSheet = ss.insertSheet('SALES LOG');
     logSheet.appendRow(SALES_LOG_HEADERS);
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
     return logSheet;
   }
 
   var lastRow = logSheet.getLastRow();
   if (lastRow === 0) {
     logSheet.appendRow(SALES_LOG_HEADERS);
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
     return logSheet;
   }
 
   var lastCol = logSheet.getLastColumn();
-  var headerRow = logSheet.getRange(1, 1, 1, Math.max(lastCol, 11)).getValues()[0];
+  var headerRow = logSheet.getRange(1, 1, 1, Math.max(lastCol, 12)).getValues()[0];
   var col4 = String(headerRow[4] || '').trim().toLowerCase();
   var col10 = String(headerRow[10] || '').trim().toLowerCase();
+  var col11 = String(headerRow[11] || '').trim().toLowerCase();
   var isLegacyHeader = col4 !== 'product name' && (col4 === 'items count' || col4 === 'items summary' || col4 === '' || col10 === '');
   if (isLegacyHeader) {
-    // Upgrade legacy 9-column header/rows to 11-column schema in place
+    // Upgrade legacy 9-column header/rows to 12-column schema in place
     if (lastRow > 1) {
       var existingRows = logSheet.getRange(2, 1, lastRow - 1, Math.max(lastCol, 9)).getValues();
       var migrated = [];
@@ -1208,17 +1472,22 @@ function ensureSalesLogSheet_(ss) {
           Number(row[5]) || 0,
           Number(row[6]) || 0,
           Number(row[7]) || 0,
-          row[8] || 'Cash'
+          row[8] || 'Cash',
+          ''
         ]);
       }
       logSheet.clearContents();
-      logSheet.getRange(1, 1, 1, 11).setValues([SALES_LOG_HEADERS]);
-      styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
-      logSheet.getRange(2, 1, migrated.length, 11).setValues(migrated);
+      logSheet.getRange(1, 1, 1, 12).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+      logSheet.getRange(2, 1, migrated.length, 12).setValues(migrated);
     } else {
-      logSheet.getRange(1, 1, 1, 11).setValues([SALES_LOG_HEADERS]);
-      styleHeaderRange_(logSheet.getRange(1, 1, 1, 11));
+      logSheet.getRange(1, 1, 1, 12).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
     }
+  } else if (col11 !== 'shop id') {
+    // Non-destructive upgrade from 11 columns to 12 columns: append Shop ID header in Col L
+    logSheet.getRange(1, 12).setValue('Shop ID');
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
   }
   return logSheet;
 }
@@ -1241,6 +1510,7 @@ function getSalesLogFromData_(data) {
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
+        shopKey: '',
         productName: isNum ? (String(legacyVal) + ' item(s)') : (legacyVal ? String(legacyVal) : ''),
         qty: isNum ? Number(legacyVal) : 0,
         remainingStock: '',
@@ -1255,6 +1525,7 @@ function getSalesLogFromData_(data) {
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
+        shopKey: (row.length > 11 && row[11]) ? String(row[11]).trim() : '',
         productName: row[4] ? String(row[4]) : '',
         qty: Number(row[5]) || 0,
         remainingStock: (row[6] === '' || row[6] === null || row[6] === undefined) ? '' : Number(row[6]),
@@ -1287,6 +1558,16 @@ function recordSale(ss, sale) {
   var remainingBalance = Number(sale.remainingBalance) || 0;
   var cashType = sale.paymentMode || 'Cash';
 
+  var resolvedShopKey = updateShopBalanceInSheet_(
+    ss,
+    sale.shopName,
+    remainingBalance,
+    null,
+    sale.area,
+    sale.shopKey,
+    sale.landmark
+  ) || normalizeShopKey_(sale.shopKey);
+
   var dtData = dtSheet ? dtSheet.getDataRange().getValues() : [];
   var dtRowMap = {};
   for (var r = 1; r < dtData.length; r++) {
@@ -1315,7 +1596,8 @@ function recordSale(ss, sale) {
       Number(sale.totalAmount) || 0,
       amountPaid,
       remainingBalance,
-      cashType
+      cashType,
+      resolvedShopKey
     ]);
   } else {
     var dtDirtyRows = [];
@@ -1368,7 +1650,8 @@ function recordSale(ss, sale) {
         lineTotal,
         i === 0 ? amountPaid : 0,
         i === 0 ? remainingBalance : 0,
-        cashType
+        cashType,
+        resolvedShopKey
       ]);
     }
 
@@ -1383,19 +1666,19 @@ function recordSale(ss, sale) {
 
   if (logRowsToAppend.length > 0) {
     var logNextRow = logSheet.getLastRow() + 1;
-    logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 11).setValues(logRowsToAppend);
+    logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 12).setValues(logRowsToAppend);
   }
 
   if (dtSheet) {
     ensureDailyTakenHeaders_(dtSheet, false);
   }
-  updateShopBalanceInSheet_(ss, sale.shopName, remainingBalance, null, sale.area);
 
   SpreadsheetApp.flush();
   return {
     status: 'success',
     message: 'Sale recorded and Daily Taken updated successfully',
     saleId: sale.id,
+    shopKey: resolvedShopKey,
     dailyTaken: getDailyTakenFromData_(dtData),
     salesLog: getSalesLog(ss, true)
   };
@@ -1404,6 +1687,18 @@ function recordSale(ss, sale) {
 function recordPayment(ss, payment) {
   var paySheet = ensurePaymentsLogSheet_(ss, true, false);
   var amt = Number(payment.amount) || 0;
+  var nextBal = (payment && payment.remainingBalance !== undefined && payment.remainingBalance !== '' && !isNaN(Number(payment.remainingBalance)))
+    ? Math.max(0, Number(Number(payment.remainingBalance).toFixed(2)))
+    : null;
+  var resolvedShopKey = updateShopBalanceInSheet_(
+    ss,
+    payment.shopName,
+    nextBal,
+    amt,
+    payment.area,
+    payment.shopKey,
+    payment.landmark
+  ) || normalizeShopKey_(payment.shopKey);
 
   paySheet.appendRow([
     new Date().toLocaleString(),
@@ -1411,18 +1706,15 @@ function recordPayment(ss, payment) {
     payment.shopName,
     amt,
     payment.notes || '',
-    payment.mode || 'Cash'
+    payment.mode || 'Cash',
+    resolvedShopKey
   ]);
-
-  var nextBal = (payment && payment.remainingBalance !== undefined && payment.remainingBalance !== '' && !isNaN(Number(payment.remainingBalance)))
-    ? Math.max(0, Number(Number(payment.remainingBalance).toFixed(2)))
-    : null;
-  updateShopBalanceInSheet_(ss, payment.shopName, nextBal, amt, payment.area);
 
   SpreadsheetApp.flush();
   return {
     status: 'success',
     message: 'Payment recorded successfully',
+    shopKey: resolvedShopKey,
     shops: getShops(ss)
   };
 }
@@ -1624,21 +1916,33 @@ function syncAll(ss, data) {
     if (shopSheet) {
       ensureShopsHeaders_(shopSheet, false);
       var shopData = shopSheet.getDataRange().getValues();
-      var existingShops = {};
-      for (var r = 1; r < shopData.length; r++) {
-        var sName = shopData[r][1];
-        if (sName && String(sName).trim()) {
-          existingShops[normalizeName_(sName)] = true;
-        }
-      }
+      var shopMeta = computeShopsMetadata_(shopData);
 
       for (var j = 0; j < data.shops.length; j++) {
         var s = data.shops[j];
         var cleanShopName = String((s && s.name) || '').trim();
         if (!cleanShopName) continue;
-        if (!existingShops[normalizeName_(cleanShopName)]) {
-          addShop(ss, s);
-          existingShops[normalizeName_(cleanShopName)] = true;
+        var stdArea = normalizeArea_(s.area);
+        var lmNorm = normalizeName_(s.landmark || '');
+        var sKey = normalizeShopKey_(s.shopKey);
+        var matchedExisting = (sKey && shopMeta.byKey[sKey]) || null;
+        if (!matchedExisting) {
+          var sameAreaRows = shopMeta.byNameArea[normalizeName_(cleanShopName) + '||' + stdArea] || [];
+          for (var k = 0; k < sameAreaRows.length; k++) {
+            if (sameAreaRows[k].normLandmark === lmNorm) {
+              matchedExisting = sameAreaRows[k];
+              break;
+            }
+          }
+        }
+        if (!matchedExisting) {
+          var addRes = addShop(ss, s);
+          var addedKey = addRes.shopKey || buildShopKey_(cleanShopName, stdArea, s.landmark || '', shopMeta.usedKeys);
+          shopMeta.usedKeys[addedKey] = true;
+          shopMeta.byKey[addedKey] = { shopKey: addedKey, normLandmark: lmNorm };
+          var na = normalizeName_(cleanShopName) + '||' + stdArea;
+          if (!shopMeta.byNameArea[na]) shopMeta.byNameArea[na] = [];
+          shopMeta.byNameArea[na].push(shopMeta.byKey[addedKey]);
           shopsAdded++;
         }
       }
