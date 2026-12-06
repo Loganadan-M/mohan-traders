@@ -519,6 +519,18 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(st.settings.phone, '9092941154');
     assert.strictEqual(st.settings.googleSheetUrl, ctx.__consts.DEFAULT_GOOGLE_SHEET_URL);
 
+    // Also ensure previous v5 deployment URL migrates cleanly to the latest v8 endpoint
+    const prevV5Payload = JSON.stringify({
+      ...JSON.parse(ctx._localStore[ctx.__consts.STORAGE_KEY]),
+      settings: {
+        phone: '9092941154',
+        googleSheetUrl: 'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec'
+      }
+    });
+    ctx._localStore[ctx.__consts.STORAGE_KEY] = prevV5Payload;
+    ctx.loadFromStorage();
+    assert.strictEqual(st.settings.googleSheetUrl, ctx.__consts.DEFAULT_GOOGLE_SHEET_URL);
+
     ctx._elements.set('new-shop-name', { ...ctx._makeEl('new-shop-name'), value: 'NEG BAL SHOP' });
     ctx._elements.set('new-shop-area', { ...ctx._makeEl('new-shop-area'), value: 'Tollgate' });
     ctx._elements.set('new-shop-phone', { ...ctx._makeEl('new-shop-phone'), value: '' });
