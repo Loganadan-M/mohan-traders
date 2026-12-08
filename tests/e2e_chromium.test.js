@@ -540,7 +540,9 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`state.dailyTaken.find(d => d.productName === '200GM BOOST(B)').taken`), 9);
     const payCountAfter = await cdp.eval(`state.payments.filter(p => p.shopName === 'ANNAPOORNA TEA').length`);
     assert.strictEqual(payCountAfter, payCountBefore - 1, 'R2-01: Deleted PAYMENTS LOG row pruned in browser UI after sync');
-    assert.strictEqual(extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES'), '₹432.50');
+    assert.strictEqual(extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES'), '₹0.00', 'Manual old balance edit does not inflate today-only Dashboard dues');
+    await cdp.eval(`switchTab('shops')`);
+    assert.ok((await cdp.eval(`document.getElementById('main-content').innerText`)).includes('₹432.50'), 'Shops directory reflects manual Sheet ledger balance ₹432.50');
 
     await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
     await cdp.eval(`document.querySelector('button[onclick="openClearDailyGoodsDialog()"]').click()`);
@@ -929,6 +931,19 @@ function extractCardVal(text, label) {
     assert.strictEqual(sheetsMap['SALES LOG']._rows[sheetsMap['SALES LOG']._rows.length - 1][12], expectedNet2, 'Sheet Col M stores exact Bill 2 Net Payable');
     assert.strictEqual(sheetsMap['SALES LOG']._rows[sheetsMap['SALES LOG']._rows.length - 1][7], roundMoneyDiff(e22Info.rate * 3), 'Sheet Col H Total stores only pure Bill 2 product amount');
     passLog('E2E-22', 'Zero multi-bill previous-due over-counting + separate Net Payable columns verified in Chromium');
+
+    // E2E-23: Dashboard Total Customer Dues excludes untouched historical balances (e.g. ₹1,094.05) and reflects today's unpaid due only
+    await cdp.eval(`(() => {
+      const sh1 = state.shops.find(s => s.id === 'SHP-001');
+      if (sh1) sh1.previousBalance = 1094.05;
+      switchTab('overview');
+    })()`);
+    const e23DashDue = extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES');
+    assert.ok(!e23DashDue.includes('1,094.05'), 'Dashboard Total Customer Dues ignores untouched historical balance ₹1,094.05');
+    await cdp.eval(`switchTab('shops')`);
+    const e23ShopsText = await cdp.eval(`document.getElementById('main-content').innerText`);
+    assert.ok(e23ShopsText.includes('1,094.05'), 'Shops Directory still reports full historical ledger balance');
+    passLog('E2E-23', 'Dashboard Total Customer Dues shows today outstanding amount only (excludes old balances)');
 
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 

@@ -411,6 +411,87 @@ function confirmClearAllBillsHistory() {
   showToast('Home bills lists cleared on this device for a fresh start.');
 }
 
+function computeTodayOutstandingDues(todaySalesList, todayPayments) {
+  const eventsByShop = new Map();
+  const resolveBucket = (name, area, shopKey, landmark) => {
+    const matched = resolveMatchingShop(name, area, shopKey, landmark);
+    if (matched) {
+      return {
+        key: matched.id,
+        area: normalizeAreaName(matched.area || area || 'Tollgate'),
+        shop: matched
+      };
+    }
+    const normK = normalizeShopKey(shopKey);
+    const normArea = normalizeAreaName(area || 'Tollgate');
+    return {
+      key: normK || `${normalizeProductName(name)}||${normArea}`,
+      area: normArea,
+      shop: null
+    };
+  };
+
+  let seq = 0;
+  (todaySalesList || []).forEach(b => {
+    if (!b) return;
+    const bucket = resolveBucket(b.shopName, b.area, b.shopKey, b.landmark);
+    if (!eventsByShop.has(bucket.key)) {
+      eventsByShop.set(bucket.key, { area: bucket.area, shop: bucket.shop, events: [] });
+    }
+    const dt = parseFlexibleDate(b.date);
+    eventsByShop.get(bucket.key).events.push({
+      type: 'bill',
+      timeMs: dt ? dt.getTime() : 0,
+      seq: seq++,
+      salesAmt: getBillProductSales(b),
+      paidAmt: Math.max(0, Number(b.amountPaid) || 0)
+    });
+  });
+
+  (todayPayments || []).forEach(p => {
+    if (!p) return;
+    const bucket = resolveBucket(p.shopName, p.area, p.shopKey, p.landmark);
+    if (!eventsByShop.has(bucket.key)) return;
+    const dt = parseFlexibleDate(p.date);
+    eventsByShop.get(bucket.key).events.push({
+      type: 'payment',
+      timeMs: dt ? dt.getTime() : 0,
+      seq: seq++,
+      paidAmt: Math.max(0, Number(p.amount) || 0)
+    });
+  });
+
+  let totalTodayDue = 0;
+  const byArea = { Tollgate: 0, Samayapuram: 0, Manachanallur: 0 };
+
+  eventsByShop.forEach(entry => {
+    entry.events.sort((a, b) => {
+      if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+      if (a.type !== b.type) return a.type === 'bill' ? -1 : 1;
+      return a.seq - b.seq;
+    });
+    let due = 0;
+    entry.events.forEach(ev => {
+      if (ev.type === 'bill') {
+        due = Math.max(0, roundMoney(due + ev.salesAmt - ev.paidAmt));
+      } else {
+        due = Math.max(0, roundMoney(due - ev.paidAmt));
+      }
+    });
+    if (entry.shop) {
+      const liveBal = Math.max(0, roundMoney(entry.shop.previousBalance));
+      due = Math.min(liveBal, due);
+    }
+    if (due > 0) {
+      totalTodayDue = roundMoney(totalTodayDue + due);
+      if (byArea[entry.area] === undefined) byArea[entry.area] = 0;
+      byArea[entry.area] = roundMoney(byArea[entry.area] + due);
+    }
+  });
+
+  return { total: totalTodayDue, byArea };
+}
+
 function renderOverviewView() {
   const syncedNow = getSyncedNow();
   const allMergedBills = getMergedBills();
@@ -418,26 +499,25 @@ function renderOverviewView() {
   const todaySalesList = allMergedBills.filter(s => isSameCalendarDay(s.date, syncedNow));
   const todayRevenue = roundMoney(todaySalesList.reduce((acc, s) => acc + getBillProductSales(s), 0));
   const todayBillCash = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0));
+  const todayPaymentsList = (state.payments || []).filter(p => p && isSameCalendarDay(p.date, syncedNow));
   const todayDueCollected = roundMoney(
-    (state.payments || [])
-      .filter(p => p && isSameCalendarDay(p.date, syncedNow))
-      .reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
+    todayPaymentsList.reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
   );
   const todayCash = roundMoney(todayBillCash + todayDueCollected);
 
-  const totalOutstanding = roundMoney(state.shops.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0));
+  const todayDuesSummary = computeTodayOutstandingDues(todaySalesList, todayPaymentsList);
+  const todayOutstanding = todayDuesSummary.total;
 
   const routeStats = {
-    Tollgate: { count: 0, balance: 0, sales: 0 },
-    Samayapuram: { count: 0, balance: 0, sales: 0 },
-    Manachanallur: { count: 0, balance: 0, sales: 0 }
+    Tollgate: { count: 0, balance: todayDuesSummary.byArea.Tollgate || 0, sales: 0 },
+    Samayapuram: { count: 0, balance: todayDuesSummary.byArea.Samayapuram || 0, sales: 0 },
+    Manachanallur: { count: 0, balance: todayDuesSummary.byArea.Manachanallur || 0, sales: 0 }
   };
 
   state.shops.forEach(s => {
     const area = s.area || 'Tollgate';
-    if (!routeStats[area]) routeStats[area] = { count: 0, balance: 0, sales: 0 };
+    if (!routeStats[area]) routeStats[area] = { count: 0, balance: todayDuesSummary.byArea[area] || 0, sales: 0 };
     routeStats[area].count++;
-    routeStats[area].balance = roundMoney(routeStats[area].balance + (Number(s.previousBalance) || 0));
   });
 
   todaySalesList.forEach(s => {
@@ -553,8 +633,8 @@ function renderOverviewView() {
             </div>
           </div>
           <div>
-            <div class="text-2xl md:text-3xl font-bold text-amber-600">₹${formatCurrency(totalOutstanding)}</div>
-            <div class="text-xs text-slate-500 mt-1">Pending ledger balance</div>
+            <div class="text-2xl md:text-3xl font-bold text-amber-600">₹${formatCurrency(todayOutstanding)}</div>
+            <div class="text-xs text-slate-500 mt-1">Today's pending balance</div>
           </div>
         </div>
 

@@ -1718,6 +1718,54 @@ async function testAsync(id, description, fn) {
     assert.ok(syncedOverview.includes('₹500.00') && !syncedOverview.includes('₹750.00'), 'Cross-device synced Overview retains exact ₹500 product sales total');
   });
 
+  testSync('UI-07', 'Dashboard Total Customer Dues reflects ONLY today outstanding amount, ignoring older pre-existing shop dues', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'OLD DUE SHOP', area: 'Tollgate', landmark: '', phone: '', previousBalance: 1094.05, shopKey: 'OLD-DUE-SHOP__TOLLGATE' },
+          { id: 'SHP-2', slNo: 2, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD' }
+        ],
+        products: [{ id: 'PRD-1', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+
+    // Morning with 0 today bills: Dashboard Total Customer Dues = ₹0.00 despite ₹1,194.05 historical ledger dues
+    const morningHtml = ctx.renderOverviewView();
+    assert.ok(!morningHtml.includes('1,094.05') && !morningHtml.includes('1,194.05'), 'Dashboard excludes historical pre-existing dues before today activity');
+    assert.ok(morningHtml.includes("Today's pending balance"), 'Card clarifies scope is today');
+
+    // Shops Directory STILL shows full lifetime dues across all shops
+    const shopsHtml = ctx.renderShopsView();
+    assert.ok(shopsHtml.includes('1,194.05'), 'Shops directory retains full lifetime outstanding ledger balance');
+
+    // SIVA TEA (with ₹100 old due) buys ₹200 today & pays ₹150 (Bill 1), then buys ₹300 today & pays ₹200 (Bill 2)
+    // Today outstanding = (200 - 150) + (300 - 200) = ₹150.00 (NOT overall ₹1,094.05 + ₹250 = ₹1,344.05)
+    st.currentShopId = 'SHP-2';
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 2);
+    ctx._elements.get('pos-amount-paid').value = '150';
+    ctx.completeSale('save');
+
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 3);
+    ctx._elements.get('pos-amount-paid').value = '200';
+    ctx.completeSale('save');
+
+    const afterSalesHtml = ctx.renderOverviewView();
+    assert.ok(afterSalesHtml.includes('₹150.00'), 'Dashboard Total Customer Dues shows exact ₹150.00 today unpaid balance');
+    assert.ok(!afterSalesHtml.includes('1,094.05') && !afterSalesHtml.includes('1,344.05'), 'Overall old shop dues still excluded from Dashboard');
+
+    // Collect ₹100 via Pay Dues today -> today's unpaid due drops to ₹50.00
+    st.payments.push({ id: 'PAY-TODAY', date: new Date().toISOString(), shopId: 'SHP-2', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', shopName: 'SIVA TEA', area: 'Samayapuram', amount: 100, mode: 'Cash' });
+    st.shops[1].previousBalance = 150;
+    const afterPayHtml = ctx.renderOverviewView();
+    const dueCardSlice = afterPayHtml.split('Total Customer Dues')[1].split('Active Shops')[0];
+    assert.ok(dueCardSlice.includes('₹50.00') && !dueCardSlice.includes('₹150.00'), 'Today Pay Dues collection reduces Dashboard today outstanding cleanly');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);
