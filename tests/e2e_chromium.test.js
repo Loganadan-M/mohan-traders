@@ -986,6 +986,57 @@ function extractCardVal(text, label) {
     await new Promise(r => setTimeout(r, 200));
     passLog('E2E-24', 'Cross-device Dashboard sync works cleanly across clock skew & Direct <-> Shared modes');
 
+    // E2E-25: Sales Log shows latest sale on top and formats all timestamps strictly in IST (+05:30)
+    await cdp.eval(`(() => {
+      state.salesLog.unshift({
+        date: '2025-05-10T06:00:00.000Z',
+        id: 'BILL-OLD-MAY-E25',
+        shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+        shopName: 'ANNAPOORNA TEA',
+        area: 'Samayapuram',
+        productName: '200GM BOOST(B)',
+        qty: 1,
+        remainingStock: 10,
+        total: 100,
+        netPayable: 100,
+        amountPaid: 100,
+        balance: 0,
+        cashType: 'Cash'
+      });
+      state.salesLog.push({
+        date: '2099-01-01T17:56:30.000Z',
+        id: 'BILL-NEWEST-E25',
+        shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+        shopName: 'ANNAPOORNA TEA',
+        area: 'Samayapuram',
+        productName: '200GM BOOST(B)',
+        qty: 1,
+        remainingStock: 9,
+        total: 100,
+        netPayable: 100,
+        amountPaid: 100,
+        balance: 0,
+        cashType: 'Cash'
+      });
+      switchTab('sales-log');
+    })()`);
+    const e25Dom = await cdp.eval(`(() => {
+      const trs = Array.from(document.querySelectorAll('#sales-log-table tbody tr'));
+      return trs.map(tr => ({
+        date: (tr.cells[0] ? tr.cells[0].innerText.trim() : ''),
+        id: (tr.cells[1] ? tr.cells[1].innerText.trim() : '')
+      }));
+    })()`);
+    assert.ok(e25Dom.length >= 2, 'Sales Log has rendered rows');
+    assert.strictEqual(e25Dom[0].id, 'BILL-NEWEST-E25', 'Latest sale appears on the very first row of Sales Log');
+    assert.strictEqual(e25Dom[0].date, '01 Jan 2099, 11:26:30 pm', 'Latest sale renders exact IST time (+05:30)');
+    assert.strictEqual(e25Dom[e25Dom.length - 1].id, 'BILL-OLD-MAY-E25', 'Oldest May 2025 row sits at the bottom of Sales Log');
+    assert.strictEqual(e25Dom[e25Dom.length - 1].date, '10 May 2025, 11:30:00 am', 'Old row also converts from UTC to IST');
+    e25Dom.forEach(r => {
+      assert.ok(!r.date.includes('GMT') && !r.date.includes('.000Z'), 'No raw GMT/UTC string exposed in Sales Log: ' + r.date);
+    });
+    passLog('E2E-25', 'Sales Log renders latest purchase on top with IST (+05:30) formatting in Chromium');
+
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));

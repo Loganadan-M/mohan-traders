@@ -236,11 +236,7 @@ function isDashboardTodayDate(dateVal, syncedToday) {
   const dt = parseFlexibleDate(dateVal);
   const today = parseFlexibleDate(syncedToday);
   if (!dt || !today) return false;
-  if (
-    dt.getFullYear() === today.getFullYear() &&
-    dt.getMonth() === today.getMonth() &&
-    dt.getDate() === today.getDate()
-  ) {
+  if (isSameCalendarDay(dt, today)) {
     return true;
   }
   const diffMs = dt.getTime() - today.getTime();
@@ -481,8 +477,12 @@ function computeTodayOutstandingDues(todaySalesList, todayPayments) {
 
   eventsByShop.forEach(entry => {
     entry.events.sort((a, b) => {
-      if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+      // Compare at second precision because Sheet/IST timestamps omit milliseconds
+      const secA = Math.floor((a.timeMs || 0) / 1000);
+      const secB = Math.floor((b.timeMs || 0) / 1000);
+      if (secA !== secB) return secA - secB;
       if (a.type !== b.type) return a.type === 'bill' ? -1 : 1;
+      if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
       return a.seq - b.seq;
     });
     let due = 0;
@@ -550,7 +550,7 @@ function renderOverviewView() {
   const displayedTotal = roundMoney(displayedBills.reduce((acc, s) => acc + getBillProductSales(s), 0));
   const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
   const resetTimeLabel = resetDt && isSameCalendarDay(resetDt, syncedNow)
-    ? resetDt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? formatTimeIST(resetDt)
     : null;
 
   return `
@@ -710,7 +710,7 @@ function renderOverviewView() {
               ${activeBillsView === 'daily'
                 ? (resetTimeLabel
                     ? `Fresh daily list started at ${escapeHtml(resetTimeLabel)} • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`
-                    : `Today's daily bills (${escapeHtml(syncedNow.toLocaleDateString())}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
+                    : `Today's daily bills (${escapeHtml(formatDateIST(syncedNow))}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
                 : `Showing latest ${displayedBills.length} of ${recentTotalCount} recorded bills (₹${formatCurrency(displayedTotal)})`}
             </p>
           </div>
@@ -795,7 +795,7 @@ function renderOverviewView() {
                       </th>
                       <td class="text-slate-500 text-xs">${(() => {
                         const dt = parseFlexibleDate(sale.date);
-                        return dt ? escapeHtml(dt.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })) : escapeHtml(sale.displayDate || sale.date || '');
+                        return dt ? escapeHtml(formatShortDateTimeIST(dt)) : escapeHtml(sale.displayDate || sale.date || '');
                       })()}</td>
                       <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
                       <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
@@ -834,7 +834,7 @@ function renderOverviewView() {
 function saleToLogRows(sale) {
   if (!sale) return [];
   const dtParsed = parseFlexibleDate(sale.date);
-  const dateStr = dtParsed ? dtParsed.toLocaleString() : String(sale.date || '');
+  const dateStr = dtParsed ? formatDateTimeIST(dtParsed) : String(sale.date || '');
   const items = (sale.items && sale.items.length) ? sale.items : [{ name: '—', qty: 0, rate: 0 }];
   const prevBal = Number(sale.previousBalance) || 0;
   const computedSub = roundMoney(items.reduce((acc, it) => acc + roundMoney((Number(it.qty) || 0) * (Number(it.rate) || 0)), 0));
@@ -887,7 +887,35 @@ function getConsolidatedSalesLogRows() {
       }
     }
   });
-  return [...sheetRows, ...unsyncedLocalRows];
+  const combined = [...sheetRows, ...unsyncedLocalRows];
+  const groups = [];
+  const groupMap = new Map();
+  combined.forEach((r, idx) => {
+    if (!r) return;
+    const rawId = String(r.id || '').trim();
+    const gKey = rawId ? `ID::${rawId}` : `ROW::${idx}`;
+    const parsed = parseFlexibleDate(r.date);
+    const ms = parsed ? parsed.getTime() : 0;
+    let group = groupMap.get(gKey);
+    if (!group) {
+      group = { order: idx, maxMs: ms, rows: [] };
+      groupMap.set(gKey, group);
+      groups.push(group);
+    } else if (ms > group.maxMs) {
+      group.maxMs = ms;
+    }
+    group.rows.push(r);
+  });
+
+  // Latest sales on top while keeping multi-item rows within the same bill in natural order
+  groups.sort((a, b) => {
+    if (b.maxMs !== a.maxMs) return b.maxMs - a.maxMs;
+    return b.order - a.order;
+  });
+
+  const sortedRows = [];
+  groups.forEach(g => sortedRows.push(...g.rows));
+  return sortedRows;
 }
 
 function renderSalesLogView() {
@@ -1020,7 +1048,7 @@ function renderSalesLogTableHtml(filteredRows) {
               : ((Number(r.amountPaid) > 0 || Number(r.balance) > 0) ? `₹${formatCurrency(r.total)}` : '—');
             return `
             <tr>
-              <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
+              <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(formatDateTimeIST(r.date) || r.date || '')}</td>
               <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
               <th scope="row" class="font-bold text-slate-900">
                 <div>${escapeHtml(r.shopName)}</div>

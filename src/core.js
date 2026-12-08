@@ -13,7 +13,7 @@ const LEGACY_GOOGLE_SHEET_URLS = [
   'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec',
   'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec'
 ];
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbwA9QIAQ5p5m0QucJr6OeF8tDeCOUhAeEhR09LPKUudEYImphUPvRv8gxiAAvOR2xQjcg/exec';
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbxThW8GZr5_p6cNgxf6q-Y4Ca8H3amu0uvJ__ddhXt1i8AXgTLfe8yNeGKQeI8jETZgzw/exec';
 
 const DEFAULT_SHOP_PHONE = '9092941154';
 const LEGACY_SHOP_PHONES = ['9677353982'];
@@ -320,22 +320,54 @@ function getSyncedNow() {
   return new Date(Date.now() + offset);
 }
 
+const IST_OFFSET_MS = 19800000; // Asia/Kolkata is fixed UTC+05:30 (no DST)
+const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IST_MONTH_INDEX = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+  apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
+  aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+};
+
 function parseFlexibleDate(dateVal) {
   if (!dateVal) return null;
   if (dateVal instanceof Date) return Number.isNaN(dateVal.getTime()) ? null : dateVal;
   const str = String(dateVal).trim();
   if (!str) return null;
 
+  // Named-month IST timestamps without timezone offset (e.g. "08 Dec 2026, 11:26:30 pm")
+  const namedMonthMatch = str.match(
+    /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s-]+(\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?)?$/i
+  );
+  if (namedMonthMatch) {
+    const mIdx = IST_MONTH_INDEX[namedMonthMatch[2].toLowerCase()];
+    if (mIdx !== undefined) {
+      const dNum = Number(namedMonthMatch[1]);
+      const yNum = Number(namedMonthMatch[3]);
+      let hh = Number(namedMonthMatch[4] || 0);
+      const mm = Number(namedMonthMatch[5] || 0);
+      const ss = Number(namedMonthMatch[6] || 0);
+      const mer = namedMonthMatch[7] ? namedMonthMatch[7].toLowerCase() : '';
+      if (mer === 'pm' && hh < 12) hh += 12;
+      else if (mer === 'am' && hh === 12) hh = 0;
+      const dtIst = new Date(Date.UTC(yNum, mIdx, dNum, hh, mm, ss) - IST_OFFSET_MS);
+      if (!Number.isNaN(dtIst.getTime())) return dtIst;
+    }
+  }
+
   const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s+(.+))?$/);
   if (slashMatch) {
     const p1 = Number(slashMatch[1]);
     const p2 = Number(slashMatch[2]);
     const yNum = Number(slashMatch[3]);
-    const timeStr = (slashMatch[4] || '').trim();
+    let timeStr = (slashMatch[4] || '').trim();
+    const hasExplicitIst = /\bIST$/i.test(timeStr);
+    if (hasExplicitIst) timeStr = timeStr.replace(/\s*IST$/i, '').trim();
 
     let dayFirst = IS_LOCALE_DAY_FIRST;
     if (p1 > 12) dayFirst = true;
     else if (p2 > 12) dayFirst = false;
+    else if (hasExplicitIst) dayFirst = true;
     else if (/\b(?:am|pm)$/i.test(timeStr) && timeStr === timeStr.toLowerCase()) dayFirst = true;
 
     const dNum = dayFirst ? p1 : p2;
@@ -354,6 +386,10 @@ function parseFlexibleDate(dateVal) {
         else if (mer === 'am' && hh === 12) hh = 0;
       }
     }
+    if (hasExplicitIst || (dayFirst && /\b(?:am|pm)$/i.test(timeStr) && timeStr === timeStr.toLowerCase())) {
+      const candidateIst = new Date(Date.UTC(yNum, mNum - 1, dNum, hh, mm, ss) - IST_OFFSET_MS);
+      if (!Number.isNaN(candidateIst.getTime())) return candidateIst;
+    }
     const candidate = new Date(yNum, mNum - 1, dNum, hh, mm, ss);
     if (!Number.isNaN(candidate.getTime())) return candidate;
   }
@@ -363,13 +399,75 @@ function parseFlexibleDate(dateVal) {
   return null;
 }
 
+function getISTParts(dateVal) {
+  const dt = parseFlexibleDate(dateVal);
+  if (!dt) return null;
+  const ist = new Date(dt.getTime() + IST_OFFSET_MS);
+  const year = ist.getUTCFullYear();
+  const monthIdx = ist.getUTCMonth();
+  const day = ist.getUTCDate();
+  const hours24 = ist.getUTCHours();
+  const mins = ist.getUTCMinutes();
+  const secs = ist.getUTCSeconds();
+  const pad2 = n => (n < 10 ? '0' + n : String(n));
+  const ampm = hours24 >= 12 ? 'pm' : 'am';
+  const hours12 = (hours24 % 12) || 12;
+  return {
+    year,
+    monthIdx,
+    monthName: IST_MONTH_NAMES[monthIdx],
+    day,
+    day2: pad2(day),
+    month2: pad2(monthIdx + 1),
+    hours12,
+    hours12Pad: pad2(hours12),
+    mins2: pad2(mins),
+    secs2: pad2(secs),
+    ampm
+  };
+}
+
+function getISTDateKey(dateVal) {
+  const p = getISTParts(dateVal);
+  return p ? `${p.year}-${p.month2}-${p.day2}` : '';
+}
+
+function formatDateIST(dateVal) {
+  if (!dateVal) return '';
+  const p = getISTParts(dateVal);
+  if (!p) return String(dateVal);
+  return `${p.day2} ${p.monthName} ${p.year}`;
+}
+
+function formatTimeIST(dateVal) {
+  if (!dateVal) return '';
+  const p = getISTParts(dateVal);
+  if (!p) return '';
+  return `${p.hours12Pad}:${p.mins2} ${p.ampm}`;
+}
+
+function formatShortDateTimeIST(dateVal) {
+  if (!dateVal) return '';
+  const str = typeof dateVal === 'string' ? dateVal.trim() : '';
+  if (str && /^\d{4}-\d{2}-\d{2}$/.test(str)) return formatDateIST(str);
+  const p = getISTParts(dateVal);
+  if (!p) return String(dateVal);
+  return `${p.day2} ${p.monthName}, ${p.hours12Pad}:${p.mins2} ${p.ampm}`;
+}
+
+function formatDateTimeIST(dateVal) {
+  if (!dateVal) return '';
+  const str = typeof dateVal === 'string' ? dateVal.trim() : '';
+  if (str && /^\d{4}-\d{2}-\d{2}$/.test(str)) return formatDateIST(str);
+  const p = getISTParts(dateVal);
+  if (!p) return String(dateVal);
+  return `${p.day2} ${p.monthName} ${p.year}, ${p.hours12Pad}:${p.mins2}:${p.secs2} ${p.ampm}`;
+}
+
 function isSameCalendarDay(dateA, dateB) {
-  const a = parseFlexibleDate(dateA);
-  const b = parseFlexibleDate(dateB);
-  if (!a || !b) return false;
-  return a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate();
+  const ka = getISTDateKey(dateA);
+  const kb = getISTDateKey(dateB);
+  return Boolean(ka && kb && ka === kb);
 }
 
 function normalizeAreaName(area) {

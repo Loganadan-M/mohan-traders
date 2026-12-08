@@ -10,7 +10,7 @@ function buildReceiptViewModel(sale) {
   if (!sale) return null;
   const dtParsed = parseFlexibleDate(sale.date);
   const receiptDateLabel = dtParsed
-    ? dtParsed.toLocaleDateString()
+    ? formatDateIST(dtParsed)
     : String(sale.displayDate || sale.date || '');
   const hasSeparateSubtotal = sale.subtotal !== undefined;
   const receiptShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);

@@ -1623,7 +1623,7 @@ function getSalesLogFromData_(data) {
       var legacyVal = row[4];
       var isNum = legacyVal !== '' && legacyVal !== null && !isNaN(Number(legacyVal));
       logs.push({
-        date: row[0] ? String(row[0]) : '',
+        date: normalizeLogDateToIst_(row[0]),
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
@@ -1639,7 +1639,7 @@ function getSalesLogFromData_(data) {
       });
     } else {
       logs.push({
-        date: row[0] ? String(row[0]) : '',
+        date: normalizeLogDateToIst_(row[0]),
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
@@ -1671,7 +1671,7 @@ function getPaymentsLogFromData_(data) {
     var row = data[r];
     if (!row[0] && !row[1] && !row[2]) continue;
     payments.push({
-      date: row[0] ? String(row[0]) : '',
+      date: normalizeLogDateToIst_(row[0]),
       id: row[1] ? String(row[1]) : '',
       shopName: row[2] ? String(row[2]) : '',
       amount: Number(row[3]) || 0,
@@ -1756,10 +1756,109 @@ function addSupplier(ss, supplier) {
   return { status: 'success', message: 'Supplier saved to sheet', suppliers: getSuppliers(ss) };
 }
 
+var IST_OFFSET_MS_ = 19800000;
+var IST_MONTH_NAMES_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+var IST_MONTH_INDEX_ = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+  apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
+  aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+};
+
+function parseFlexibleIstDateMs_(rawDate) {
+  if (!rawDate) return NaN;
+  if (rawDate instanceof Date) return rawDate.getTime();
+  if (typeof rawDate === 'number') return isFinite(rawDate) ? rawDate : NaN;
+  var str = String(rawDate).trim();
+  if (!str) return NaN;
+
+  var namedMatch = str.match(
+    /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s-]+(\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?)?$/i
+  );
+  if (namedMatch) {
+    var mIdx = IST_MONTH_INDEX_[namedMatch[2].toLowerCase()];
+    if (mIdx !== undefined) {
+      var dNum = Number(namedMatch[1]);
+      var yNum = Number(namedMatch[3]);
+      var hh = Number(namedMatch[4] || 0);
+      var mm = Number(namedMatch[5] || 0);
+      var ss = Number(namedMatch[6] || 0);
+      var mer = namedMatch[7] ? namedMatch[7].toLowerCase() : '';
+      if (mer === 'pm' && hh < 12) hh += 12;
+      else if (mer === 'am' && hh === 12) hh = 0;
+      return Date.UTC(yNum, mIdx, dNum, hh, mm, ss) - IST_OFFSET_MS_;
+    }
+  }
+
+  var slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s+(.+))?$/);
+  if (slashMatch) {
+    var p1 = Number(slashMatch[1]);
+    var p2 = Number(slashMatch[2]);
+    var yS = Number(slashMatch[3]);
+    var tS = (slashMatch[4] || '').trim();
+    var hasIst = /\bIST$/i.test(tS);
+    if (hasIst) tS = tS.replace(/\s*IST$/i, '').trim();
+    var dayFirst = false;
+    if (p1 > 12) dayFirst = true;
+    else if (p2 > 12) dayFirst = false;
+    else if (hasIst || (/\b(?:am|pm)$/i.test(tS) && tS === tS.toLowerCase())) dayFirst = true;
+    var dS = dayFirst ? p1 : p2;
+    var mS = dayFirst ? p2 : p1;
+    var hhS = 0;
+    var mmS = 0;
+    var ssS = 0;
+    if (tS) {
+      var tm = tS.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+      if (tm) {
+        hhS = Number(tm[1]);
+        mmS = Number(tm[2]);
+        ssS = Number(tm[3] || 0);
+        var merS = tm[4] ? tm[4].toLowerCase() : '';
+        if (merS === 'pm' && hhS < 12) hhS += 12;
+        else if (merS === 'am' && hhS === 12) hhS = 0;
+      }
+    }
+    return Date.UTC(yS, mS - 1, dS, hhS, mmS, ssS) - IST_OFFSET_MS_;
+  }
+
+  return Date.parse(str);
+}
+
+function formatIstDateTime_(dateOrMs) {
+  var ms = (typeof dateOrMs === 'number') ? dateOrMs : parseFlexibleIstDateMs_(dateOrMs);
+  if (isNaN(ms)) return '';
+  var ist = new Date(ms + IST_OFFSET_MS_);
+  var pad2 = function(n) { return n < 10 ? '0' + n : String(n); };
+  var h24 = ist.getUTCHours();
+  var ampm = h24 >= 12 ? 'pm' : 'am';
+  var h12 = (h24 % 12) || 12;
+  return (
+    pad2(ist.getUTCDate()) + ' ' +
+    IST_MONTH_NAMES_[ist.getUTCMonth()] + ' ' +
+    ist.getUTCFullYear() + ', ' +
+    pad2(h12) + ':' +
+    pad2(ist.getUTCMinutes()) + ':' +
+    pad2(ist.getUTCSeconds()) + ' ' +
+    ampm
+  );
+}
+
+function normalizeLogDateToIst_(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return isNaN(val.getTime()) ? '' : formatIstDateTime_(val.getTime());
+  }
+  var s = String(val).trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  var ms = parseFlexibleIstDateMs_(s);
+  return isNaN(ms) ? s : formatIstDateTime_(ms);
+}
+
 function resolveAuthoritativeEventMs_(rawDate) {
   var nowMs = Date.now();
   if (!rawDate) return nowMs;
-  var parsedMs = new Date(rawDate).getTime();
+  var parsedMs = parseFlexibleIstDateMs_(rawDate);
   if (isNaN(parsedMs)) return nowMs;
   // Clamp skewed future phone clocks to server time so cross-device Dashboards match today
   if (parsedMs > nowMs + 300000) return nowMs;
@@ -1774,7 +1873,7 @@ function recordSale(ss, sale) {
   var prodSheet = ss.getSheetByName('PRODUCT RATE');
 
   var items = (sale.items && sale.items.length) ? sale.items : [];
-  var dateStr = new Date(resolveAuthoritativeEventMs_(sale.date)).toLocaleString();
+  var dateStr = formatIstDateTime_(resolveAuthoritativeEventMs_(sale.date));
   var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
   var amountPaid = Math.max(0, Number(sale.amountPaid) || 0);
   var remainingBalance = Math.max(0, Number(sale.remainingBalance) || 0);
@@ -1994,7 +2093,7 @@ function recordPayment(ss, payment) {
   ) || normalizeShopKey_(payment.shopKey);
 
   paySheet.appendRow([
-    new Date(resolveAuthoritativeEventMs_(payment.date)).toLocaleString(),
+    formatIstDateTime_(resolveAuthoritativeEventMs_(payment.date)),
     sanitizeSheetCell_(payment.id || ('PAY-' + Date.now())),
     sanitizeSheetCell_(payment.shopName),
     amt,
@@ -2812,7 +2911,7 @@ function applyOpToSessionData_(snap, data) {
     if (!sale) throw new Error('Sale payload is required');
     var billId = String(sale.id || ('BILL-' + Date.now())).trim();
     var items = (sale.items && sale.items.length) ? sale.items : [];
-    var dateIso = new Date(resolveAuthoritativeEventMs_(sale.date)).toISOString();
+    var dateIso = formatIstDateTime_(resolveAuthoritativeEventMs_(sale.date));
     var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
     var amountPaid = Math.max(0, Number(sale.amountPaid) || 0);
     var remainingBalance = Math.max(0, Number(sale.remainingBalance) || 0);
@@ -2939,7 +3038,7 @@ function applyOpToSessionData_(snap, data) {
       pResolvedKey = normalizeShopKey_(snap.shops[pShopIdx].shopKey) || pResolvedKey;
     }
     snap.payments.push({
-      date: new Date(resolveAuthoritativeEventMs_(pay.date)).toISOString(),
+      date: formatIstDateTime_(resolveAuthoritativeEventMs_(pay.date)),
       id: pay.id || ('PAY-' + Date.now()),
       shopName: pay.shopName || '',
       amount: payAmt,

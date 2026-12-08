@@ -760,9 +760,9 @@ function openShopLedger(shopId) {
             <p class="text-xs text-slate-400 py-2 text-center">No bills recorded yet.</p>
           ` : `
             <div class="space-y-1.5 max-h-40 overflow-y-auto">
-              ${shopSales.slice().reverse().map(s => {
+              ${shopSales.slice().reverse().sort((a, b) => ((parseFlexibleDate(b.date) ? parseFlexibleDate(b.date).getTime() : 0) - (parseFlexibleDate(a.date) ? parseFlexibleDate(a.date).getTime() : 0))).map(s => {
                 const sDate = parseFlexibleDate(s.date);
-                const sDateStr = sDate ? escapeHtml(sDate.toLocaleDateString()) : escapeHtml(s.displayDate || s.date || '');
+                const sDateStr = sDate ? escapeHtml(formatDateTimeIST(sDate)) : escapeHtml(s.displayDate || s.date || '');
                 const subInfo = s.subtotal !== undefined
                   ? `Items: ₹${formatCurrency(s.subtotal)}${Number(s.previousBalance) > 0 ? ` + Prev Due: ₹${formatCurrency(s.previousBalance)}` : ''}`
                   : `${s.items ? s.items.length : 0} item(s)`;
@@ -792,9 +792,9 @@ function openShopLedger(shopId) {
             <p class="text-xs text-slate-400 py-2 text-center">No separate due payments collected yet.</p>
           ` : `
             <div class="space-y-1.5 max-h-36 overflow-y-auto">
-              ${shopPayments.slice().reverse().map(p => {
+              ${shopPayments.slice().reverse().sort((a, b) => ((parseFlexibleDate(b.date) ? parseFlexibleDate(b.date).getTime() : 0) - (parseFlexibleDate(a.date) ? parseFlexibleDate(a.date).getTime() : 0))).map(p => {
                 const pDate = parseFlexibleDate(p.date);
-                const pDateStr = pDate ? escapeHtml(pDate.toLocaleDateString()) : escapeHtml(p.date || '');
+                const pDateStr = pDate ? escapeHtml(formatDateTimeIST(pDate)) : escapeHtml(p.date || '');
                 return `
                   <div class="p-2.5 bg-emerald-50/50 rounded-lg border border-emerald-100 flex justify-between items-center text-xs">
                     <div>

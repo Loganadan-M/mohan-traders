@@ -1829,6 +1829,176 @@ async function testAsync(id, description, fn) {
     assert.ok(ov.includes('BILL-723101') || ctx.getDailyFreshBills().length === 2, 'Daily Fresh Bills displays both purchases on Mobile 2');
   });
 
+  testSync('UI-09', 'Formats logs strictly in IST (+05:30) across Code.gs, Sales Log & CSV and sorts Sales Log latest-on-top', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'ROYAL TEA', area: 'Tollgate', landmark: '', phone: '', previousBalance: 100, shopKey: 'ROYAL-TEA__TOLLGATE' }
+        ],
+        products: [
+          { id: 'PRD-1', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 },
+          { id: 'PRD-2', slNo: 2, name: '3ROSE', rate: 200, category: 'Tea', stock: 50 }
+        ],
+        dailyTaken: [],
+        sales: [
+          {
+            id: 'BILL-LOCAL-NEWEST',
+            date: '2026-12-08T17:56:30.000Z', // 08 Dec 2026, 11:26:30 pm IST
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            previousBalance: 0,
+            subtotal: 100,
+            totalAmount: 100,
+            amountPaid: 100,
+            remainingBalance: 0,
+            paymentMode: 'Cash',
+            items: [{ name: '200GM BOOST(B)', qty: 1, rate: 100 }]
+          }
+        ],
+        salesLog: [
+          {
+            date: '2026-05-10T06:00:00.000Z', // 10 May 2026, 11:30:00 am IST (oldest)
+            id: 'BILL-OLD-MAY',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '200GM BOOST(B)',
+            qty: 1,
+            remainingStock: 49,
+            total: 100,
+            netPayable: 100,
+            amountPaid: 100,
+            balance: 0,
+            cashType: 'Cash'
+          },
+          {
+            date: 'Wed Dec 09 2026 00:30:00 GMT+0530 (India Standard Time)',
+            id: 'BILL-MID-MULTI',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '200GM BOOST(B)',
+            qty: 1,
+            remainingStock: 48,
+            total: 100,
+            netPayable: 300,
+            amountPaid: 200,
+            balance: 100,
+            cashType: 'UPI'
+          },
+          {
+            date: 'Wed Dec 09 2026 00:30:00 GMT+0530 (India Standard Time)',
+            id: 'BILL-MID-MULTI',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '3ROSE',
+            qty: 1,
+            remainingStock: 49,
+            total: 200,
+            netPayable: 0,
+            amountPaid: 0,
+            balance: 0,
+            cashType: 'UPI'
+          },
+          {
+            date: '2026-12-08T19:00:00.000Z', // 09 Dec 2026, 12:30:00 am IST -> equals BILL-MID-MULTI, wait let's put earlier today
+            id: 'BILL-EARLY-TODAY',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '3ROSE',
+            qty: 1,
+            remainingStock: 47,
+            total: 200,
+            netPayable: 200,
+            amountPaid: 200,
+            balance: 0,
+            cashType: 'Cash'
+          }
+        ],
+        payments: [],
+        settings: { googleSheetUrl: '', serverTimeOffsetMs: 0 }
+      }
+    });
+
+    // 1) Pure IST formatting verification
+    assert.strictEqual(ctx.formatDateTimeIST('2026-12-08T17:56:30.000Z'), '08 Dec 2026, 11:26:30 pm');
+    assert.strictEqual(ctx.formatDateTimeIST('2026-12-08T19:00:00.000Z'), '09 Dec 2026, 12:30:00 am');
+    assert.strictEqual(ctx.formatDateTimeIST('Wed Dec 09 2026 00:30:00 GMT+0530 (India Standard Time)'), '09 Dec 2026, 12:30:00 am');
+    const roundTrip = ctx.parseFlexibleDate('08 Dec 2026, 11:26:30 pm');
+    assert.strictEqual(roundTrip.getTime(), Date.UTC(2026, 11, 8, 17, 56, 30), 'Named-month IST timestamp parses to exact UTC epoch');
+
+    // 2) Sales Log latest-on-top ordering + preserving multi-item order within bill
+    // BILL-EARLY-TODAY / BILL-MID-MULTI are 09 Dec 12:30 am IST (newer than 08 Dec 11:26 pm IST BILL-LOCAL-NEWEST), BILL-OLD-MAY is oldest
+    const rows = ctx.getConsolidatedSalesLogRows();
+    assert.strictEqual(rows.length, 5);
+    assert.strictEqual(rows[0].id, 'BILL-EARLY-TODAY', 'Latest timestamp row sorts to top of Sales Log');
+    assert.strictEqual(rows[1].id, 'BILL-MID-MULTI', 'Equal-timestamp bill retains multi-item grouping');
+    assert.strictEqual(rows[1].productName, '200GM BOOST(B)', 'Multi-item row 0 precedes item 1');
+    assert.strictEqual(rows[2].id, 'BILL-MID-MULTI');
+    assert.strictEqual(rows[2].productName, '3ROSE', 'Multi-item row 1 stays grouped under row 0');
+    assert.strictEqual(rows[3].id, 'BILL-LOCAL-NEWEST', '08 Dec 11:26 pm sorts below 09 Dec 12:30 am');
+    assert.strictEqual(rows[4].id, 'BILL-OLD-MAY', 'Oldest May record appears last at the bottom');
+
+    // 3) Rendered HTML uses IST strings and never leaks GMT+0530 or .000Z
+    const slHtml = ctx.renderSalesLogView();
+    assert.ok(!slHtml.includes('GMT+0530'), 'Sales Log UI strips verbose GMT+0530 strings');
+    assert.ok(!slHtml.includes('.000Z'), 'Sales Log UI never renders raw UTC ISO strings');
+    assert.ok(slHtml.includes('08 Dec 2026, 11:26:30 pm') && slHtml.includes('09 Dec 2026, 12:30:00 am'), 'Sales Log UI renders readable IST dates');
+    assert.ok(slHtml.indexOf('BILL-EARLY-TODAY') < slHtml.indexOf('BILL-LOCAL-NEWEST') && slHtml.indexOf('BILL-LOCAL-NEWEST') < slHtml.indexOf('BILL-OLD-MAY'));
+
+    // 4) Apps Script Code.gs normalizes Sheet Date objects & verbose GMT strings to IST on read & write
+    const { ctx: gas } = makeGasContext({
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '3ROSE', 200, 'Tea', 20]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '3ROSE', 200, 10, 0, 10, 0], ['TOTAL', '', '', 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'ROYAL TEA', 'TOLLGATE', '', 0, '', 'ROYAL-TEA__TOLLGATE']]),
+      'SALES LOG': createMockSheet('SALES LOG', [
+        ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable'],
+        [new Date('2026-12-08T17:56:30.000Z'), 'BILL-GAS-DT', 'ROYAL TEA', 'Tollgate', '3ROSE', 1, 10, 200, 200, 0, 'Cash', 'ROYAL-TEA__TOLLGATE', 200],
+        ['2026-12-01', 'BILL-DATEONLY', 'ROYAL TEA', 'Tollgate', '3ROSE', 1, 10, 200, 200, 0, 'Cash', 'ROYAL-TEA__TOLLGATE', 200]
+      ]),
+      'PAYMENTS LOG': createMockSheet('PAYMENTS LOG', [['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']])
+    });
+    const getAll = callGasGet(gas, { action: 'GET_ALL' });
+    assert.strictEqual(getAll.salesLog[0].date, '08 Dec 2026, 11:26:30 pm', 'Code.gs normalizes Date cells to IST');
+    assert.strictEqual(getAll.salesLog[1].date, '2026-12-01', 'Code.gs preserves legacy date-only YYYY-MM-DD');
+
+    // 5) Shared Session RECORD_SALE & RECORD_PAYMENT store IST timestamps
+    const sessFix = makeSharedSessionGasFixture();
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: { opId: 'op-ist-dg-1', clientId: 'DEV-IST', baseSeq: 0, action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 5 }
+    });
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: {
+        opId: 'op-ist-sale-1',
+        clientId: 'DEV-IST',
+        baseSeq: 1,
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-SESS-IST',
+          date: '2026-12-08T17:56:30.000Z',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          landmark: 'Temple Road',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          subtotal: 500,
+          totalAmount: 500,
+          amountPaid: 500,
+          remainingBalance: 0,
+          paymentMode: 'Cash',
+          items: [{ name: '3ROSE', qty: 1, rate: 500 }]
+        }
+      }
+    });
+    const delta = callGasGet(sessFix.gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    const sessRow = (delta.salesLog || []).find(r => r.id === 'BILL-SESS-IST');
+    assert.ok(sessRow && sessRow.date === '08 Dec 2026, 11:26:30 pm', 'Shared Session stores formatted IST timestamp');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);

@@ -11,7 +11,7 @@ function renderSettingsView() {
   const backendVer = Number(state.settings && state.settings.backendVersion) || 0;
   const needsScriptUpgrade = state.backendUnsupportedAction || (backendVer > 0 && backendVer < 8);
   const lastSyncStr = state.settings.lastSync
-    ? new Date(state.settings.lastSync).toLocaleString()
+    ? (formatDateTimeIST(state.settings.lastSync) || state.settings.lastSync)
     : 'Not synced yet';
 
   return `
@@ -57,7 +57,7 @@ function renderSettingsView() {
           </div>
           <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
             <span class="block text-[10px] font-semibold text-slate-400 uppercase">Last Sheet Commit</span>
-            <span class="font-bold text-slate-700 mt-0.5 block truncate">${state.settings && state.settings.lastSheetFlushAt ? escapeHtml(new Date(state.settings.lastSheetFlushAt).toLocaleTimeString()) : 'Not committed yet'}</span>
+            <span class="font-bold text-slate-700 mt-0.5 block truncate">${state.settings && state.settings.lastSheetFlushAt ? escapeHtml(formatTimeIST(state.settings.lastSheetFlushAt) || state.settings.lastSheetFlushAt) : 'Not committed yet'}</span>
           </div>
         </div>
 
@@ -222,11 +222,11 @@ function exportJSONBackup() {
 }
 
 function exportSalesCSV() {
-  const rows = getConsolidatedSalesLogRows().slice().reverse();
+  const rows = getConsolidatedSalesLogRows();
   let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type,Shop ID,Net Payable\n';
   rows.forEach(r => {
     csv += [
-      sanitizeCsvCell(r.date),
+      sanitizeCsvCell(formatDateTimeIST(r.date) || r.date),
       sanitizeCsvCell(r.id),
       sanitizeCsvCell(r.shopName),
       sanitizeCsvCell(r.area),
