@@ -10,9 +10,12 @@ const LEGACY_GOOGLE_SHEET_URLS = [
   'https://script.google.com/macros/s/AKfycbwnRVIw27pE6du9gkbwbjc2ViaCGcAEjnbpANbISAKYEcXEOzvfdVp1KwNsXXPUWkAG/exec',
   'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec',
   'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec',
-  'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec'
+  'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec',
+  'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec',
+  'https://script.google.com/macros/s/AKfycbwA9QIAQ5p5m0QucJr6OeF8tDeCOUhAeEhR09LPKUudEYImphUPvRv8gxiAAvOR2xQjcg/exec',
+  'https://script.google.com/macros/s/AKfycbxThW8GZr5_p6cNgxf6q-Y4Ca8H3amu0uvJ__ddhXt1i8AXgTLfe8yNeGKQeI8jETZgzw/exec'
 ];
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec';
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbzXUyBlBHNgQMGPe1zllcBG0WidCkFr9Eoe3Jl7mKUfx1U6rc7a2Wc-gqjFuXahl4175g/exec';
 
 const DEFAULT_SHOP_PHONE = '9092941154';
 const LEGACY_SHOP_PHONES = ['9677353982'];
@@ -25,6 +28,7 @@ const state = {
   homeBillsView: 'daily', // 'daily' (Fresh List) | 'recent' (All Recent Bills)
   posCategory: 'All',
   posSearchQuery: '',
+  posShopQuery: '',
   posPaymentMode: 'Cash', // 'Cash' | 'UPI' | 'Credit'
   dailyGoodsCategory: 'All',
   dailyGoodsQuery: '',
@@ -61,7 +65,13 @@ const state = {
     liveSheetId: null,
     liveSheetName: null,
     sheetSyncVersion: null,
-    backendVersion: null
+    backendVersion: null,
+    sharedSessionEnabled: false,
+    sharedSessionSeq: 0,
+    sharedSessionDirtyCount: 0,
+    lastSheetFlushAt: null,
+    lastSessionOpAt: null,
+    clientId: ''
   }
 };
 
@@ -312,22 +322,54 @@ function getSyncedNow() {
   return new Date(Date.now() + offset);
 }
 
+const IST_OFFSET_MS = 19800000; // Asia/Kolkata is fixed UTC+05:30 (no DST)
+const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IST_MONTH_INDEX = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+  apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
+  aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+};
+
 function parseFlexibleDate(dateVal) {
   if (!dateVal) return null;
   if (dateVal instanceof Date) return Number.isNaN(dateVal.getTime()) ? null : dateVal;
   const str = String(dateVal).trim();
   if (!str) return null;
 
+  // Named-month IST timestamps without timezone offset (e.g. "08 Dec 2026, 11:26:30 pm")
+  const namedMonthMatch = str.match(
+    /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s-]+(\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?)?$/i
+  );
+  if (namedMonthMatch) {
+    const mIdx = IST_MONTH_INDEX[namedMonthMatch[2].toLowerCase()];
+    if (mIdx !== undefined) {
+      const dNum = Number(namedMonthMatch[1]);
+      const yNum = Number(namedMonthMatch[3]);
+      let hh = Number(namedMonthMatch[4] || 0);
+      const mm = Number(namedMonthMatch[5] || 0);
+      const ss = Number(namedMonthMatch[6] || 0);
+      const mer = namedMonthMatch[7] ? namedMonthMatch[7].toLowerCase() : '';
+      if (mer === 'pm' && hh < 12) hh += 12;
+      else if (mer === 'am' && hh === 12) hh = 0;
+      const dtIst = new Date(Date.UTC(yNum, mIdx, dNum, hh, mm, ss) - IST_OFFSET_MS);
+      if (!Number.isNaN(dtIst.getTime())) return dtIst;
+    }
+  }
+
   const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s+(.+))?$/);
   if (slashMatch) {
     const p1 = Number(slashMatch[1]);
     const p2 = Number(slashMatch[2]);
     const yNum = Number(slashMatch[3]);
-    const timeStr = (slashMatch[4] || '').trim();
+    let timeStr = (slashMatch[4] || '').trim();
+    const hasExplicitIst = /\bIST$/i.test(timeStr);
+    if (hasExplicitIst) timeStr = timeStr.replace(/\s*IST$/i, '').trim();
 
     let dayFirst = IS_LOCALE_DAY_FIRST;
     if (p1 > 12) dayFirst = true;
     else if (p2 > 12) dayFirst = false;
+    else if (hasExplicitIst) dayFirst = true;
     else if (/\b(?:am|pm)$/i.test(timeStr) && timeStr === timeStr.toLowerCase()) dayFirst = true;
 
     const dNum = dayFirst ? p1 : p2;
@@ -346,6 +388,10 @@ function parseFlexibleDate(dateVal) {
         else if (mer === 'am' && hh === 12) hh = 0;
       }
     }
+    if (hasExplicitIst || (dayFirst && /\b(?:am|pm)$/i.test(timeStr) && timeStr === timeStr.toLowerCase())) {
+      const candidateIst = new Date(Date.UTC(yNum, mNum - 1, dNum, hh, mm, ss) - IST_OFFSET_MS);
+      if (!Number.isNaN(candidateIst.getTime())) return candidateIst;
+    }
     const candidate = new Date(yNum, mNum - 1, dNum, hh, mm, ss);
     if (!Number.isNaN(candidate.getTime())) return candidate;
   }
@@ -355,13 +401,75 @@ function parseFlexibleDate(dateVal) {
   return null;
 }
 
+function getISTParts(dateVal) {
+  const dt = parseFlexibleDate(dateVal);
+  if (!dt) return null;
+  const ist = new Date(dt.getTime() + IST_OFFSET_MS);
+  const year = ist.getUTCFullYear();
+  const monthIdx = ist.getUTCMonth();
+  const day = ist.getUTCDate();
+  const hours24 = ist.getUTCHours();
+  const mins = ist.getUTCMinutes();
+  const secs = ist.getUTCSeconds();
+  const pad2 = n => (n < 10 ? '0' + n : String(n));
+  const ampm = hours24 >= 12 ? 'pm' : 'am';
+  const hours12 = (hours24 % 12) || 12;
+  return {
+    year,
+    monthIdx,
+    monthName: IST_MONTH_NAMES[monthIdx],
+    day,
+    day2: pad2(day),
+    month2: pad2(monthIdx + 1),
+    hours12,
+    hours12Pad: pad2(hours12),
+    mins2: pad2(mins),
+    secs2: pad2(secs),
+    ampm
+  };
+}
+
+function getISTDateKey(dateVal) {
+  const p = getISTParts(dateVal);
+  return p ? `${p.year}-${p.month2}-${p.day2}` : '';
+}
+
+function formatDateIST(dateVal) {
+  if (!dateVal) return '';
+  const p = getISTParts(dateVal);
+  if (!p) return String(dateVal);
+  return `${p.day2} ${p.monthName} ${p.year}`;
+}
+
+function formatTimeIST(dateVal) {
+  if (!dateVal) return '';
+  const p = getISTParts(dateVal);
+  if (!p) return '';
+  return `${p.hours12Pad}:${p.mins2} ${p.ampm}`;
+}
+
+function formatShortDateTimeIST(dateVal) {
+  if (!dateVal) return '';
+  const str = typeof dateVal === 'string' ? dateVal.trim() : '';
+  if (str && /^\d{4}-\d{2}-\d{2}$/.test(str)) return formatDateIST(str);
+  const p = getISTParts(dateVal);
+  if (!p) return String(dateVal);
+  return `${p.day2} ${p.monthName}, ${p.hours12Pad}:${p.mins2} ${p.ampm}`;
+}
+
+function formatDateTimeIST(dateVal) {
+  if (!dateVal) return '';
+  const str = typeof dateVal === 'string' ? dateVal.trim() : '';
+  if (str && /^\d{4}-\d{2}-\d{2}$/.test(str)) return formatDateIST(str);
+  const p = getISTParts(dateVal);
+  if (!p) return String(dateVal);
+  return `${p.day2} ${p.monthName} ${p.year}, ${p.hours12Pad}:${p.mins2}:${p.secs2} ${p.ampm}`;
+}
+
 function isSameCalendarDay(dateA, dateB) {
-  const a = parseFlexibleDate(dateA);
-  const b = parseFlexibleDate(dateB);
-  if (!a || !b) return false;
-  return a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate();
+  const ka = getISTDateKey(dateA);
+  const kb = getISTDateKey(dateB);
+  return Boolean(ka && kb && ka === kb);
 }
 
 function normalizeAreaName(area) {
@@ -441,6 +549,50 @@ function getShopDuplicateNameSet(shops) {
     if (c > 1) dupSet.add(n);
   });
   return dupSet;
+}
+
+/**
+ * Format customer-facing location & branch hints without exposing raw technical shopKey tokens.
+ */
+function formatShopDisplayMeta(shop, dupNameSet) {
+  const area = normalizeAreaName((shop && shop.area) || 'Tollgate');
+  const landmark = String((shop && shop.landmark) || '').trim();
+  const keyMatch = String((shop && shop.shopKey) || '').match(/__(\d+)$/);
+  const isDup = dupNameSet && shop && shop.name && dupNameSet.has(normalizeProductName(shop.name));
+  const branchTag = (!landmark && keyMatch && isDup) ? `Branch #${keyMatch[1]}` : '';
+  const locParts = [area];
+  if (landmark) locParts.push(landmark);
+  else if (branchTag) locParts.push(branchTag);
+  const subParts = [];
+  if (landmark) subParts.push(landmark);
+  else if (branchTag) subParts.push(branchTag);
+  return {
+    area,
+    landmark,
+    branchTag,
+    locationLabel: locParts.join(' • '),
+    subLabel: subParts.join(' • '),
+    optionLabel: `${String((shop && shop.name) || '').trim()} (${locParts.join(' • ')})`
+  };
+}
+
+/**
+ * Normalize Indian mobile numbers for direct ₹0 wa.me chat links (returns '' when missing/invalid).
+ */
+function formatWhatsAppPhone(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return '91' + digits;
+  if (digits.length === 11 && digits.startsWith('0')) return '91' + digits.slice(1);
+  if (digits.length === 12 && digits.startsWith('91')) return digits;
+  if (digits.length >= 10 && digits.length <= 15) return digits;
+  return '';
+}
+
+function buildWhatsAppChatUrl(rawPhone, text) {
+  const waPhone = formatWhatsAppPhone(rawPhone);
+  const encoded = encodeURIComponent(String(text || ''));
+  return waPhone ? `https://wa.me/${waPhone}?text=${encoded}` : `https://api.whatsapp.com/send?text=${encoded}`;
 }
 
 function resolveMatchingShop(shopName, area, shopKey, landmark) {
@@ -529,6 +681,16 @@ function closeAllDialogsAndModals() {
   }
 }
 
+const UI_ICONS = {
+  pencil: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>',
+  eye: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+  message: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
+  printer: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect width="12" height="8" x="6" y="14"/></svg>',
+  share: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/></svg>',
+  info: '<svg class="w-4 h-4 shrink-0 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
+  alertCircle: '<svg class="w-4 h-4 shrink-0 text-rose-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>'
+};
+
 function showToast(msg, isError = false) {
   let toast = document.getElementById('toast-notification');
   if (!toast) {
@@ -540,8 +702,7 @@ function showToast(msg, isError = false) {
     document.body.appendChild(toast);
   }
   toast.className = `fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 ${isError ? 'bg-rose-950 border border-rose-700' : 'bg-slate-900'} text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 sm:max-w-sm`;
-  toast.innerHTML = `<i data-lucide="${isError ? 'alert-circle' : 'info'}" class="w-4 h-4 shrink-0 ${isError ? 'text-rose-400' : 'text-emerald-400'}"></i><span>${escapeHtml(msg)}</span>`;
-  if (window.lucide) window.lucide.createIcons();
+  toast.innerHTML = `${isError ? UI_ICONS.alertCircle : UI_ICONS.info}<span>${escapeHtml(msg)}</span>`;
   if (toastHideTimer) clearTimeout(toastHideTimer);
   toastHideTimer = setTimeout(() => {
     toast.classList.add('translate-y-10', 'opacity-0', 'pointer-events-none');

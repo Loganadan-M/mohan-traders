@@ -223,16 +223,18 @@ function extractCardVal(text, label) {
     assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][6], 285.75);
     passLog('E2E-04', 'POS taken-only filter & multi-item UPI bill with zero double deduction');
 
-    // E2E-05: 11-Col Sales Log UI + 12-Col Sheet Migration
+    // E2E-05: 12-Col Sales Log UI + 13-Col Sheet Migration (separate Total vs Net Payable)
     await cdp.eval(`document.querySelector('[data-nav-tab="sales-log"]').click()`);
     const slHeaders = await cdp.eval(`Array.from(document.querySelectorAll('#sales-log-table thead th')).map(th => th.innerText.trim())`);
-    assert.strictEqual(slHeaders.length, 11);
+    assert.strictEqual(slHeaders.length, 12);
+    assert.ok(slHeaders.includes('Total (₹)') && slHeaders.includes('Net Payable (₹)'));
     const slSheet = sheetsMap['SALES LOG']._rows;
-    assert.strictEqual(slSheet[0].length, 12);
+    assert.strictEqual(slSheet[0].length, 13);
+    assert.strictEqual(slSheet[0][12], 'Net Payable');
     assert.strictEqual(slSheet.length, 4);
     assert.strictEqual(slSheet[2][6], 3);
     assert.strictEqual(slSheet[3][6], 8);
-    passLog('E2E-05', '11-col Sales Log UI + 12-col Sheet migration');
+    passLog('E2E-05', '12-col Sales Log UI + 13-col Sheet migration (separate Net Payable)');
 
     // E2E-06: Return Unsold Item + Clear & Make Fresh Cancel/Confirm + Save & Sync
     await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
@@ -538,7 +540,9 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`state.dailyTaken.find(d => d.productName === '200GM BOOST(B)').taken`), 9);
     const payCountAfter = await cdp.eval(`state.payments.filter(p => p.shopName === 'ANNAPOORNA TEA').length`);
     assert.strictEqual(payCountAfter, payCountBefore - 1, 'R2-01: Deleted PAYMENTS LOG row pruned in browser UI after sync');
-    assert.strictEqual(extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES'), '₹432.50');
+    assert.strictEqual(extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES'), '₹0.00', 'Manual old balance edit does not inflate today-only Dashboard dues');
+    await cdp.eval(`switchTab('shops')`);
+    assert.ok((await cdp.eval(`document.getElementById('main-content').innerText`)).includes('₹432.50'), 'Shops directory reflects manual Sheet ledger balance ₹432.50');
 
     await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
     await cdp.eval(`document.querySelector('button[onclick="openClearDailyGoodsDialog()"]').click()`);
@@ -688,6 +692,385 @@ function extractCardVal(text, label) {
     await cdp.pressKey('Escape', 'Escape', 27);
     assert.strictEqual(await cdp.eval(`document.getElementById('modal-container').innerHTML`), '');
     passLog('E2E-15', 'Escape key & ARIA role="dialog" verified across modal and native dialog');
+
+    // E2E-18: Real-Time Cross-Device Shared Session (Zero Instant Sheet Writes -> Live Mobile Sync -> Batch Sheet Flush)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.eval(`switchTab('settings')`);
+    await cdp.eval(`document.getElementById('toggle-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.settings.sharedSessionEnabled`), true);
+
+    const sheetRowsBeforeShared = sheetsMap['SALES LOG']._rows.length;
+    const sheetStockBeforeShared = sheetsMap['PRODUCT RATE']._rows[1][4];
+    const sheetShopBalBeforeShared = sheetsMap['SHOPS']._rows[2][4];
+
+    // Add 3 BOOST in Daily Goods & Bill ANNAPOORNA TEA while Shared Session is ON -> Sheet rows MUST remain untouched!
+    await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
+    await cdp.eval(`(() => {
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      document.getElementById('wh-take-qty-' + boost.id).value = '3';
+      document.querySelector('button[onclick="addProductToDailyGoods(\\'' + boost.id + '\\')"]').click();
+    })()`);
+    await waitOnline();
+
+    await cdp.eval(`document.querySelector('[data-nav-tab="pos"]').click()`);
+    await cdp.eval(`(() => {
+      onSelectPOSShop('SHP-002');
+      const boost = state.products.find(p => p.name === '200GM BOOST(B)');
+      addToCart(boost.id);
+      updateCartQty(boost.id, 2); // 2 * 175 = 350 (plus prevBalance from earlier step)
+      document.getElementById('pos-amount-paid').value = '100';
+      completeSale('save');
+    })()`);
+    await waitOnline();
+
+    // Verify Google Sheets were NOT written instantaneously during Shared Session work!
+    assert.strictEqual(sheetsMap['SALES LOG']._rows.length, sheetRowsBeforeShared, 'Shared Session eliminated instant SALES LOG write');
+    assert.strictEqual(sheetsMap['PRODUCT RATE']._rows[1][4], sheetStockBeforeShared, 'Shared Session eliminated instant warehouse write');
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], sheetShopBalBeforeShared, 'Shared Session eliminated instant SHOPS balance write');
+    assert.ok((await cdp.eval(`state.settings.sharedSessionDirtyCount`)) >= 2, 'Shared session tracks uncommitted ops cleanly');
+    const expectedSharedShopBal = await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`);
+    const latestSharedBillId = await cdp.eval(`state.sales[state.sales.length - 1].id`);
+
+    // Switch to a brand-new 360px Mobile device joining Shared Session -> receives uncommitted bill & dues immediately!
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await cdp.eval(`localStorage.setItem('mohan_traders_store_v1', JSON.stringify({ settings: { googleSheetUrl: ${JSON.stringify(gasUrl)}, sharedSessionEnabled: true } }))`);
+    await cdp.send('Page.reload');
+    await waitStateReady();
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), expectedSharedShopBal, 'Mobile sees Laptop Shared Session due immediately without Sheet write');
+    assert.ok(await cdp.eval(`state.salesLog.some(r => r.id === ${JSON.stringify(latestSharedBillId)})`), 'Mobile receives real-time uncommitted bill via Shared Session');
+
+    // Verify 360px Mobile Receipt + HD Print-Sheet Canvas PDF Generation (₹, zero Rs.) + Non-Downloading WhatsApp Share!
+    await cdp.eval(`viewReceipt(${JSON.stringify(latestSharedBillId)})`);
+    const mobileReceiptOverflow = await cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth + 2`);
+    assert.strictEqual(mobileReceiptOverflow, true, 'Receipt modal + PDF/WhatsApp buttons fit 360px cleanly');
+    const pdfCheck = await cdp.eval(`(() => {
+      const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === ${JSON.stringify(latestSharedBillId)});
+      const pdf = createReceiptPdfFile(sale);
+      const text = new TextDecoder('latin1').decode(pdf.bytes);
+      const sxMatch = text.match(/startxref\\n(\\d+)\\n%%EOF$/);
+      const xrefOffset = sxMatch ? Number(sxMatch[1]) : -1;
+      const xrefValid = xrefOffset > 0 && text.slice(xrefOffset, xrefOffset + 4) === 'xref';
+      let downloadCount = 0;
+      let sharedFileType = '';
+      let sharedFileName = '';
+      let openedUrl = '';
+      const origCreateObj = URL.createObjectURL;
+      const origOpen = window.open;
+      URL.createObjectURL = () => { downloadCount++; return 'blob:test'; };
+      window.open = (u) => { openedUrl = u || ''; };
+      navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
+      navigator.share = async (d) => { sharedFileType = d.files[0].type; sharedFileName = d.files[0].name; };
+      shareViaWhatsApp(sale.id);
+      const dlAfterShare = downloadCount;
+      // Now simulate desktop without Web Share API -> MUST still NOT auto-download PDF!
+      navigator.canShare = () => false;
+      shareViaWhatsApp(sale.id);
+      const dlAfterDesktopWa = downloadCount;
+      // Explicit downloadReceiptPdf DOES download!
+      downloadReceiptPdf(sale.id);
+      const dlAfterExplicit = downloadCount;
+      URL.createObjectURL = origCreateObj;
+      window.open = origOpen;
+      return {
+        startsWithPdf: text.startsWith('%PDF-1.4'),
+        endsWithEof: text.endsWith('%%EOF'),
+        xrefValid,
+        hasCanvasJpeg: text.includes('/Subtype /Image') && text.includes('/Filter /DCTDecode'),
+        hasRsPlaceholder: text.includes('Rs.'),
+        hasBillId: text.includes(sale.id),
+        hasShop: text.includes('ANNAPOORNA TEA'),
+        sharedFileType,
+        sharedFileName,
+        openedUrl,
+        dlAfterShare,
+        dlAfterDesktopWa,
+        dlAfterExplicit
+      };
+    })()`);
+    assert.strictEqual(pdfCheck.startsWithPdf, true, 'Generated real %PDF-1.4 file in browser');
+    assert.strictEqual(pdfCheck.endsWithEof, true);
+    assert.strictEqual(pdfCheck.xrefValid, true, 'Byte-exact xref offset holds cleanly with binary JPEG XObject');
+    assert.strictEqual(pdfCheck.hasCanvasJpeg, true, 'Browser PDF embeds high-DPI print-sheet Canvas JPEG matching #printable-receipt');
+    assert.strictEqual(pdfCheck.hasRsPlaceholder, false, 'PDF uses crisp ₹ symbols and zero "Rs." placeholders');
+    assert.strictEqual(pdfCheck.hasBillId, true);
+    assert.strictEqual(pdfCheck.hasShop, true);
+    assert.strictEqual(pdfCheck.sharedFileType, 'application/pdf');
+    assert.ok(pdfCheck.sharedFileName.endsWith('.pdf'));
+    assert.strictEqual(pdfCheck.dlAfterShare, 0, 'WhatsApp Web Share does NOT trigger local PDF download');
+    assert.strictEqual(pdfCheck.dlAfterDesktopWa, 0, 'Desktop WA fallback opens WhatsApp WITHOUT auto-downloading PDF');
+    assert.ok(/(?:wa\.me\/|whatsapp\.com\/send)/.test(pdfCheck.openedUrl) && !decodeURIComponent(pdfCheck.openedUrl).includes('Rs.'), 'Desktop WA link uses ₹ summary');
+    assert.strictEqual(pdfCheck.dlAfterExplicit, 1, 'Explicit PDF Bill button downloads cleanly');
+    await cdp.eval(`closeModal()`);
+    passLog('E2E-18/19', 'Real-Time Shared Session cross-device sync (0 instant Sheet writes) + Print-matched %PDF-1.4 & WhatsApp File Share');
+
+    // E2E-20: Atomic Batch Flush to Google Sheet + Disabling Shared Session cleanly restores Direct Mode
+    await cdp.eval(`switchTab('settings')`);
+    await cdp.eval(`document.getElementById('flush-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 300));
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`state.settings.sharedSessionDirtyCount`), 0);
+    assert.strictEqual(sheetsMap['SHOPS']._rows[2][4], expectedSharedShopBal, 'FLUSH_SESSION_TO_SHEET persisted shop balance to Google Sheet');
+    assert.ok(sheetsMap['SALES LOG']._rows.some(r => r[1] === latestSharedBillId), 'FLUSH_SESSION_TO_SHEET wrote bill row to SALES LOG');
+    await cdp.eval(`document.getElementById('toggle-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    assert.strictEqual(await cdp.eval(`state.settings.sharedSessionEnabled`), false);
+    passLog('E2E-20', 'Atomic Session Flush to Google Sheets + Clean Return to Direct Mode');
+
+    // E2E-21: Familiar Shops Table, Hidden Shop IDs, Instant In-Place Filtering & Inline Cart Reflection
+    await cdp.eval(`state.activeRoute = 'All'; switchTab('shops');`);
+    await new Promise(r => setTimeout(r, 150));
+    const shopsMobileCheck = await cdp.eval(`(() => {
+      const text = document.getElementById('main-content').innerText;
+      const thead = document.querySelector('#shops-directory-table thead');
+      const inputEl = document.getElementById('shops-search-input');
+      inputEl.focus();
+      filterShopsDirectory('SIVA');
+      const sameInput = document.getElementById('shops-search-input') === inputEl;
+      const tbodyRows = document.querySelectorAll('#shops-table-body tr').length;
+      filterShopsDirectory('');
+      return {
+        hasRawKey: text.includes('SIVA-TEA__'),
+        theadDisplay: thead ? getComputedStyle(thead).display : 'missing',
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 2,
+        sameInput,
+        filteredCount: tbodyRows
+      };
+    })()`);
+    assert.strictEqual(shopsMobileCheck.hasRawKey, false, 'Shops Directory hides raw SIVA-TEA__ key');
+    assert.strictEqual(shopsMobileCheck.theadDisplay, 'table-header-group', 'Shops Directory preserves familiar compact table layout on mobile');
+    assert.strictEqual(shopsMobileCheck.overflow, false, 'Shops directory has zero page horizontal overflow at 360px');
+    assert.strictEqual(shopsMobileCheck.sameInput, true, 'Typing in Shops search updates rows in-place without recreating search input');
+    assert.ok(shopsMobileCheck.filteredCount >= 1 && shopsMobileCheck.filteredCount <= 10, 'Shops in-place filter narrows matching rows');
+
+    await cdp.eval(`openDueRemindersModal()`);
+    await new Promise(r => setTimeout(r, 120));
+    const remCheck = await cdp.eval(`(() => {
+      const m = document.getElementById('modal-container').innerText;
+      return { hasHeader: m.includes('Free WhatsApp Due Reminders'), hasRawKey: m.includes('SIVA-TEA__') };
+    })()`);
+    assert.strictEqual(remCheck.hasHeader, true, 'Due Reminders modal renders');
+    assert.strictEqual(remCheck.hasRawKey, false, 'Due Reminders modal hides raw SIVA-TEA__ key');
+    await cdp.eval(`closeModal()`);
+
+    await cdp.eval(`switchTab('daily-goods')`);
+    await cdp.eval(`(() => {
+      const p = state.products.find(x => Number(x.stock) >= 5);
+      if (p) {
+        const inp = document.getElementById('wh-take-qty-' + p.id);
+        const btn = document.querySelector('button[onclick="addProductToDailyGoods(\\'' + p.id + '\\')"]');
+        if (inp && btn) { inp.value = '5'; btn.click(); }
+      }
+    })()`);
+    await new Promise(r => setTimeout(r, 150));
+
+    await cdp.eval(`switchTab('pos')`);
+    await new Promise(r => setTimeout(r, 150));
+    const posUiCheck = await cdp.eval(`(() => {
+      const samShop = state.shops.find(s => s.name === 'SIVA TEA' && s.area === 'Samayapuram') || state.shops.find(s => s.name === 'SIVA TEA');
+      if (samShop) onSelectPOSShop(samShop.id);
+      const shopSearchBefore = document.getElementById('pos-shop-search');
+      const shopSelectBefore = document.getElementById('pos-shop-select');
+      const buyable = getBuyableDailyProducts().find(p => p.remainingBeforeCart >= 3) || getBuyableDailyProducts()[0];
+      if (buyable) {
+        addToCart(buyable.id);
+        const qtyInput = document.querySelector('#pos-checkout-card input[type="number"][inputmode="numeric"]');
+        if (qtyInput) {
+          qtyInput.value = '3';
+          qtyInput.dispatchEvent(new Event('change'));
+        }
+      }
+      const cartPreservedShopNode = document.getElementById('pos-shop-select') === shopSelectBefore;
+      const q = (samShop && samShop.landmark) ? samShop.landmark : 'SIVA TEA';
+      filterPOSShops(q);
+      const filterPreservedInputNode = document.getElementById('pos-shop-search') === shopSearchBefore;
+      const posText = document.getElementById('main-content').innerText;
+      const sel = document.getElementById('pos-shop-select');
+      const optTexts = sel ? Array.from(sel.options).map(o => o.text) : [];
+      return {
+        hasRawKey: posText.includes('SIVA-TEA__'),
+        anyOptHasRawKey: optTexts.some(t => t.includes('SIVA-TEA__')),
+        hasSamOption: samShop ? optTexts.some(t => t.includes(samShop.name) && (!samShop.landmark || t.includes(samShop.landmark))) : true,
+        hasMobileBar: !!document.getElementById('pos-mobile-bar'),
+        cartQty: state.cart[0] ? state.cart[0].qty : 0,
+        cartPreservedShopNode,
+        filterPreservedInputNode
+      };
+    })()`);
+    assert.strictEqual(posUiCheck.hasRawKey, false, 'POS view hides raw SIVA-TEA__ key');
+    assert.strictEqual(posUiCheck.anyOptHasRawKey, false, 'POS shop dropdown options hide raw SIVA-TEA__ key');
+    assert.strictEqual(posUiCheck.hasSamOption, true, 'POS quick shop filter locates SIVA TEA branch');
+    assert.strictEqual(posUiCheck.hasMobileBar, false, 'Familiar POS layout avoids unplanned floating bottom bar');
+    assert.strictEqual(posUiCheck.cartQty, 3, 'Inline numeric cart quantity input updates cart accurately');
+    assert.strictEqual(posUiCheck.cartPreservedShopNode, true, 'Cart qty updates in-place without rebuilding shop selector');
+    assert.strictEqual(posUiCheck.filterPreservedInputNode, true, 'POS shop filter updates dropdown in-place without resetting input');
+    passLog('E2E-21', 'Familiar Shops Table + Hidden Shop IDs + Instant In-Place Filtering & Cart Updates');
+
+    // E2E-22: Two same-day purchases on one shop with previous due never over-count Dashboard TODAY'S SALES or Sales Log Total
+    await cdp.eval(`(() => {
+      state.activeRoute = 'All';
+      const boost = state.products.find(x => x.name === '200GM BOOST(B)');
+      if (boost) {
+        addProductToDailyGoods(boost.id, 10);
+      }
+    })()`);
+    await waitOnline();
+    // Set SHP-002 starting balance to 100 in both local state and mock SHOPS sheet for exact deterministic accounting check
+    sheetsMap['SHOPS']._rows[2][4] = 100;
+    const e22Info = await cdp.eval(`(() => {
+      const shop = state.shops.find(x => x.id === 'SHP-002');
+      if (shop) shop.previousBalance = 100;
+      const boost = state.products.find(x => x.name === '200GM BOOST(B)');
+      const rate = boost ? Number(boost.rate) : 100;
+      const prevSalesBefore = getMergedBills().filter(s => isSameCalendarDay(s.date, getSyncedNow())).reduce((a, s) => a + getBillProductSales(s), 0);
+      switchTab('pos');
+      onSelectPOSShop('SHP-002');
+      clearCart();
+      addToCart(boost.id);
+      updateCartQty(boost.id, 2); // Bill 1 products = 2 * rate, net = 2*rate + 100
+      document.getElementById('pos-amount-paid').value = '150';
+      completeSale('save');
+      return { rate, prevSalesBefore };
+    })()`);
+    await waitOnline();
+    await cdp.eval(`(() => {
+      const boost = state.products.find(x => x.name === '200GM BOOST(B)');
+      clearCart();
+      addToCart(boost.id);
+      updateCartQty(boost.id, 3); // Bill 2 products = 3 * rate, net = 3*rate + rem1
+      document.getElementById('pos-amount-paid').value = '200';
+      completeSale('save');
+      switchTab('overview');
+    })()`);
+    await waitOnline();
+    const afterTwoBills = await cdp.eval(`(() => {
+      const ov = document.getElementById('main-content').innerText;
+      const bills = getMergedBills().filter(s => isSameCalendarDay(s.date, getSyncedNow()));
+      const prodSum = bills.reduce((a, s) => a + getBillProductSales(s), 0);
+      const bHeaders = Array.from(document.querySelectorAll('#home-bills-table thead th')).map(th => th.innerText.trim());
+      return { ov, prodSum, bHeaders };
+    })()`);
+    const expectedAddedSales = roundMoneyDiff(e22Info.rate * 5);
+    const expectedNet1 = roundMoneyDiff(e22Info.rate * 2 + 100);
+    const expectedNet2 = roundMoneyDiff(e22Info.rate * 3 + Math.max(0, expectedNet1 - 150));
+    assert.strictEqual(roundMoneyDiff(afterTwoBills.prodSum - e22Info.prevSalesBefore), expectedAddedSales, 'Two same-day purchases add pure product total without carried-due over-counting');
+    assert.ok(afterTwoBills.bHeaders.includes('Total (₹)') && afterTwoBills.bHeaders.includes('Net Payable (₹)'), 'Home Bills displays separate Total vs Net Payable columns');
+    await cdp.eval(`switchTab('sales-log')`);
+    const slE22Text = await cdp.eval(`document.getElementById('main-content').innerText`);
+    const fmt = v => v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    assert.ok(slE22Text.includes(fmt(expectedNet1)) && slE22Text.includes(fmt(expectedNet2)), 'Sales Log preserves per-bill Net Payable alongside pure product Total');
+    assert.strictEqual(sheetsMap['SALES LOG']._rows[sheetsMap['SALES LOG']._rows.length - 1][12], expectedNet2, 'Sheet Col M stores exact Bill 2 Net Payable');
+    assert.strictEqual(sheetsMap['SALES LOG']._rows[sheetsMap['SALES LOG']._rows.length - 1][7], roundMoneyDiff(e22Info.rate * 3), 'Sheet Col H Total stores only pure Bill 2 product amount');
+    passLog('E2E-22', 'Zero multi-bill previous-due over-counting + separate Net Payable columns verified in Chromium');
+
+    // E2E-23: Dashboard Total Customer Dues excludes untouched historical balances (e.g. ₹1,094.05) and reflects today's unpaid due only
+    await cdp.eval(`(() => {
+      const sh1 = state.shops.find(s => s.id === 'SHP-001');
+      if (sh1) sh1.previousBalance = 1094.05;
+      switchTab('overview');
+    })()`);
+    const e23DashDue = extractCardVal(await cdp.eval(`document.getElementById('main-content').innerText`), 'TOTAL CUSTOMER DUES');
+    assert.ok(!e23DashDue.includes('1,094.05'), 'Dashboard Total Customer Dues ignores untouched historical balance ₹1,094.05');
+    await cdp.eval(`switchTab('shops')`);
+    const e23ShopsText = await cdp.eval(`document.getElementById('main-content').innerText`);
+    assert.ok(e23ShopsText.includes('1,094.05'), 'Shops Directory still reports full historical ledger balance');
+    passLog('E2E-23', 'Dashboard Total Customer Dues shows today outstanding amount only (excludes old balances)');
+
+    // E2E-24: Cross-Device Sync: Phone 1 Direct purchase + skewed Sheet date immediately reflects on Phone 2 Dashboard (Direct & Shared)
+    const preE24Sales = await cdp.eval(`getMergedBills().filter(s => isDashboardTodayDate(s.date, getSyncedNow())).reduce((a, s) => a + getBillProductSales(s), 0)`);
+    // Enable Shared Session on Phone 2 at seq=N, while Phone 1 writes a Direct bill + skewed clock bill straight to Sheet!
+    await cdp.eval(`switchTab('settings')`);
+    await cdp.eval(`document.getElementById('toggle-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+
+    const p1Res = await fetch(gasUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-CROSS-P1',
+          date: new Date(Date.now() + 13 * 3600 * 1000).toISOString(),
+          shopName: 'ANNAPOORNA TEA',
+          area: 'Samayapuram',
+          shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+          previousBalance: 0,
+          subtotal: 300,
+          totalAmount: 300,
+          amountPaid: 100,
+          remainingBalance: 200,
+          paymentMode: 'Cash',
+          items: [{ name: '200GM BOOST(B)', qty: 3, rate: 100 }]
+        }
+      })
+    }).then(r => r.json());
+    assert.strictEqual(p1Res.status, 'success');
+
+    // Phone 2 switches to Dashboard & syncs while in Shared Session mode -> MUST pick up Phone 1's Direct purchase!
+    await cdp.eval(`switchTab('overview'); autoSyncFromSheet(true);`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    const postE24Sales = await cdp.eval(`getMergedBills().filter(s => isDashboardTodayDate(s.date, getSyncedNow())).reduce((a, s) => a + getBillProductSales(s), 0)`);
+    assert.strictEqual(roundMoneyDiff(postE24Sales - preE24Sales), 300, 'Phone 2 Dashboard in Shared mode reflects Phone 1 Direct purchase');
+    await cdp.eval(`switchTab('settings'); document.getElementById('toggle-shared-session-btn').click();`);
+    await new Promise(r => setTimeout(r, 200));
+    passLog('E2E-24', 'Cross-device Dashboard sync works cleanly across clock skew & Direct <-> Shared modes');
+
+    // E2E-25: Sales Log shows latest sale on top and formats all timestamps strictly in IST (+05:30)
+    await cdp.eval(`(() => {
+      state.salesLog.unshift({
+        date: '2025-05-10T06:00:00.000Z',
+        id: 'BILL-OLD-MAY-E25',
+        shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+        shopName: 'ANNAPOORNA TEA',
+        area: 'Samayapuram',
+        productName: '200GM BOOST(B)',
+        qty: 1,
+        remainingStock: 10,
+        total: 100,
+        netPayable: 100,
+        amountPaid: 100,
+        balance: 0,
+        cashType: 'Cash'
+      });
+      state.salesLog.push({
+        date: '2099-01-01T17:56:30.000Z',
+        id: 'BILL-NEWEST-E25',
+        shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+        shopName: 'ANNAPOORNA TEA',
+        area: 'Samayapuram',
+        productName: '200GM BOOST(B)',
+        qty: 1,
+        remainingStock: 9,
+        total: 100,
+        netPayable: 100,
+        amountPaid: 100,
+        balance: 0,
+        cashType: 'Cash'
+      });
+      switchTab('sales-log');
+    })()`);
+    const e25Dom = await cdp.eval(`(() => {
+      const trs = Array.from(document.querySelectorAll('#sales-log-table tbody tr'));
+      return trs.map(tr => ({
+        date: (tr.cells[0] ? tr.cells[0].innerText.trim() : ''),
+        id: (tr.cells[1] ? tr.cells[1].innerText.trim() : '')
+      }));
+    })()`);
+    assert.ok(e25Dom.length >= 2, 'Sales Log has rendered rows');
+    assert.strictEqual(e25Dom[0].id, 'BILL-NEWEST-E25', 'Latest sale appears on the very first row of Sales Log');
+    assert.strictEqual(e25Dom[0].date, '01 Jan 2099, 11:26:30 pm', 'Latest sale renders exact IST time (+05:30)');
+    assert.strictEqual(e25Dom[e25Dom.length - 1].id, 'BILL-OLD-MAY-E25', 'Oldest May 2025 row sits at the bottom of Sales Log');
+    assert.strictEqual(e25Dom[e25Dom.length - 1].date, '10 May 2025, 11:30:00 am', 'Old row also converts from UTC to IST');
+    e25Dom.forEach(r => {
+      assert.ok(!r.date.includes('GMT') && !r.date.includes('.000Z'), 'No raw GMT/UTC string exposed in Sales Log: ' + r.date);
+    });
+    passLog('E2E-25', 'Sales Log renders latest purchase on top with IST (+05:30) formatting in Chromium');
+
+    function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));
     assert.strictEqual(cdp.consoleErrors.length, 0, 'Zero browser console errors: ' + cdp.consoleErrors.join('; '));

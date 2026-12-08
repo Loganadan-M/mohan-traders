@@ -7,7 +7,9 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const FRONTEND_FILES = [
   'seedData.js',
   path.join('src', 'core.js'),
+  path.join('src', 'pdf.js'),
   path.join('src', 'sync.js'),
+  path.join('src', 'session.js'),
   path.join('src', 'overview.js'),
   path.join('src', 'inventory.js'),
   path.join('src', 'pos.js'),
@@ -105,7 +107,9 @@ function makeGasContext(sheetsMap) {
           getProperty(k) {
             return Object.prototype.hasOwnProperty.call(scriptProps, k) ? scriptProps[k] : null;
           },
-          setProperty(k, v) { scriptProps[k] = String(v); }
+          setProperty(k, v) { scriptProps[k] = String(v); },
+          deleteProperty(k) { delete scriptProps[k]; },
+          getKeys() { return Object.keys(scriptProps); }
         };
       }
     },
@@ -115,8 +119,21 @@ function makeGasContext(sheetsMap) {
           get(k) {
             return Object.prototype.hasOwnProperty.call(scriptCache, k) ? scriptCache[k] : null;
           },
+          getAll(keys) {
+            const out = {};
+            (keys || []).forEach(k => {
+              if (Object.prototype.hasOwnProperty.call(scriptCache, k)) out[k] = scriptCache[k];
+            });
+            return out;
+          },
           put(k, v) { scriptCache[k] = String(v); },
-          remove(k) { delete scriptCache[k]; }
+          putAll(map) {
+            Object.keys(map || {}).forEach(k => { scriptCache[k] = String(map[k]); });
+          },
+          remove(k) { delete scriptCache[k]; },
+          removeAll(keys) {
+            (keys || []).forEach(k => { delete scriptCache[k]; });
+          }
         };
       }
     },
@@ -293,11 +310,27 @@ function makeAppContext(options = {}) {
       removeItem(k) { delete localStore[k]; }
     },
     Blob: class MockBlob {
-      constructor(parts) {
+      constructor(parts, opts) {
         lastBlobParts = parts;
         this.parts = parts;
+        this.type = opts && opts.type ? opts.type : '';
+        this.size = parts.reduce((acc, p) => acc + (p && p.byteLength !== undefined ? p.byteLength : String(p || '').length), 0);
       }
     },
+    File: class MockFile {
+      constructor(parts, name, opts) {
+        lastBlobParts = parts;
+        this.parts = parts;
+        this.name = name;
+        this.type = opts && opts.type ? opts.type : '';
+        this.size = parts.reduce((acc, p) => acc + (p && p.byteLength !== undefined ? p.byteLength : String(p || '').length), 0);
+      }
+    },
+    TextEncoder,
+    TextDecoder,
+    URLSearchParams,
+    structuredClone: typeof structuredClone === 'function' ? structuredClone : undefined,
+    AbortSignal: typeof AbortSignal !== 'undefined' ? AbortSignal : undefined,
     URL: { createObjectURL() { return 'blob:qa-test'; } },
     HTMLDialogElement: { prototype: { closedBy: 'any' } },
     AbortController: global.AbortController,

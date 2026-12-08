@@ -14,6 +14,12 @@ function inferProductRateByName(productName, fallbackQty, fallbackLineTotal) {
   return q > 0 ? roundMoney((Number(fallbackLineTotal) || 0) / q) : 0;
 }
 
+function getBillProductSales(sale) {
+  if (!sale) return 0;
+  if (sale.subtotal !== undefined && sale.subtotal !== null) return roundMoney(sale.subtotal);
+  return roundMoney(sale.totalAmount);
+}
+
 function getMergedBills(options = {}) {
   const localSales = Array.isArray(state.sales) ? state.sales : [];
   const salesLogRows = Array.isArray(state.salesLog) ? state.salesLog : [];
@@ -37,6 +43,8 @@ function getMergedBills(options = {}) {
     const rowDateStr = String(row.date || '').trim();
     const rowPaid = roundMoney(row.amountPaid);
     const rowBal = roundMoney(row.balance);
+    const hasRowNet = row.netPayable !== '' && row.netPayable !== undefined && row.netPayable !== null;
+    const rowNet = hasRowNet ? roundMoney(row.netPayable) : null;
 
     const canAppendToActive = Boolean(
       activeGroup &&
@@ -53,6 +61,14 @@ function getMergedBills(options = {}) {
       activeGroup.rows.push(row);
       if (!activeGroup.shopKey && rowShopKey) activeGroup.shopKey = rowShopKey;
       activeGroup.totalAmount = roundMoney(activeGroup.totalAmount + (Number(row.total) || 0));
+      if (rowNet !== null) {
+        if (!activeGroup._hasExplicitNetPayable || (rowNet > 0 && activeGroup.netPayableAmount === 0)) {
+          activeGroup.netPayableAmount = rowNet;
+        }
+        activeGroup._hasExplicitNetPayable = true;
+      } else if (!activeGroup._hasExplicitNetPayable) {
+        activeGroup.netPayableAmount = activeGroup.totalAmount;
+      }
       activeGroup.amountPaid = roundMoney(activeGroup.amountPaid + rowPaid);
       if (rowPaid > 0) activeGroup._hasPaidRow = true;
       if (rowBal > 0) {
@@ -71,6 +87,8 @@ function getMergedBills(options = {}) {
       area: row.area ? normalizeAreaName(row.area) : 'Tollgate',
       cashType: row.cashType || 'Cash',
       totalAmount: roundMoney(row.total),
+      netPayableAmount: rowNet !== null ? rowNet : roundMoney(row.total),
+      _hasExplicitNetPayable: rowNet !== null,
       amountPaid: rowPaid,
       remainingBalance: Math.max(0, rowBal),
       _hasPaidRow: rowPaid > 0,
@@ -95,8 +113,10 @@ function getMergedBills(options = {}) {
       const isPending = pendingSaleIds.has(g.id);
       const gKey = normalizeShopKey(g.shopKey);
       const lKey = normalizeShopKey(localMatch.shopKey);
+      const expectedTotalAmt = g._hasExplicitNetPayable ? g.netPayableAmount : g.totalAmount;
       const sheetDiffers =
-        Math.abs(g.totalAmount - (Number(localMatch.totalAmount) || 0)) > 0.01 ||
+        Math.abs(expectedTotalAmt - (Number(localMatch.totalAmount) || 0)) > 0.01 ||
+        (g._hasExplicitNetPayable && localMatch.subtotal !== undefined && Math.abs(g.totalAmount - (Number(localMatch.subtotal) || 0)) > 0.01) ||
         Math.abs(g.amountPaid - (Number(localMatch.amountPaid) || 0)) > 0.01 ||
         Math.abs(g.remainingBalance - (Number(localMatch.remainingBalance) || 0)) > 0.01 ||
         (gKey && lKey && gKey !== lKey) ||
@@ -113,11 +133,20 @@ function getMergedBills(options = {}) {
     const matchedShop = resolveMatchingShop(g.shopName, g.area, g.shopKey);
     const parsedDt = parseFlexibleDate(g.date);
 
-    // Reconstruct row-0 previousBalance when row-0 SALES LOG Total includes carried-over dues
+    // Separate product subtotal vs carried-over previousBalance (direct via 13th col Net Payable, or reconstructed for legacy 12-col rows)
     let extractedPrevBal = 0;
     const reconstructedItems = g.rows.map((r, idx) => {
       const qty = Number(r.qty) || 0;
       const rawRowTotal = roundMoney(r.total);
+      if (g._hasExplicitNetPayable) {
+        const rate = qty > 0 ? roundMoney(rawRowTotal / qty) : inferProductRateByName(r.productName, qty, rawRowTotal);
+        return {
+          name: r.productName || 'Item',
+          qty: qty,
+          rate: rate,
+          lineTotal: rawRowTotal
+        };
+      }
       const normProd = normalizeProductName(r.productName);
       const catalogProd = (state.products || []).find(p => normalizeProductName(p.name) === normProd) ||
         (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === normProd);
@@ -146,6 +175,12 @@ function getMergedBills(options = {}) {
     });
 
     const itemsSubtotal = roundMoney(reconstructedItems.reduce((sum, it) => sum + (Number(it.lineTotal) || 0), 0));
+    const billNetPayable = g._hasExplicitNetPayable
+      ? roundMoney(g.netPayableAmount > 0 || itemsSubtotal === 0 ? g.netPayableAmount : itemsSubtotal)
+      : roundMoney(g.totalAmount);
+    if (g._hasExplicitNetPayable) {
+      extractedPrevBal = roundMoney(Math.max(0, billNetPayable - itemsSubtotal));
+    }
 
     merged.push({
       id: g.id,
@@ -159,7 +194,7 @@ function getMergedBills(options = {}) {
       items: reconstructedItems,
       subtotal: itemsSubtotal,
       previousBalance: extractedPrevBal,
-      totalAmount: g.totalAmount,
+      totalAmount: billNetPayable,
       amountPaid: g.amountPaid,
       remainingBalance: g.remainingBalance,
       paymentMode: g.cashType || 'Cash',
@@ -197,6 +232,17 @@ function getMergedBills(options = {}) {
   return resultList;
 }
 
+function isDashboardTodayDate(dateVal, syncedToday) {
+  const dt = parseFlexibleDate(dateVal);
+  const today = parseFlexibleDate(syncedToday);
+  if (!dt || !today) return false;
+  if (isSameCalendarDay(dt, today)) {
+    return true;
+  }
+  const diffMs = dt.getTime() - today.getTime();
+  return diffMs > 0 && diffMs <= 36 * 60 * 60 * 1000;
+}
+
 function getDailyFreshBills() {
   const syncedToday = getSyncedNow();
   const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
@@ -206,7 +252,7 @@ function getDailyFreshBills() {
     .filter(s => {
       const saleDate = parseFlexibleDate(s.date);
       if (!saleDate) return false;
-      if (!isSameCalendarDay(saleDate, syncedToday)) return false;
+      if (!isDashboardTodayDate(saleDate, syncedToday)) return false;
       if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
       return true;
     })
@@ -223,7 +269,7 @@ function getEarlierTodayBillsCount() {
   return getMergedBills({ respectRecentReset: true }).filter(s => {
     const saleDate = parseFlexibleDate(s.date);
     if (!saleDate) return false;
-    return isSameCalendarDay(saleDate, syncedToday) && saleDate.getTime() < resetMs;
+    return isDashboardTodayDate(saleDate, syncedToday) && saleDate.getTime() < resetMs;
   }).length;
 }
 
@@ -376,39 +422,123 @@ function confirmClearAllBillsHistory() {
   showToast('Home bills lists cleared on this device for a fresh start.');
 }
 
+function computeTodayOutstandingDues(todaySalesList, todayPayments) {
+  const eventsByShop = new Map();
+  const resolveBucket = (name, area, shopKey, landmark) => {
+    const matched = resolveMatchingShop(name, area, shopKey, landmark);
+    if (matched) {
+      return {
+        key: matched.id,
+        area: normalizeAreaName(matched.area || area || 'Tollgate'),
+        shop: matched
+      };
+    }
+    const normK = normalizeShopKey(shopKey);
+    const normArea = normalizeAreaName(area || 'Tollgate');
+    return {
+      key: normK || `${normalizeProductName(name)}||${normArea}`,
+      area: normArea,
+      shop: null
+    };
+  };
+
+  let seq = 0;
+  (todaySalesList || []).forEach(b => {
+    if (!b) return;
+    const bucket = resolveBucket(b.shopName, b.area, b.shopKey, b.landmark);
+    if (!eventsByShop.has(bucket.key)) {
+      eventsByShop.set(bucket.key, { area: bucket.area, shop: bucket.shop, events: [] });
+    }
+    const dt = parseFlexibleDate(b.date);
+    eventsByShop.get(bucket.key).events.push({
+      type: 'bill',
+      timeMs: dt ? dt.getTime() : 0,
+      seq: seq++,
+      salesAmt: getBillProductSales(b),
+      paidAmt: Math.max(0, Number(b.amountPaid) || 0)
+    });
+  });
+
+  (todayPayments || []).forEach(p => {
+    if (!p) return;
+    const bucket = resolveBucket(p.shopName, p.area, p.shopKey, p.landmark);
+    if (!eventsByShop.has(bucket.key)) return;
+    const dt = parseFlexibleDate(p.date);
+    eventsByShop.get(bucket.key).events.push({
+      type: 'payment',
+      timeMs: dt ? dt.getTime() : 0,
+      seq: seq++,
+      paidAmt: Math.max(0, Number(p.amount) || 0)
+    });
+  });
+
+  let totalTodayDue = 0;
+  const byArea = { Tollgate: 0, Samayapuram: 0, Manachanallur: 0 };
+
+  eventsByShop.forEach(entry => {
+    entry.events.sort((a, b) => {
+      // Compare at second precision because Sheet/IST timestamps omit milliseconds
+      const secA = Math.floor((a.timeMs || 0) / 1000);
+      const secB = Math.floor((b.timeMs || 0) / 1000);
+      if (secA !== secB) return secA - secB;
+      if (a.type !== b.type) return a.type === 'bill' ? -1 : 1;
+      if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+      return a.seq - b.seq;
+    });
+    let due = 0;
+    entry.events.forEach(ev => {
+      if (ev.type === 'bill') {
+        due = Math.max(0, roundMoney(due + ev.salesAmt - ev.paidAmt));
+      } else {
+        due = Math.max(0, roundMoney(due - ev.paidAmt));
+      }
+    });
+    if (entry.shop) {
+      const liveBal = Math.max(0, roundMoney(entry.shop.previousBalance));
+      due = Math.min(liveBal, due);
+    }
+    if (due > 0) {
+      totalTodayDue = roundMoney(totalTodayDue + due);
+      if (byArea[entry.area] === undefined) byArea[entry.area] = 0;
+      byArea[entry.area] = roundMoney(byArea[entry.area] + due);
+    }
+  });
+
+  return { total: totalTodayDue, byArea };
+}
+
 function renderOverviewView() {
   const syncedNow = getSyncedNow();
   const allMergedBills = getMergedBills();
   const recentTotalCount = getMergedBills({ respectRecentReset: true }).length;
-  const todaySalesList = allMergedBills.filter(s => isSameCalendarDay(s.date, syncedNow));
-  const todayRevenue = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0));
+  const todaySalesList = allMergedBills.filter(s => isDashboardTodayDate(s.date, syncedNow));
+  const todayRevenue = roundMoney(todaySalesList.reduce((acc, s) => acc + getBillProductSales(s), 0));
   const todayBillCash = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0));
+  const todayPaymentsList = (state.payments || []).filter(p => p && isDashboardTodayDate(p.date, syncedNow));
   const todayDueCollected = roundMoney(
-    (state.payments || [])
-      .filter(p => p && isSameCalendarDay(p.date, syncedNow))
-      .reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
+    todayPaymentsList.reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
   );
   const todayCash = roundMoney(todayBillCash + todayDueCollected);
 
-  const totalOutstanding = roundMoney(state.shops.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0));
+  const todayDuesSummary = computeTodayOutstandingDues(todaySalesList, todayPaymentsList);
+  const todayOutstanding = todayDuesSummary.total;
 
   const routeStats = {
-    Tollgate: { count: 0, balance: 0, sales: 0 },
-    Samayapuram: { count: 0, balance: 0, sales: 0 },
-    Manachanallur: { count: 0, balance: 0, sales: 0 }
+    Tollgate: { count: 0, balance: todayDuesSummary.byArea.Tollgate || 0, sales: 0 },
+    Samayapuram: { count: 0, balance: todayDuesSummary.byArea.Samayapuram || 0, sales: 0 },
+    Manachanallur: { count: 0, balance: todayDuesSummary.byArea.Manachanallur || 0, sales: 0 }
   };
 
   state.shops.forEach(s => {
     const area = s.area || 'Tollgate';
-    if (!routeStats[area]) routeStats[area] = { count: 0, balance: 0, sales: 0 };
+    if (!routeStats[area]) routeStats[area] = { count: 0, balance: todayDuesSummary.byArea[area] || 0, sales: 0 };
     routeStats[area].count++;
-    routeStats[area].balance = roundMoney(routeStats[area].balance + (Number(s.previousBalance) || 0));
   });
 
   todaySalesList.forEach(s => {
     const area = normalizeAreaName(s.area || 'Tollgate');
     if (routeStats[area]) {
-      routeStats[area].sales = roundMoney(routeStats[area].sales + (Number(s.totalAmount) || 0));
+      routeStats[area].sales = roundMoney(routeStats[area].sales + getBillProductSales(s));
     }
   });
 
@@ -417,10 +547,10 @@ function renderOverviewView() {
   const recentBills = getRecentBills();
   const earlierTodayCount = getEarlierTodayBillsCount();
   const displayedBills = activeBillsView === 'daily' ? dailyBills : recentBills;
-  const displayedTotal = roundMoney(displayedBills.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0));
+  const displayedTotal = roundMoney(displayedBills.reduce((acc, s) => acc + getBillProductSales(s), 0));
   const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
   const resetTimeLabel = resetDt && isSameCalendarDay(resetDt, syncedNow)
-    ? resetDt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? formatTimeIST(resetDt)
     : null;
 
   return `
@@ -453,6 +583,30 @@ function renderOverviewView() {
           </button>
         </div>
       </div>
+
+      ${(typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled()) ? `
+        <div class="bg-indigo-50 border border-indigo-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 text-xs text-indigo-900">
+            <span class="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-sync shrink-0"></span>
+            <div>
+              <span class="font-bold">Real-Time Shared Session Active (Seq #${Number(state.settings.sharedSessionSeq) || 0})</span>
+              <span class="text-indigo-700 block sm:inline sm:ml-2">
+                ${Number(state.settings.sharedSessionDirtyCount) > 0
+                  ? `${Number(state.settings.sharedSessionDirtyCount)} update(s) synced across devices — queued for batch Google Sheet commit.`
+                  : 'All devices synchronized • Google Sheet up-to-date.'}
+              </span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="flushSharedSessionToSheet({ interactive: true })" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
+              Commit to Sheet${Number(state.settings.sharedSessionDirtyCount) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}
+            </button>
+            <button type="button" onclick="switchTab('settings')" class="px-3 py-1.5 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold rounded-xl text-xs transition whitespace-nowrap">
+              Session Settings
+            </button>
+          </div>
+        </div>
+      ` : ''}
 
       <!-- KPI Metric Cards -->
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -494,8 +648,8 @@ function renderOverviewView() {
             </div>
           </div>
           <div>
-            <div class="text-2xl md:text-3xl font-bold text-amber-600">₹${formatCurrency(totalOutstanding)}</div>
-            <div class="text-xs text-slate-500 mt-1">Pending ledger balance</div>
+            <div class="text-2xl md:text-3xl font-bold text-amber-600">₹${formatCurrency(todayOutstanding)}</div>
+            <div class="text-xs text-slate-500 mt-1">Today's pending balance</div>
           </div>
         </div>
 
@@ -556,7 +710,7 @@ function renderOverviewView() {
               ${activeBillsView === 'daily'
                 ? (resetTimeLabel
                     ? `Fresh daily list started at ${escapeHtml(resetTimeLabel)} • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`
-                    : `Today's daily bills (${escapeHtml(syncedNow.toLocaleDateString())}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
+                    : `Today's daily bills (${escapeHtml(formatDateIST(syncedNow))}) • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`)
                 : `Showing latest ${displayedBills.length} of ${recentTotalCount} recorded bills (₹${formatCurrency(displayedTotal)})`}
             </p>
           </div>
@@ -621,25 +775,32 @@ function renderOverviewView() {
                     <th scope="col">Route</th>
                     <th scope="col">Items</th>
                     <th scope="col">Total (₹)</th>
+                    <th scope="col">Net Payable (₹)</th>
                     <th scope="col">Paid (₹)</th>
                     <th scope="col">Balance Left (₹)</th>
                     <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${displayedBills.map(sale => `
+                  ${displayedBills.map(sale => {
+                    const bShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+                    const bLandmark = sale.landmark || (bShop && bShop.landmark) || '';
+                    const prodTotal = getBillProductSales(sale);
+                    const netTotal = roundMoney(sale.totalAmount);
+                    return `
                     <tr>
                       <th scope="row" class="font-semibold text-slate-900">
                         <div>${escapeHtml(sale.shopName)}</div>
-                        ${sale.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(sale.shopKey)}</div>` : ''}
+                        ${bLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(bLandmark)}</div>` : ''}
                       </th>
                       <td class="text-slate-500 text-xs">${(() => {
                         const dt = parseFlexibleDate(sale.date);
-                        return dt ? escapeHtml(dt.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })) : escapeHtml(sale.displayDate || sale.date || '');
+                        return dt ? escapeHtml(formatShortDateTimeIST(dt)) : escapeHtml(sale.displayDate || sale.date || '');
                       })()}</td>
                       <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
                       <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
-                      <td class="font-bold text-slate-900">₹${formatCurrency(sale.totalAmount)}</td>
+                      <td class="font-bold text-slate-900">₹${formatCurrency(prodTotal)}</td>
+                      <td class="font-semibold text-blue-700">₹${formatCurrency(netTotal)}</td>
                       <td class="font-semibold text-emerald-600">₹${formatCurrency(sale.amountPaid)}</td>
                       <td class="font-semibold ${(Number(sale.remainingBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
                         ₹${formatCurrency(sale.remainingBalance)}
@@ -647,15 +808,16 @@ function renderOverviewView() {
                       <td>
                         <div class="flex items-center gap-1.5">
                           <button type="button" onclick="viewReceipt('${safeJsArg(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
-                            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
+                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.printer : '<i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>')}
                           </button>
                           <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
-                            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
+                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : '<i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>')}
                           </button>
                         </div>
                       </td>
                     </tr>
-                  `).join('')}
+                    `;
+                  }).join('')}
                 </tbody>
               </table>
             </div>
@@ -672,15 +834,17 @@ function renderOverviewView() {
 function saleToLogRows(sale) {
   if (!sale) return [];
   const dtParsed = parseFlexibleDate(sale.date);
-  const dateStr = dtParsed ? dtParsed.toLocaleString() : String(sale.date || '');
+  const dateStr = dtParsed ? formatDateTimeIST(dtParsed) : String(sale.date || '');
   const items = (sale.items && sale.items.length) ? sale.items : [{ name: '—', qty: 0, rate: 0 }];
   const prevBal = Number(sale.previousBalance) || 0;
+  const computedSub = roundMoney(items.reduce((acc, it) => acc + roundMoney((Number(it.qty) || 0) * (Number(it.rate) || 0)), 0));
+  const billNetPayable = roundMoney(sale.totalAmount !== undefined ? sale.totalAmount : (computedSub + prevBal));
   return items.map((it, idx) => {
     const qty = Number(it.qty) || 0;
     const rate = Number(it.rate) || 0;
     const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
     const remStock = dt ? Math.max(0, (Number(dt.taken) || 0) - (Number(dt.sales) || 0)) : 0;
-    const lineTotal = roundMoney(qty * rate) + (idx === 0 ? prevBal : 0);
+    const lineProductTotal = roundMoney(qty * rate);
     return {
       date: dateStr,
       id: sale.id,
@@ -690,7 +854,8 @@ function saleToLogRows(sale) {
       productName: it.name,
       qty: qty,
       remainingStock: remStock,
-      total: lineTotal,
+      total: lineProductTotal,
+      netPayable: idx === 0 ? billNetPayable : 0,
       amountPaid: idx === 0 ? roundMoney(sale.amountPaid) : 0,
       balance: idx === 0 ? roundMoney(sale.remainingBalance) : 0,
       cashType: sale.paymentMode || 'Cash'
@@ -722,7 +887,35 @@ function getConsolidatedSalesLogRows() {
       }
     }
   });
-  return [...sheetRows, ...unsyncedLocalRows];
+  const combined = [...sheetRows, ...unsyncedLocalRows];
+  const groups = [];
+  const groupMap = new Map();
+  combined.forEach((r, idx) => {
+    if (!r) return;
+    const rawId = String(r.id || '').trim();
+    const gKey = rawId ? `ID::${rawId}` : `ROW::${idx}`;
+    const parsed = parseFlexibleDate(r.date);
+    const ms = parsed ? parsed.getTime() : 0;
+    let group = groupMap.get(gKey);
+    if (!group) {
+      group = { order: idx, maxMs: ms, rows: [] };
+      groupMap.set(gKey, group);
+      groups.push(group);
+    } else if (ms > group.maxMs) {
+      group.maxMs = ms;
+    }
+    group.rows.push(r);
+  });
+
+  // Latest sales on top while keeping multi-item rows within the same bill in natural order
+  groups.sort((a, b) => {
+    if (b.maxMs !== a.maxMs) return b.maxMs - a.maxMs;
+    return b.order - a.order;
+  });
+
+  const sortedRows = [];
+  groups.forEach(g => sortedRows.push(...g.rows));
+  return sortedRows;
 }
 
 function renderSalesLogView() {
@@ -750,31 +943,31 @@ function renderSalesLogView() {
     <div class="space-y-6">
       <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">Sales Log (Detailed 11-Column Register)</h1>
-          <p class="text-sm text-slate-500">Complete product-level breakdown synced with the Google Sheet <code>SALES LOG</code>.</p>
+          <h1 class="text-2xl font-bold text-slate-900">Sales Log (Detailed 12-Column Register)</h1>
+          <p class="text-sm text-slate-500">Complete product-level breakdown synced with the Google Sheet <code>SALES LOG</code> (Product Total vs Net Payable separated).</p>
         </div>
         <button type="button" onclick="exportSalesCSV()" class="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
           <i data-lucide="download" class="w-4 h-4"></i>
-          <span>Export 11-Col CSV</span>
+          <span>Export Sales CSV</span>
         </button>
       </div>
 
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Log Entries</div>
-          <div class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
+          <div id="sales-log-stat-count" class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Qty Purchased</div>
-          <div class="text-xl font-bold text-blue-600 mt-1">${totalQty} Units</div>
+          <div id="sales-log-stat-qty" class="text-xl font-bold text-blue-600 mt-1">${totalQty} Units</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Total / Paid</div>
-          <div class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total Sales / Paid</div>
+          <div id="sales-log-stat-amt" class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Total Balance</div>
-          <div class="text-xl font-bold text-amber-600 mt-1">₹${formatCurrency(totalBalance)}</div>
+          <div id="sales-log-stat-bal" class="text-xl font-bold text-amber-600 mt-1">₹${formatCurrency(totalBalance)}</div>
         </div>
       </div>
 
@@ -787,60 +980,94 @@ function renderSalesLogView() {
           `).join('')}
         </div>
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, ID, product, cash type..." aria-label="Search sales log" class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          <input type="text" id="sales-log-search" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, landmark, bill #, item..." aria-label="Search sales log" class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <button type="button" id="sales-log-search-clear" onclick="filterSalesLog('')" aria-label="Clear sales log search" class="${state.salesLogQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
       </div>
 
-      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-        ${filteredRows.length === 0 ? `
-          <div class="text-center py-10 px-4 text-slate-500 text-xs">
-            <p class="font-semibold text-slate-700 text-sm">No matching Sales Log entries yet.</p>
-            <p class="mt-1">Complete a delivery bill in Route POS to record detailed product sales.</p>
-          </div>
-        ` : `
-          <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
-            <table id="sales-log-table">
-              <caption class="visually-hidden">Detailed 11-column Sales Log</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Date</th>
-                  <th scope="col">ID</th>
-                  <th scope="col">Shop</th>
-                  <th scope="col">Area</th>
-                  <th scope="col">Product Name</th>
-                  <th scope="col">Quantity Purchased</th>
-                  <th scope="col">Remaining in Stock</th>
-                  <th scope="col">Total (₹)</th>
-                  <th scope="col">Amount Paid (₹)</th>
-                  <th scope="col">Balance (₹)</th>
-                  <th scope="col">Cash Type</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${filteredRows.map(r => `
-                  <tr>
-                    <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
-                    <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
-                    <th scope="row" class="font-bold text-slate-900">
-                      <div>${escapeHtml(r.shopName)}</div>
-                      ${r.shopKey ? `<div class="font-mono text-[10px] font-normal text-slate-400">${escapeHtml(r.shopKey)}</div>` : ''}
-                    </th>
-                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
-                    <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
-                    <td class="font-bold text-blue-600">${r.qty}</td>
-                    <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
-                    <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
-                    <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
-                    <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
-                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        `}
+      <div id="sales-log-table-wrap" class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        ${renderSalesLogTableHtml(filteredRows)}
       </div>
+    </div>
+  `;
+}
+
+function getFilteredSalesLogRows() {
+  const allRows = getConsolidatedSalesLogRows();
+  const route = state.salesLogRoute || 'All';
+  const query = (state.salesLogQuery || '').toLowerCase().trim();
+  return allRows.filter(r => {
+    const matchRoute = route === 'All' || r.area === route;
+    const matchQuery = !query ||
+      String(r.shopName || '').toLowerCase().includes(query) ||
+      String(r.shopKey || '').toLowerCase().includes(query) ||
+      String(r.id || '').toLowerCase().includes(query) ||
+      String(r.productName || '').toLowerCase().includes(query) ||
+      String(r.cashType || '').toLowerCase().includes(query);
+    return matchRoute && matchQuery;
+  });
+}
+
+function renderSalesLogTableHtml(filteredRows) {
+  if (!filteredRows || filteredRows.length === 0) {
+    return `
+      <div class="text-center py-10 px-4 text-slate-500 text-xs">
+        <p class="font-semibold text-slate-700 text-sm">No matching Sales Log entries yet.</p>
+        <p class="mt-1">Complete a delivery bill in Route POS to record detailed product sales.</p>
+      </div>
+    `;
+  }
+  return `
+    <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
+      <table id="sales-log-table">
+        <caption class="visually-hidden">Detailed 12-column Sales Log</caption>
+        <thead>
+          <tr>
+            <th scope="col">Date</th>
+            <th scope="col">ID</th>
+            <th scope="col">Shop</th>
+            <th scope="col">Area</th>
+            <th scope="col">Product Name</th>
+            <th scope="col">Quantity Purchased</th>
+            <th scope="col">Remaining in Stock</th>
+            <th scope="col">Total (₹)</th>
+            <th scope="col">Net Payable (₹)</th>
+            <th scope="col">Amount Paid (₹)</th>
+            <th scope="col">Balance (₹)</th>
+            <th scope="col">Cash Type</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filteredRows.map(r => {
+            const rShop = resolveMatchingShop(r.shopName, r.area, r.shopKey);
+            const rLandmark = (rShop && rShop.landmark) || '';
+            const hasExplicitNet = r.netPayable !== '' && r.netPayable !== undefined && r.netPayable !== null;
+            const netLabel = hasExplicitNet
+              ? ((Number(r.netPayable) > 0 || Number(r.total) === 0) ? `₹${formatCurrency(r.netPayable)}` : '—')
+              : ((Number(r.amountPaid) > 0 || Number(r.balance) > 0) ? `₹${formatCurrency(r.total)}` : '—');
+            return `
+            <tr>
+              <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(formatDateTimeIST(r.date) || r.date || '')}</td>
+              <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
+              <th scope="row" class="font-bold text-slate-900">
+                <div>${escapeHtml(r.shopName)}</div>
+                ${rLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(rLandmark)}</div>` : ''}
+              </th>
+              <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
+              <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
+              <td class="font-bold text-blue-600">${r.qty}</td>
+              <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
+              <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
+              <td class="font-semibold text-blue-700">${netLabel}</td>
+              <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
+              <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
+              <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
+            </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
     </div>
   `;
 }
@@ -853,11 +1080,37 @@ function setSalesLogRoute(route) {
 
 function filterSalesLog(val) {
   state.salesLogQuery = val || '';
+  const input = document.getElementById('sales-log-search');
+  if (input && input.value !== state.salesLogQuery) {
+    input.value = state.salesLogQuery;
+  }
+  const clearBtn = document.getElementById('sales-log-search-clear');
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.salesLogQuery);
+  }
+  const wrap = document.getElementById('sales-log-table-wrap');
+  if (wrap) {
+    const filteredRows = getFilteredSalesLogRows();
+    const totalQty = filteredRows.reduce((a, r) => a + (Number(r.qty) || 0), 0);
+    const totalAmount = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.total) || 0), 0));
+    const totalPaid = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.amountPaid) || 0), 0));
+    const totalBalance = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.balance) || 0), 0));
+    const cEl = document.getElementById('sales-log-stat-count');
+    const qEl = document.getElementById('sales-log-stat-qty');
+    const aEl = document.getElementById('sales-log-stat-amt');
+    const bEl = document.getElementById('sales-log-stat-bal');
+    if (cEl) cEl.textContent = String(filteredRows.length);
+    if (qEl) qEl.textContent = `${totalQty} Units`;
+    if (aEl) aEl.textContent = `₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}`;
+    if (bEl) bEl.textContent = `₹${formatCurrency(totalBalance)}`;
+    wrap.innerHTML = renderSalesLogTableHtml(filteredRows);
+    return;
+  }
   renderCurrentTab();
-  const input = document.querySelector('#main-content input[aria-label="Search sales log"]');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+  const refocused = document.querySelector('#main-content input[aria-label="Search sales log"]');
+  if (refocused) {
+    refocused.focus();
+    refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
   if (window.lucide) window.lucide.createIcons();
 }

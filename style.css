@@ -254,9 +254,10 @@ dialog::backdrop {
   --label-3: "Route";
   --label-4: "Items";
   --label-5: "Total (₹)";
-  --label-6: "Paid (₹)";
-  --label-7: "Balance Left (₹)";
-  --label-8: "Action";
+  --label-6: "Net Payable (₹)";
+  --label-7: "Paid (₹)";
+  --label-8: "Balance Left (₹)";
+  --label-9: "Action";
 }
 
 @container (width < 600px) {
@@ -310,9 +311,10 @@ dialog::backdrop {
   .bills-table-wrapper tbody td:nth-child(6)::before { content: var(--label-6); font-weight: 600; color: #64748b; font-size: 0.75rem; }
   .bills-table-wrapper tbody td:nth-child(7)::before { content: var(--label-7); font-weight: 600; color: #64748b; font-size: 0.75rem; }
   .bills-table-wrapper tbody td:nth-child(8)::before { content: var(--label-8); font-weight: 600; color: #64748b; font-size: 0.75rem; }
+  .bills-table-wrapper tbody td:nth-child(9)::before { content: var(--label-9); font-weight: 600; color: #64748b; font-size: 0.75rem; }
 }
 
-/* Responsive container-adapted table for 11-column Sales Log */
+/* Responsive container-adapted table for 12-column Sales Log */
 .sales-log-wrapper {
   container-type: inline-size;
   max-block-size: min(620px, 75vh);
@@ -326,9 +328,10 @@ dialog::backdrop {
   --sl-label-6: "Quantity Purchased";
   --sl-label-7: "Remaining in Stock";
   --sl-label-8: "Total (₹)";
-  --sl-label-9: "Amount Paid (₹)";
-  --sl-label-10: "Balance (₹)";
-  --sl-label-11: "Cash Type";
+  --sl-label-9: "Net Payable (₹)";
+  --sl-label-10: "Amount Paid (₹)";
+  --sl-label-11: "Balance (₹)";
+  --sl-label-12: "Cash Type";
 }
 
 @container (width < 760px) {
@@ -382,6 +385,7 @@ dialog::backdrop {
   .sales-log-wrapper tbody td:nth-child(9)::before { content: var(--sl-label-9); font-weight: 600; color: #64748b; font-size: 0.75rem; }
   .sales-log-wrapper tbody td:nth-child(10)::before { content: var(--sl-label-10); font-weight: 600; color: #64748b; font-size: 0.75rem; }
   .sales-log-wrapper tbody td:nth-child(11)::before { content: var(--sl-label-11); font-weight: 600; color: #64748b; font-size: 0.75rem; }
+  .sales-log-wrapper tbody td:nth-child(12)::before { content: var(--sl-label-12); font-weight: 600; color: #64748b; font-size: 0.75rem; }
 }
 
 /* Validation feedback only after interaction */

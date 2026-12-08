@@ -13,8 +13,14 @@
 
 var API_VERSION = 8;
 var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V8';
-var CACHE_TTL_SEC = 120;
+var CACHE_TTL_SEC = 15;
 var PROP_SYNC_VER = 'SYNC_VERSION';
+var SHARED_SESSION_CACHE_PREFIX = 'SHARED_SESSION_V1_';
+var SHARED_SESSION_TTL_SEC = 21600;
+var SHARED_SESSION_META_PROP = 'SHARED_SESSION_META_V1';
+var SHARED_SESSION_OPS_PREFIX = 'SHARED_SESSION_OPS_V1_';
+var SHARED_SESSION_PROP_CHUNK_LEN = 7500;
+var SHARED_SESSION_CACHE_CHUNK_LEN = 80000;
 
 var PRODUCT_RATE_HEADERS = ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'];
 var DAILY_TAKEN_HEADERS = ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'];
@@ -33,7 +39,8 @@ var SALES_LOG_HEADERS = [
   'Amount Paid',
   'Balance',
   'Cash Type',
-  'Shop ID'
+  'Shop ID',
+  'Net Payable'
 ];
 
 function getSyncVersion_() {
@@ -102,7 +109,7 @@ function readAllSheetMatrices_(ss, ensureHeaders) {
   h = hashMatrix_(h, prodData, 5);
   h = hashMatrix_(h, shopsData, 7);
   h = hashMatrix_(h, dtData, 7);
-  h = hashMatrix_(h, logData, 12);
+  h = hashMatrix_(h, logData, 13);
   h = hashMatrix_(h, payData, 7);
   h = hashMatrix_(h, supData, 7);
   if (tgData) h = hashMatrix_(h, tgData, 8);
@@ -246,12 +253,18 @@ function doGet(e) {
         status: 'success',
         message: 'Connected to Mohana Traders Google Sheet',
         version: API_VERSION,
+        sessionSupported: true,
         syncVersion: readAllSheetMatrices_(ss, false).token,
         sheetId: ss.getId(),
         sheetName: ss.getName(),
         sheetUrl: ss.getUrl(),
         timestamp: new Date().toISOString()
       };
+    } else if (action === 'GET_SESSION_STATUS') {
+      output = getSharedSessionStatus_(ss);
+    } else if (action === 'GET_SESSION_DELTA') {
+      var sinceSeqParam = (e && e.parameter && e.parameter.sinceSeq !== undefined) ? String(e.parameter.sinceSeq) : '';
+      output = getSharedSessionDelta_(ss, sinceSeqParam, force);
     } else if (action === 'SETUP_HEADERS') {
       output = ensureAllSheetHeaders_(ss, true);
       output.syncVersion = bumpSyncVersion_(ss);
@@ -337,6 +350,42 @@ function sanitizeSheetCell_(val) {
   return val;
 }
 
+function dispatchSheetMutation_(ss, data) {
+  var action = data && data.action;
+  if (action === 'SETUP_HEADERS') {
+    return ensureAllSheetHeaders_(ss, true);
+  } else if (action === 'ADD_PRODUCT') {
+    return addProduct(ss, data.product);
+  } else if (action === 'UPDATE_PRODUCT_PRICE') {
+    return updateProductPrice(ss, data.productId, data.name, data.rate, data.category, data.stock);
+  } else if (action === 'UPDATE_PRODUCT_STOCK') {
+    return updateProductStock(ss, data.productId, data.name, data.stock);
+  } else if (action === 'ADD_SHOP') {
+    return addShop(ss, data.shop);
+  } else if (action === 'UPDATE_SHOP') {
+    return updateShop(ss, data.shop, data.oldShopKey, data.newShopKey);
+  } else if (action === 'ADD_SUPPLIER') {
+    return addSupplier(ss, data.supplier);
+  } else if (action === 'RECORD_SALE') {
+    return recordSale(ss, data.sale);
+  } else if (action === 'UPDATE_DAILY_TAKEN') {
+    return updateDailyTaken(ss, data.items, data.reconcileWarehouse);
+  } else if (action === 'ADD_DAILY_GOOD') {
+    return addDailyGood(ss, data.productName || (data.item && data.item.productName), data.qty !== undefined ? data.qty : (data.item && data.item.qty));
+  } else if (action === 'REMOVE_DAILY_GOOD') {
+    return removeDailyGood(ss, data.productName || (data.item && data.item.productName), data.qty);
+  } else if (action === 'SET_DAILY_GOODS') {
+    return updateDailyTaken(ss, data.items, true);
+  } else if (action === 'RESET_DAILY_GOODS') {
+    return resetDailyGoods(ss);
+  } else if (action === 'RECORD_PAYMENT') {
+    return recordPayment(ss, data.payment);
+  } else if (action === 'SYNC_ALL') {
+    return syncAll(ss, data);
+  }
+  return { status: 'error', message: 'Unknown action: ' + action };
+}
+
 function doPost(e) {
   var output = {};
 
@@ -354,6 +403,7 @@ function doPost(e) {
         status: 'success',
         message: 'POST to Mohana Traders Sheet succeeded!',
         version: API_VERSION,
+        sessionSupported: true,
         syncVersion: getSyncVersion_(),
         sheetId: ssPing.getId(),
         sheetName: ssPing.getName(),
@@ -362,43 +412,20 @@ function doPost(e) {
     } else {
       output = withScriptLock_(function() {
         var ss = SpreadsheetApp.getActiveSpreadsheet();
-        if (action === 'SETUP_HEADERS') {
-          return ensureAllSheetHeaders_(ss, true);
-        } else if (action === 'ADD_PRODUCT') {
-          return addProduct(ss, data.product);
-        } else if (action === 'UPDATE_PRODUCT_PRICE') {
-          return updateProductPrice(ss, data.productId, data.name, data.rate, data.category, data.stock);
-        } else if (action === 'UPDATE_PRODUCT_STOCK') {
-          return updateProductStock(ss, data.productId, data.name, data.stock);
-        } else if (action === 'ADD_SHOP') {
-          return addShop(ss, data.shop);
-        } else if (action === 'UPDATE_SHOP') {
-          return updateShop(ss, data.shop, data.oldShopKey, data.newShopKey);
-        } else if (action === 'ADD_SUPPLIER') {
-          return addSupplier(ss, data.supplier);
-        } else if (action === 'RECORD_SALE') {
-          return recordSale(ss, data.sale);
-        } else if (action === 'UPDATE_DAILY_TAKEN') {
-          return updateDailyTaken(ss, data.items, data.reconcileWarehouse);
-        } else if (action === 'ADD_DAILY_GOOD') {
-          return addDailyGood(ss, data.productName || (data.item && data.item.productName), data.qty !== undefined ? data.qty : (data.item && data.item.qty));
-        } else if (action === 'REMOVE_DAILY_GOOD') {
-          return removeDailyGood(ss, data.productName || (data.item && data.item.productName), data.qty);
-        } else if (action === 'SET_DAILY_GOODS') {
-          return updateDailyTaken(ss, data.items, true);
-        } else if (action === 'RESET_DAILY_GOODS') {
-          return resetDailyGoods(ss);
-        } else if (action === 'RECORD_PAYMENT') {
-          return recordPayment(ss, data.payment);
-        } else if (action === 'SYNC_ALL') {
-          return syncAll(ss, data);
-        } else {
-          return { status: 'error', message: 'Unknown action: ' + action };
+        if (action === 'SESSION_PUSH_OP') {
+          return pushSharedSessionOp_(ss, data.ops || data.op);
+        } else if (action === 'FLUSH_SESSION_TO_SHEET') {
+          return flushSharedSessionToSheet_(ss, data);
+        } else if (action === 'REFRESH_SHARED_SESSION') {
+          return refreshSharedSessionFromSheet_(ss, data);
+        } else if (action === 'RESET_SHARED_SESSION') {
+          return resetSharedSession_(ss);
         }
+        return dispatchSheetMutation_(ss, data);
       });
     }
 
-    if (action !== 'PING' && output && output.status === 'success') {
+    if (action !== 'PING' && action !== 'SESSION_PUSH_OP' && output && output.status === 'success') {
       output.version = API_VERSION;
       output.syncVersion = bumpSyncVersion_(SpreadsheetApp.getActiveSpreadsheet());
     }
@@ -1517,25 +1544,26 @@ function ensureSalesLogSheet_(ss) {
   if (!logSheet) {
     logSheet = ss.insertSheet('SALES LOG');
     logSheet.appendRow(SALES_LOG_HEADERS);
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
     return logSheet;
   }
 
   var lastRow = logSheet.getLastRow();
   if (lastRow === 0) {
     logSheet.appendRow(SALES_LOG_HEADERS);
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
     return logSheet;
   }
 
   var lastCol = logSheet.getLastColumn();
-  var headerRow = logSheet.getRange(1, 1, 1, Math.max(lastCol, 12)).getValues()[0];
+  var headerRow = logSheet.getRange(1, 1, 1, Math.max(lastCol, 13)).getValues()[0];
   var col4 = String(headerRow[4] || '').trim().toLowerCase();
   var col10 = String(headerRow[10] || '').trim().toLowerCase();
   var col11 = String(headerRow[11] || '').trim().toLowerCase();
+  var col12 = String(headerRow[12] || '').trim().toLowerCase();
   var isLegacyHeader = col4 !== 'product name' && (col4 === 'items count' || col4 === 'items summary' || col4 === '' || col10 === '');
   if (isLegacyHeader) {
-    // Upgrade legacy 9-column header/rows to 12-column schema in place
+    // Upgrade legacy 9-column header/rows to 13-column schema in place
     if (lastRow > 1) {
       var existingRows = logSheet.getRange(2, 1, lastRow - 1, Math.max(lastCol, 9)).getValues();
       var migrated = [];
@@ -1556,21 +1584,27 @@ function ensureSalesLogSheet_(ss) {
           Number(row[6]) || 0,
           Number(row[7]) || 0,
           row[8] || 'Cash',
-          ''
+          '',
+          Number(row[5]) || 0
         ]);
       }
       logSheet.clearContents();
-      logSheet.getRange(1, 1, 1, 12).setValues([SALES_LOG_HEADERS]);
-      styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
-      logSheet.getRange(2, 1, migrated.length, 12).setValues(migrated);
+      logSheet.getRange(1, 1, 1, 13).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
+      logSheet.getRange(2, 1, migrated.length, 13).setValues(migrated);
     } else {
-      logSheet.getRange(1, 1, 1, 12).setValues([SALES_LOG_HEADERS]);
-      styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+      logSheet.getRange(1, 1, 1, 13).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
     }
-  } else if (col11 !== 'shop id') {
-    // Non-destructive upgrade from 11 columns to 12 columns: append Shop ID header in Col L
-    logSheet.getRange(1, 12).setValue('Shop ID');
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+  } else if (col11 !== 'shop id' || col12 !== 'net payable') {
+    // Non-destructive upgrade from 11/12 columns to 13 columns: append Shop ID (Col L) & Net Payable (Col M)
+    if (col11 !== 'shop id') {
+      logSheet.getRange(1, 12).setValue('Shop ID');
+    }
+    if (col12 !== 'net payable') {
+      logSheet.getRange(1, 13).setValue('Net Payable');
+    }
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
   }
   return logSheet;
 }
@@ -1589,7 +1623,7 @@ function getSalesLogFromData_(data) {
       var legacyVal = row[4];
       var isNum = legacyVal !== '' && legacyVal !== null && !isNaN(Number(legacyVal));
       logs.push({
-        date: row[0] ? String(row[0]) : '',
+        date: normalizeLogDateToIst_(row[0]),
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
@@ -1600,11 +1634,12 @@ function getSalesLogFromData_(data) {
         total: Number(row[5]) || 0,
         amountPaid: Number(row[6]) || 0,
         balance: Number(row[7]) || 0,
-        cashType: row[8] ? String(row[8]) : 'Cash'
+        cashType: row[8] ? String(row[8]) : 'Cash',
+        netPayable: Number(row[5]) || 0
       });
     } else {
       logs.push({
-        date: row[0] ? String(row[0]) : '',
+        date: normalizeLogDateToIst_(row[0]),
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
@@ -1615,7 +1650,8 @@ function getSalesLogFromData_(data) {
         total: Number(row[7]) || 0,
         amountPaid: Number(row[8]) || 0,
         balance: Number(row[9]) || 0,
-        cashType: row[10] ? String(row[10]) : 'Cash'
+        cashType: row[10] ? String(row[10]) : 'Cash',
+        netPayable: (row.length > 12 && row[12] !== '' && row[12] !== null && row[12] !== undefined) ? (Number(row[12]) || 0) : ''
       });
     }
   }
@@ -1635,7 +1671,7 @@ function getPaymentsLogFromData_(data) {
     var row = data[r];
     if (!row[0] && !row[1] && !row[2]) continue;
     payments.push({
-      date: row[0] ? String(row[0]) : '',
+      date: normalizeLogDateToIst_(row[0]),
       id: row[1] ? String(row[1]) : '',
       shopName: row[2] ? String(row[2]) : '',
       amount: Number(row[3]) || 0,
@@ -1720,6 +1756,115 @@ function addSupplier(ss, supplier) {
   return { status: 'success', message: 'Supplier saved to sheet', suppliers: getSuppliers(ss) };
 }
 
+var IST_OFFSET_MS_ = 19800000;
+var IST_MONTH_NAMES_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+var IST_MONTH_INDEX_ = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+  apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
+  aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+};
+
+function parseFlexibleIstDateMs_(rawDate) {
+  if (!rawDate) return NaN;
+  if (rawDate instanceof Date) return rawDate.getTime();
+  if (typeof rawDate === 'number') return isFinite(rawDate) ? rawDate : NaN;
+  var str = String(rawDate).trim();
+  if (!str) return NaN;
+
+  var namedMatch = str.match(
+    /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s-]+(\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?)?$/i
+  );
+  if (namedMatch) {
+    var mIdx = IST_MONTH_INDEX_[namedMatch[2].toLowerCase()];
+    if (mIdx !== undefined) {
+      var dNum = Number(namedMatch[1]);
+      var yNum = Number(namedMatch[3]);
+      var hh = Number(namedMatch[4] || 0);
+      var mm = Number(namedMatch[5] || 0);
+      var ss = Number(namedMatch[6] || 0);
+      var mer = namedMatch[7] ? namedMatch[7].toLowerCase() : '';
+      if (mer === 'pm' && hh < 12) hh += 12;
+      else if (mer === 'am' && hh === 12) hh = 0;
+      return Date.UTC(yNum, mIdx, dNum, hh, mm, ss) - IST_OFFSET_MS_;
+    }
+  }
+
+  var slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s+(.+))?$/);
+  if (slashMatch) {
+    var p1 = Number(slashMatch[1]);
+    var p2 = Number(slashMatch[2]);
+    var yS = Number(slashMatch[3]);
+    var tS = (slashMatch[4] || '').trim();
+    var hasIst = /\bIST$/i.test(tS);
+    if (hasIst) tS = tS.replace(/\s*IST$/i, '').trim();
+    var dayFirst = false;
+    if (p1 > 12) dayFirst = true;
+    else if (p2 > 12) dayFirst = false;
+    else if (hasIst || (/\b(?:am|pm)$/i.test(tS) && tS === tS.toLowerCase())) dayFirst = true;
+    var dS = dayFirst ? p1 : p2;
+    var mS = dayFirst ? p2 : p1;
+    var hhS = 0;
+    var mmS = 0;
+    var ssS = 0;
+    if (tS) {
+      var tm = tS.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+      if (tm) {
+        hhS = Number(tm[1]);
+        mmS = Number(tm[2]);
+        ssS = Number(tm[3] || 0);
+        var merS = tm[4] ? tm[4].toLowerCase() : '';
+        if (merS === 'pm' && hhS < 12) hhS += 12;
+        else if (merS === 'am' && hhS === 12) hhS = 0;
+      }
+    }
+    return Date.UTC(yS, mS - 1, dS, hhS, mmS, ssS) - IST_OFFSET_MS_;
+  }
+
+  return Date.parse(str);
+}
+
+function formatIstDateTime_(dateOrMs) {
+  var ms = (typeof dateOrMs === 'number') ? dateOrMs : parseFlexibleIstDateMs_(dateOrMs);
+  if (isNaN(ms)) return '';
+  var ist = new Date(ms + IST_OFFSET_MS_);
+  var pad2 = function(n) { return n < 10 ? '0' + n : String(n); };
+  var h24 = ist.getUTCHours();
+  var ampm = h24 >= 12 ? 'pm' : 'am';
+  var h12 = (h24 % 12) || 12;
+  return (
+    pad2(ist.getUTCDate()) + ' ' +
+    IST_MONTH_NAMES_[ist.getUTCMonth()] + ' ' +
+    ist.getUTCFullYear() + ', ' +
+    pad2(h12) + ':' +
+    pad2(ist.getUTCMinutes()) + ':' +
+    pad2(ist.getUTCSeconds()) + ' ' +
+    ampm
+  );
+}
+
+function normalizeLogDateToIst_(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return isNaN(val.getTime()) ? '' : formatIstDateTime_(val.getTime());
+  }
+  var s = String(val).trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  var ms = parseFlexibleIstDateMs_(s);
+  return isNaN(ms) ? s : formatIstDateTime_(ms);
+}
+
+function resolveAuthoritativeEventMs_(rawDate) {
+  var nowMs = Date.now();
+  if (!rawDate) return nowMs;
+  var parsedMs = parseFlexibleIstDateMs_(rawDate);
+  if (isNaN(parsedMs)) return nowMs;
+  // Clamp skewed future phone clocks to server time so cross-device Dashboards match today
+  if (parsedMs > nowMs + 300000) return nowMs;
+  return parsedMs;
+}
+
 function recordSale(ss, sale) {
   if (!sale) throw new Error('Sale payload is required');
   var billId = String(sale.id || ('BILL-' + Date.now())).trim();
@@ -1728,7 +1873,7 @@ function recordSale(ss, sale) {
   var prodSheet = ss.getSheetByName('PRODUCT RATE');
 
   var items = (sale.items && sale.items.length) ? sale.items : [];
-  var dateStr = new Date(sale.date || Date.now()).toLocaleString();
+  var dateStr = formatIstDateTime_(resolveAuthoritativeEventMs_(sale.date));
   var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
   var amountPaid = Math.max(0, Number(sale.amountPaid) || 0);
   var remainingBalance = Math.max(0, Number(sale.remainingBalance) || 0);
@@ -1798,6 +1943,15 @@ function recordSale(ss, sale) {
     sale.landmark
   ) || normalizeShopKey_(sale.shopKey);
 
+  var billItemsSubtotal = 0;
+  for (var isb = 0; isb < items.length; isb++) {
+    billItemsSubtotal += (Math.max(0, Number(items[isb].qty) || 0) * Math.max(0, Number(items[isb].rate) || 0));
+  }
+  billItemsSubtotal = Number(billItemsSubtotal.toFixed(2));
+  var billNetPayable = (sale.totalAmount !== undefined && sale.totalAmount !== '' && !isNaN(Number(sale.totalAmount)))
+    ? Number(Number(sale.totalAmount).toFixed(2))
+    : Number((billItemsSubtotal + prevBal).toFixed(2));
+
   var logRowsToAppend = [];
   if (items.length === 0) {
     logRowsToAppend.push([
@@ -1808,11 +1962,12 @@ function recordSale(ss, sale) {
       '',
       0,
       0,
-      Number(sale.totalAmount) || 0,
+      Number((Number(sale.subtotal) || 0).toFixed(2)),
       amountPaid,
       remainingBalance,
       sanitizeSheetCell_(cashType),
-      sanitizeSheetCell_(resolvedShopKey)
+      sanitizeSheetCell_(resolvedShopKey),
+      billNetPayable
     ]);
   } else {
     var dtDirtyRows = [];
@@ -1867,7 +2022,7 @@ function recordSale(ss, sale) {
         remainingInStock = pInfo ? pInfo.stock : 0;
       }
 
-      var lineTotal = Number((qty * itemRate).toFixed(2)) + (i === 0 ? prevBal : 0);
+      var lineTotal = Number((qty * itemRate).toFixed(2));
       logRowsToAppend.push([
         dateStr,
         sanitizeSheetCell_(billId),
@@ -1880,7 +2035,8 @@ function recordSale(ss, sale) {
         i === 0 ? amountPaid : 0,
         i === 0 ? remainingBalance : 0,
         sanitizeSheetCell_(cashType),
-        sanitizeSheetCell_(resolvedShopKey)
+        sanitizeSheetCell_(resolvedShopKey),
+        i === 0 ? billNetPayable : 0
       ]);
     }
 
@@ -1896,7 +2052,7 @@ function recordSale(ss, sale) {
 
   if (logRowsToAppend.length > 0) {
     var logNextRow = logSheet.getLastRow() + 1;
-    logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 12).setValues(logRowsToAppend);
+    logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 13).setValues(logRowsToAppend);
   }
 
   if (dtSheet) {
@@ -1910,8 +2066,10 @@ function recordSale(ss, sale) {
     saleId: billId,
     shopKey: resolvedShopKey,
     products: prodSheet ? getProducts(ss, true) : [],
+    shops: getShops(ss),
     dailyTaken: getDailyTakenFromData_(dtData),
-    salesLog: getSalesLog(ss)
+    salesLog: getSalesLog(ss),
+    timestamp: new Date().toISOString()
   };
 }
 
@@ -1935,7 +2093,7 @@ function recordPayment(ss, payment) {
   ) || normalizeShopKey_(payment.shopKey);
 
   paySheet.appendRow([
-    new Date().toLocaleString(),
+    formatIstDateTime_(resolveAuthoritativeEventMs_(payment.date)),
     sanitizeSheetCell_(payment.id || ('PAY-' + Date.now())),
     sanitizeSheetCell_(payment.shopName),
     amt,
@@ -1950,7 +2108,8 @@ function recordPayment(ss, payment) {
     message: 'Payment recorded successfully',
     shopKey: resolvedShopKey,
     shops: getShops(ss),
-    payments: getPaymentsLog(ss)
+    payments: getPaymentsLog(ss),
+    timestamp: new Date().toISOString()
   };
 }
 
@@ -2215,4 +2374,970 @@ function syncAll(ss, data) {
 function pad(num, size) {
   var s = '000' + num;
   return s.substr(s.length - size);
+}
+
+// ----------------- SHARED REAL-TIME SESSION ENGINE (CACHE + THREAD LOCK + ATOMIC REPLAY) -----------------
+
+function roundSession2_(n) {
+  var num = Number(n);
+  if (isNaN(num) || !isFinite(num)) return 0;
+  var r = Number(num.toFixed(2));
+  return r === 0 ? 0 : r;
+}
+
+function roundSession4_(n) {
+  var num = Number(n);
+  if (isNaN(num) || !isFinite(num)) return 0;
+  var r = Number(num.toFixed(4));
+  return r === 0 ? 0 : r;
+}
+
+function writeChunkedStorage_(getter, setter, deleter, keyPrefix, jsonStr, chunkLen, ttlSec) {
+  var prevCountStr = getter(keyPrefix + 'CNT');
+  var prevCount = prevCountStr ? (parseInt(prevCountStr, 10) || 0) : 0;
+  var totalLen = jsonStr.length;
+  var count = Math.max(1, Math.ceil(totalLen / chunkLen));
+  var payloadMap = {};
+  payloadMap[keyPrefix + 'CNT'] = String(count);
+  for (var i = 0; i < count; i++) {
+    payloadMap[keyPrefix + i] = jsonStr.slice(i * chunkLen, (i + 1) * chunkLen);
+  }
+  setter(payloadMap, ttlSec);
+  for (var j = count; j < prevCount; j++) {
+    try { deleter(keyPrefix + j); } catch (e) {}
+  }
+}
+
+function readChunkedStorage_(getter, getAllFn, keyPrefix) {
+  var countStr = getter(keyPrefix + 'CNT');
+  if (!countStr) return null;
+  var count = parseInt(countStr, 10) || 0;
+  if (count <= 0) return null;
+  var keys = [];
+  for (var i = 0; i < count; i++) keys.push(keyPrefix + i);
+  var chunks = getAllFn(keys);
+  var combined = '';
+  for (var k = 0; k < count; k++) {
+    var part = chunks[keyPrefix + k];
+    if (part === undefined || part === null) return null;
+    combined += part;
+  }
+  return combined;
+}
+
+function writeSharedSessionCache_(sessionObj) {
+  if (typeof CacheService === 'undefined' || !sessionObj) return;
+  try {
+    var cache = CacheService.getScriptCache();
+    var jsonStr = JSON.stringify(sessionObj);
+    writeChunkedStorage_(
+      function(k) { return cache.get(k); },
+      function(map, ttl) {
+        if (typeof cache.putAll === 'function') cache.putAll(map, ttl);
+        else {
+          for (var p in map) {
+            if (Object.prototype.hasOwnProperty.call(map, p)) cache.put(p, map[p], ttl);
+          }
+        }
+      },
+      function(k) { cache.remove(k); },
+      SHARED_SESSION_CACHE_PREFIX,
+      jsonStr,
+      SHARED_SESSION_CACHE_CHUNK_LEN,
+      SHARED_SESSION_TTL_SEC
+    );
+  } catch (e) {}
+}
+
+function readSharedSessionCache_() {
+  if (typeof CacheService === 'undefined') return null;
+  try {
+    var cache = CacheService.getScriptCache();
+    var combined = readChunkedStorage_(
+      function(k) { return cache.get(k); },
+      function(keys) {
+        if (typeof cache.getAll === 'function') return cache.getAll(keys);
+        var out = {};
+        for (var i = 0; i < keys.length; i++) out[keys[i]] = cache.get(keys[i]);
+        return out;
+      },
+      SHARED_SESSION_CACHE_PREFIX
+    );
+    if (!combined) return null;
+    return JSON.parse(combined);
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveSharedSessionProps_(meta, pendingOps) {
+  if (typeof PropertiesService === 'undefined') return;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var trimmedMeta = {
+      sessionSeq: meta.sessionSeq || 0,
+      baseSyncVersion: meta.baseSyncVersion || '1',
+      lastSheetFlushAt: meta.lastSheetFlushAt || null,
+      lastOpAt: meta.lastOpAt || null,
+      appliedOpIds: (meta.appliedOpIds || []).slice(-250),
+      flushedOpIds: (meta.flushedOpIds || []).slice(-250)
+    };
+    props.setProperty(SHARED_SESSION_META_PROP, JSON.stringify(trimmedMeta));
+    writeChunkedStorage_(
+      function(k) { return props.getProperty(k); },
+      function(map) {
+        for (var k in map) {
+          if (Object.prototype.hasOwnProperty.call(map, k)) props.setProperty(k, map[k]);
+        }
+      },
+      function(k) {
+        if (typeof props.deleteProperty === 'function') props.deleteProperty(k);
+        else props.setProperty(k, '');
+      },
+      SHARED_SESSION_OPS_PREFIX,
+      JSON.stringify(pendingOps || []),
+      SHARED_SESSION_PROP_CHUNK_LEN,
+      0
+    );
+  } catch (e) {}
+}
+
+function loadSharedSessionProps_() {
+  var defMeta = {
+    sessionSeq: 0,
+    baseSyncVersion: getSyncVersion_(),
+    lastSheetFlushAt: null,
+    lastOpAt: null,
+    appliedOpIds: [],
+    flushedOpIds: []
+  };
+  if (typeof PropertiesService === 'undefined') {
+    return { meta: defMeta, pendingOps: [] };
+  }
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var rawMeta = props.getProperty(SHARED_SESSION_META_PROP);
+    var meta = rawMeta ? JSON.parse(rawMeta) : defMeta;
+    var rawOps = readChunkedStorage_(
+      function(k) { return props.getProperty(k); },
+      function(keys) {
+        var out = {};
+        for (var i = 0; i < keys.length; i++) out[keys[i]] = props.getProperty(keys[i]);
+        return out;
+      },
+      SHARED_SESSION_OPS_PREFIX
+    );
+    var pendingOps = rawOps ? JSON.parse(rawOps) : [];
+    if (!Array.isArray(pendingOps)) pendingOps = [];
+    if (!Array.isArray(meta.appliedOpIds)) meta.appliedOpIds = [];
+    if (!Array.isArray(meta.flushedOpIds)) meta.flushedOpIds = [];
+    return { meta: meta, pendingOps: pendingOps };
+  } catch (e) {
+    return { meta: defMeta, pendingOps: [] };
+  }
+}
+
+function buildBaselineSessionData_(ss) {
+  ensureAllSheetHeaders_(ss, false);
+  var matrices = readAllSheetMatrices_(ss, false);
+  return {
+    baseSyncVersion: matrices.token,
+    data: {
+      products: getProductsFromData_(matrices.prodData),
+      shops: getShopsFromData_(matrices.shopsData, matrices.tgData),
+      dailyTaken: getDailyTakenFromData_(matrices.dtData),
+      salesLog: getSalesLogFromData_(matrices.logData),
+      payments: getPaymentsLogFromData_(matrices.payData),
+      suppliers: getSuppliersFromData_(matrices.supData)
+    }
+  };
+}
+
+function loadOrBootstrapSharedSession_(ss, forceRebuildFromSheet) {
+  if (!forceRebuildFromSheet) {
+    var cached = readSharedSessionCache_();
+    if (cached && cached.data && cached.meta) {
+      return cached;
+    }
+  }
+  var stored = loadSharedSessionProps_();
+  var baseline = buildBaselineSessionData_(ss);
+  var snap = baseline.data;
+  var replayList = stored.pendingOps || [];
+  for (var i = 0; i < replayList.length; i++) {
+    try {
+      applyOpToSessionData_(snap, replayList[i].payload);
+    } catch (replayErr) {
+      // Skip corrupted historical entry without blocking session recovery
+    }
+  }
+  stored.meta.baseSyncVersion = baseline.baseSyncVersion;
+  var rebuilt = {
+    meta: stored.meta,
+    pendingOps: replayList,
+    sessionSeq: Number(stored.meta.sessionSeq) || replayList.length,
+    data: snap
+  };
+  writeSharedSessionCache_(rebuilt);
+  return rebuilt;
+}
+
+function findShopIndexInSession_(shops, shopKey, shopName, area, landmark) {
+  var reqKey = normalizeShopKey_(shopKey);
+  if (reqKey) {
+    for (var k = 0; k < shops.length; k++) {
+      if (normalizeShopKey_(shops[k].shopKey) === reqKey) return k;
+    }
+  }
+  var normName = normalizeName_(shopName);
+  if (!normName) return -1;
+  var hasArea = !!(area && String(area).trim());
+  var stdArea = hasArea ? normalizeArea_(area) : '';
+  var normLm = normalizeName_(landmark || '');
+  if (hasArea && normLm) {
+    for (var i = 0; i < shops.length; i++) {
+      if (normalizeName_(shops[i].name) === normName && normalizeArea_(shops[i].area) === stdArea && normalizeName_(shops[i].landmark) === normLm) {
+        return i;
+      }
+    }
+  }
+  if (hasArea) {
+    var areaMatches = [];
+    for (var j = 0; j < shops.length; j++) {
+      if (normalizeName_(shops[j].name) === normName && normalizeArea_(shops[j].area) === stdArea) {
+        areaMatches.push(j);
+      }
+    }
+    if (areaMatches.length >= 1) return areaMatches[0];
+  }
+  for (var m = 0; m < shops.length; m++) {
+    if (normalizeName_(shops[m].name) === normName) return m;
+  }
+  return -1;
+}
+
+function ensureSessionDailyRow_(snap, name, fallbackRate) {
+  var norm = normalizeName_(name);
+  for (var i = 0; i < snap.dailyTaken.length; i++) {
+    if (normalizeName_(snap.dailyTaken[i].productName) === norm) {
+      return snap.dailyTaken[i];
+    }
+  }
+  var row = {
+    productName: name,
+    rate: Number(fallbackRate) || 0,
+    taken: 0,
+    sales: 0,
+    return: 0,
+    salesPrice: 0
+  };
+  snap.dailyTaken.push(row);
+  return row;
+}
+
+function applyOpToSessionData_(snap, data) {
+  if (!data || !data.action) throw new Error('Operation action is required');
+  var action = data.action;
+
+  if (action === 'SETUP_HEADERS') {
+    return;
+  } else if (action === 'ADD_PRODUCT') {
+    var prod = data.product || {};
+    var pName = String(prod.name || '').trim();
+    if (!pName) throw new Error('Product name is required');
+    var rateNum = Number(prod.rate);
+    if (isNaN(rateNum) || rateNum < 0) throw new Error('Product rate cannot be negative');
+    var stockNum = (prod.stock !== undefined && prod.stock !== '') ? Number(prod.stock) : 50;
+    if (isNaN(stockNum) || stockNum < 0) throw new Error('Warehouse stock cannot be negative');
+    stockNum = Math.round(stockNum);
+    var cat = String(prod.category || 'Other').trim() || 'Other';
+    var normP = normalizeName_(pName);
+    var existingP = null;
+    for (var i = 0; i < snap.products.length; i++) {
+      if (normalizeName_(snap.products[i].name) === normP) { existingP = snap.products[i]; break; }
+    }
+    if (existingP) {
+      existingP.rate = rateNum;
+      if (prod.category) existingP.category = cat;
+      if (prod.stock !== undefined && prod.stock !== '') existingP.stock = stockNum;
+    } else {
+      snap.products.push({
+        id: prod.id || ('PRD-' + pad(snap.products.length + 1, 3)),
+        slNo: snap.products.length + 1,
+        name: pName,
+        rate: rateNum,
+        category: cat,
+        unit: (pName.toUpperCase().indexOf('BOTTLE') !== -1 || pName.toUpperCase().indexOf('BOOTLE') !== -1) ? 'btl' : 'pkt',
+        stock: stockNum
+      });
+    }
+    var dtAdded = ensureSessionDailyRow_(snap, pName, rateNum);
+    dtAdded.rate = rateNum;
+    dtAdded.salesPrice = roundSession4_(dtAdded.rate * dtAdded.sales);
+  } else if (action === 'UPDATE_PRODUCT_PRICE') {
+    var uName = String(data.name || '').trim();
+    if (!uName) throw new Error('Product name is required');
+    var uRate = Number(data.rate);
+    if (isNaN(uRate) || uRate < 0) throw new Error('Invalid negative or non-numeric rate: ' + data.rate);
+    var uStock = null;
+    if (data.stock !== undefined && data.stock !== null && data.stock !== '') {
+      uStock = Number(data.stock);
+      if (isNaN(uStock) || uStock < 0) throw new Error('Warehouse stock cannot be negative: ' + data.stock);
+      uStock = Math.round(uStock);
+    }
+    var uNorm = normalizeName_(uName);
+    var uProd = null;
+    for (var up = 0; up < snap.products.length; up++) {
+      if (normalizeName_(snap.products[up].name) === uNorm) { uProd = snap.products[up]; break; }
+    }
+    if (!uProd) {
+      applyOpToSessionData_(snap, { action: 'ADD_PRODUCT', product: { name: uName, rate: uRate, category: data.category || 'Other', stock: data.stock } });
+      return;
+    }
+    uProd.rate = uRate;
+    if (data.category) uProd.category = String(data.category).trim();
+    if (uStock !== null) uProd.stock = uStock;
+    var uDt = ensureSessionDailyRow_(snap, uProd.name, uRate);
+    uDt.rate = uRate;
+    uDt.salesPrice = roundSession4_(uDt.rate * uDt.sales);
+  } else if (action === 'UPDATE_PRODUCT_STOCK') {
+    var sName = String(data.name || '').trim();
+    if (!sName) throw new Error('Product name is required');
+    var sStock = Number(data.stock);
+    if (isNaN(sStock) || sStock < 0) throw new Error('Invalid warehouse stock: ' + data.stock);
+    var sNorm = normalizeName_(sName);
+    var sProd = null;
+    for (var sp = 0; sp < snap.products.length; sp++) {
+      if (normalizeName_(snap.products[sp].name) === sNorm) { sProd = snap.products[sp]; break; }
+    }
+    if (!sProd) throw new Error('Product not found: ' + sName);
+    sProd.stock = Math.round(sStock);
+  } else if (action === 'ADD_SHOP') {
+    var sh = data.shop || {};
+    var shName = String(sh.name || '').trim();
+    if (!shName) throw new Error('Shop name is required');
+    var shArea = normalizeArea_(sh.area);
+    var shPhone = sh.phone ? String(sh.phone).trim() : '';
+    var shLm = sh.landmark ? String(sh.landmark).trim() : '';
+    var shBal = Math.max(0, Number(sh.previousBalance) || 0);
+    var usedKeys = {};
+    for (var uk = 0; uk < snap.shops.length; uk++) {
+      if (snap.shops[uk].shopKey) usedKeys[normalizeShopKey_(snap.shops[uk].shopKey)] = true;
+    }
+    var reqKey = normalizeShopKey_(sh.shopKey);
+    var existIdx = findShopIndexInSession_(snap.shops, reqKey, shName, shArea, shLm);
+    if (existIdx !== -1 && (reqKey || normalizeName_(snap.shops[existIdx].landmark) === normalizeName_(shLm))) {
+      if (shPhone) snap.shops[existIdx].phone = shPhone;
+      if (shLm) snap.shops[existIdx].landmark = shLm;
+      if (sh.previousBalance !== undefined) snap.shops[existIdx].previousBalance = roundSession2_(shBal);
+      if (reqKey) snap.shops[existIdx].shopKey = reqKey;
+      return;
+    }
+    var newKey = (reqKey && !usedKeys[reqKey]) ? reqKey : buildShopKey_(shName, shArea, shLm, usedKeys);
+    snap.shops.push({
+      id: sh.id || ('SHP-' + pad(snap.shops.length + 1, 3)),
+      shopKey: newKey,
+      slNo: snap.shops.length + 1,
+      name: shName,
+      area: shArea,
+      landmark: shLm,
+      phone: shPhone,
+      previousBalance: roundSession2_(shBal),
+      totalPurchased: 0,
+      totalPaid: 0
+    });
+  } else if (action === 'UPDATE_SHOP') {
+    var ush = data.shop || {};
+    var oldKey = normalizeShopKey_(data.oldShopKey || ush.oldShopKey || ush.shopKey);
+    var idx = findShopIndexInSession_(snap.shops, oldKey, ush.oldName || ush.name, ush.oldArea || ush.area, ush.oldLandmark);
+    if (idx === -1) throw new Error('Shop not found for update: ' + (ush.name || oldKey));
+    var targetSh = snap.shops[idx];
+    var otherUsed = {};
+    for (var ou = 0; ou < snap.shops.length; ou++) {
+      if (ou !== idx && snap.shops[ou].shopKey) otherUsed[normalizeShopKey_(snap.shops[ou].shopKey)] = true;
+    }
+    var nxtName = String(ush.name || targetSh.name).trim();
+    var nxtArea = normalizeArea_(ush.area || targetSh.area);
+    var nxtPhone = ush.phone !== undefined ? String(ush.phone || '').trim() : targetSh.phone;
+    var nxtLm = ush.landmark !== undefined ? String(ush.landmark || '').trim() : targetSh.landmark;
+    var desiredKey = normalizeShopKey_(data.newShopKey || ush.newShopKey || (oldKey !== normalizeShopKey_(ush.shopKey) ? ush.shopKey : '') || '');
+    var nxtKey = (desiredKey && !otherUsed[desiredKey]) ? desiredKey : buildShopKey_(nxtName, nxtArea, nxtLm, otherUsed);
+    var prevKey = normalizeShopKey_(targetSh.shopKey);
+    targetSh.name = nxtName;
+    targetSh.area = nxtArea;
+    targetSh.phone = nxtPhone;
+    targetSh.landmark = nxtLm;
+    targetSh.shopKey = nxtKey;
+    if (prevKey && nxtKey !== prevKey) {
+      for (var sl = 0; sl < snap.salesLog.length; sl++) {
+        if (normalizeShopKey_(snap.salesLog[sl].shopKey) === prevKey) snap.salesLog[sl].shopKey = nxtKey;
+      }
+      for (var pl = 0; pl < snap.payments.length; pl++) {
+        if (normalizeShopKey_(snap.payments[pl].shopKey) === prevKey) snap.payments[pl].shopKey = nxtKey;
+      }
+    }
+  } else if (action === 'ADD_SUPPLIER') {
+    var sup = data.supplier || {};
+    var supName = String(sup.name || '').trim();
+    if (!supName) throw new Error('Supplier name is required');
+    var supNorm = normalizeName_(supName);
+    var foundSup = null;
+    for (var isup = 0; isup < snap.suppliers.length; isup++) {
+      if (normalizeName_(snap.suppliers[isup].name) === supNorm) { foundSup = snap.suppliers[isup]; break; }
+    }
+    if (foundSup) {
+      foundSup.contact = sup.contact || '';
+      foundSup.phone = sup.phone || '';
+      foundSup.address = sup.address || '';
+      foundSup.products = sup.products || '';
+    } else {
+      snap.suppliers.push({
+        id: sup.id || ('SUP-' + pad(snap.suppliers.length + 1, 2)),
+        name: supName,
+        contact: sup.contact || '',
+        phone: sup.phone || '',
+        address: sup.address || '',
+        products: sup.products || ''
+      });
+    }
+  } else if (action === 'ADD_DAILY_GOOD') {
+    var dgName = String(data.productName || (data.item && data.item.productName) || '').trim();
+    if (!dgName) throw new Error('Product name is required');
+    var dgQty = Number(data.qty !== undefined ? data.qty : (data.item && data.item.qty));
+    if (isNaN(dgQty) || dgQty <= 0 || Math.floor(dgQty) !== dgQty) throw new Error('Quantity to add must be a positive whole number');
+    var dgNorm = normalizeName_(dgName);
+    var dgProd = null;
+    for (var idg = 0; idg < snap.products.length; idg++) {
+      if (normalizeName_(snap.products[idg].name) === dgNorm) { dgProd = snap.products[idg]; break; }
+    }
+    if (!dgProd) throw new Error('Product not found in warehouse: ' + dgName);
+    if (dgProd.stock < dgQty) throw new Error('Insufficient warehouse stock for ' + dgProd.name + ' (Available: ' + dgProd.stock + ')');
+    dgProd.stock -= dgQty;
+    var dgRow = ensureSessionDailyRow_(snap, dgProd.name, dgProd.rate);
+    dgRow.rate = dgProd.rate || dgRow.rate;
+    dgRow.taken += dgQty;
+    dgRow.return = Math.max(0, dgRow.taken - dgRow.sales);
+    dgRow.salesPrice = roundSession4_(dgRow.rate * dgRow.sales);
+  } else if (action === 'REMOVE_DAILY_GOOD') {
+    var rmName = String(data.productName || (data.item && data.item.productName) || '').trim();
+    if (!rmName) throw new Error('Product name is required');
+    var rmRow = ensureSessionDailyRow_(snap, rmName, 0);
+    var maxRem = Math.max(0, rmRow.taken - rmRow.sales);
+    if (maxRem === 0) {
+      if (rmRow.taken > 0 && rmRow.sales > 0) throw new Error('Cannot remove ' + rmRow.productName + ': all ' + rmRow.taken + ' taken units are already sold');
+      return;
+    }
+    var remQty = (data.qty !== undefined && data.qty !== null && data.qty !== '') ? Number(data.qty) : maxRem;
+    if (isNaN(remQty) || remQty <= 0 || Math.floor(remQty) !== remQty) throw new Error('Quantity to remove must be a positive whole number');
+    if (remQty > maxRem) throw new Error('Cannot remove ' + remQty + ' of ' + rmRow.productName + ' (' + rmRow.sales + ' already sold; max removable: ' + maxRem + ')');
+    var rmNorm = normalizeName_(rmRow.productName);
+    for (var irm = 0; irm < snap.products.length; irm++) {
+      if (normalizeName_(snap.products[irm].name) === rmNorm) { snap.products[irm].stock += remQty; break; }
+    }
+    rmRow.taken -= remQty;
+    rmRow.return = Math.max(0, rmRow.taken - rmRow.sales);
+    rmRow.salesPrice = roundSession4_(rmRow.rate * rmRow.sales);
+  } else if (action === 'UPDATE_DAILY_TAKEN' || action === 'SET_DAILY_GOODS') {
+    var recWh = (action === 'SET_DAILY_GOODS') ? true : !!data.reconcileWarehouse;
+    var dtItems = data.items || [];
+    for (var v = 0; v < dtItems.length; v++) {
+      var chk = dtItems[v];
+      var chkRow = null;
+      for (var cdt = 0; cdt < snap.dailyTaken.length; cdt++) {
+        if (normalizeName_(snap.dailyTaken[cdt].productName) === normalizeName_(chk.productName)) { chkRow = snap.dailyTaken[cdt]; break; }
+      }
+      var curT = chkRow ? chkRow.taken : 0;
+      var curS = chkRow ? chkRow.sales : 0;
+      var nxtT = chk.taken !== undefined ? Math.max(0, Number(chk.taken) || 0) : curT;
+      var nxtS = chk.sales !== undefined ? Math.max(0, Number(chk.sales) || 0) : curS;
+      if ((nxtT !== curT || nxtS !== curS) && nxtT < nxtS) {
+        throw new Error('Taken quantity for ' + chk.productName + ' cannot be less than sold (' + nxtS + ')');
+      }
+      if (recWh) {
+        var neededWh = nxtT - curT;
+        if (neededWh > 0) {
+          var whP = null;
+          for (var pw = 0; pw < snap.products.length; pw++) {
+            if (normalizeName_(snap.products[pw].name) === normalizeName_(chk.productName)) { whP = snap.products[pw]; break; }
+          }
+          if (!whP || whP.stock < neededWh) {
+            throw new Error('Insufficient warehouse stock for ' + chk.productName + ' (Available: ' + (whP ? whP.stock : 0) + ')');
+          }
+        }
+      }
+    }
+    for (var u = 0; u < dtItems.length; u++) {
+      var itU = dtItems[u];
+      if (!itU || !itU.productName) continue;
+      var targetDt = ensureSessionDailyRow_(snap, String(itU.productName).trim(), Number(itU.rate) || 0);
+      var tN = itU.taken !== undefined ? Math.max(0, Number(itU.taken) || 0) : targetDt.taken;
+      var sN = itU.sales !== undefined ? Math.max(0, Number(itU.sales) || 0) : targetDt.sales;
+      if (recWh) {
+        var dT = tN - targetDt.taken;
+        if (dT !== 0) {
+          for (var pIdx = 0; pIdx < snap.products.length; pIdx++) {
+            if (normalizeName_(snap.products[pIdx].name) === normalizeName_(itU.productName)) {
+              snap.products[pIdx].stock -= dT;
+              break;
+            }
+          }
+        }
+      }
+      if (itU.rate !== undefined && Number(itU.rate) > 0) targetDt.rate = Number(itU.rate);
+      targetDt.taken = tN;
+      targetDt.sales = sN;
+      targetDt.return = Math.max(0, tN - sN);
+      targetDt.salesPrice = roundSession4_(targetDt.rate * sN);
+    }
+  } else if (action === 'RESET_DAILY_GOODS') {
+    for (var rdt = 0; rdt < snap.dailyTaken.length; rdt++) {
+      var entry = snap.dailyTaken[rdt];
+      var unsold = Math.max(0, (Number(entry.taken) || 0) - (Number(entry.sales) || 0));
+      if (unsold > 0) {
+        for (var rp = 0; rp < snap.products.length; rp++) {
+          if (normalizeName_(snap.products[rp].name) === normalizeName_(entry.productName)) {
+            snap.products[rp].stock += unsold;
+            break;
+          }
+        }
+      }
+      entry.taken = 0;
+      entry.sales = 0;
+      entry.return = 0;
+      entry.salesPrice = 0;
+    }
+  } else if (action === 'RECORD_SALE') {
+    var sale = data.sale;
+    if (!sale) throw new Error('Sale payload is required');
+    var billId = String(sale.id || ('BILL-' + Date.now())).trim();
+    var items = (sale.items && sale.items.length) ? sale.items : [];
+    var dateIso = formatIstDateTime_(resolveAuthoritativeEventMs_(sale.date));
+    var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
+    var amountPaid = Math.max(0, Number(sale.amountPaid) || 0);
+    var remainingBalance = Math.max(0, Number(sale.remainingBalance) || 0);
+    var cashType = sale.paymentMode || 'Cash';
+
+    var reqByNorm = {};
+    var nameByNorm = {};
+    for (var iv = 0; iv < items.length; iv++) {
+      var qv = Math.max(0, Number(items[iv].qty) || 0);
+      if (qv <= 0) continue;
+      var nv = normalizeName_(items[iv].name);
+      reqByNorm[nv] = (reqByNorm[nv] || 0) + qv;
+      nameByNorm[nv] = items[iv].name;
+    }
+    var deficitByNorm = {};
+    for (var nk in reqByNorm) {
+      if (!Object.prototype.hasOwnProperty.call(reqByNorm, nk)) continue;
+      var dtChk = null;
+      for (var idtc = 0; idtc < snap.dailyTaken.length; idtc++) {
+        if (normalizeName_(snap.dailyTaken[idtc].productName) === nk) { dtChk = snap.dailyTaken[idtc]; break; }
+      }
+      var availDaily = dtChk ? Math.max(0, dtChk.taken - dtChk.sales) : 0;
+      if (reqByNorm[nk] > availDaily) {
+        var needed = reqByNorm[nk] - availDaily;
+        var prodFound = null;
+        for (var ipf = 0; ipf < snap.products.length; ipf++) {
+          if (normalizeName_(snap.products[ipf].name) === nk) { prodFound = snap.products[ipf]; break; }
+        }
+        if (prodFound) {
+          if (prodFound.stock < needed) {
+            throw new Error('Insufficient stock for ' + prodFound.name + ' (Daily left: ' + availDaily + ', Warehouse: ' + prodFound.stock + ', Requested: ' + reqByNorm[nk] + ')');
+          }
+          deficitByNorm[nk] = needed;
+        }
+      }
+    }
+    for (var dk in deficitByNorm) {
+      if (!Object.prototype.hasOwnProperty.call(deficitByNorm, dk)) continue;
+      for (var dwp = 0; dwp < snap.products.length; dwp++) {
+        if (normalizeName_(snap.products[dwp].name) === dk) {
+          snap.products[dwp].stock -= deficitByNorm[dk];
+          break;
+        }
+      }
+    }
+    var shopIdx = findShopIndexInSession_(snap.shops, sale.shopKey, sale.shopName, sale.area, sale.landmark);
+    var resolvedKey = normalizeShopKey_(sale.shopKey);
+    if (shopIdx !== -1) {
+      snap.shops[shopIdx].previousBalance = roundSession2_(remainingBalance);
+      resolvedKey = normalizeShopKey_(snap.shops[shopIdx].shopKey) || resolvedKey;
+    }
+    var sessItemsSub = 0;
+    for (var ssub = 0; ssub < items.length; ssub++) {
+      sessItemsSub += (Math.max(0, Number(items[ssub].qty) || 0) * Math.max(0, Number(items[ssub].rate) || 0));
+    }
+    sessItemsSub = roundSession2_(sessItemsSub);
+    var sessNetPayable = (sale.totalAmount !== undefined && sale.totalAmount !== '' && !isNaN(Number(sale.totalAmount)))
+      ? roundSession2_(sale.totalAmount)
+      : roundSession2_(sessItemsSub + prevBal);
+
+    if (items.length === 0) {
+      snap.salesLog.push({
+        date: dateIso,
+        id: billId,
+        shopName: sale.shopName || '',
+        area: sale.area || '',
+        productName: '',
+        qty: 0,
+        remainingStock: 0,
+        total: roundSession2_(sale.subtotal || 0),
+        amountPaid: amountPaid,
+        balance: remainingBalance,
+        cashType: cashType,
+        shopKey: resolvedKey,
+        netPayable: sessNetPayable
+      });
+    } else {
+      for (var si = 0; si < items.length; si++) {
+        var sIt = items[si];
+        var sQty = Math.max(0, Number(sIt.qty) || 0);
+        var sRate = Number(sIt.rate) || 0;
+        var sNorm = normalizeName_(sIt.name);
+        var sDt = ensureSessionDailyRow_(snap, sIt.name, sRate);
+        var addDef = deficitByNorm[sNorm] || 0;
+        if (addDef > 0) deficitByNorm[sNorm] = 0;
+        var effRate = sDt.rate > 0 ? sDt.rate : sRate;
+        sDt.taken += addDef;
+        sDt.sales += sQty;
+        if (sDt.sales > sDt.taken) sDt.taken = sDt.sales;
+        sDt.return = Math.max(0, sDt.taken - sDt.sales);
+        sDt.salesPrice = roundSession4_(effRate * sDt.sales);
+        var lineTot = roundSession2_(sQty * sRate);
+        snap.salesLog.push({
+          date: dateIso,
+          id: billId,
+          shopName: sale.shopName || '',
+          area: sale.area || '',
+          productName: sIt.name || '',
+          qty: sQty,
+          remainingStock: sDt.return,
+          total: lineTot,
+          amountPaid: si === 0 ? amountPaid : 0,
+          balance: si === 0 ? remainingBalance : 0,
+          cashType: cashType,
+          shopKey: resolvedKey,
+          netPayable: si === 0 ? sessNetPayable : 0
+        });
+      }
+    }
+  } else if (action === 'RECORD_PAYMENT') {
+    var pay = data.payment;
+    if (!pay) throw new Error('Payment payload is required');
+    if (!pay.shopName && !pay.shopKey) throw new Error('Shop name or Shop ID is required');
+    var payAmt = Number(pay.amount) || 0;
+    if (isNaN(payAmt) || payAmt <= 0) throw new Error('Payment amount must be greater than 0');
+    var nextPayBal = (pay.remainingBalance !== undefined && pay.remainingBalance !== '' && !isNaN(Number(pay.remainingBalance)))
+      ? Math.max(0, roundSession2_(pay.remainingBalance))
+      : null;
+    var pShopIdx = findShopIndexInSession_(snap.shops, pay.shopKey, pay.shopName, pay.area, pay.landmark);
+    var pResolvedKey = normalizeShopKey_(pay.shopKey);
+    if (pShopIdx !== -1) {
+      var curBal = Number(snap.shops[pShopIdx].previousBalance) || 0;
+      snap.shops[pShopIdx].previousBalance = nextPayBal !== null ? nextPayBal : Math.max(0, roundSession2_(curBal - payAmt));
+      pResolvedKey = normalizeShopKey_(snap.shops[pShopIdx].shopKey) || pResolvedKey;
+    }
+    snap.payments.push({
+      date: formatIstDateTime_(resolveAuthoritativeEventMs_(pay.date)),
+      id: pay.id || ('PAY-' + Date.now()),
+      shopName: pay.shopName || '',
+      amount: payAmt,
+      notes: pay.notes || '',
+      mode: pay.mode || 'Cash',
+      shopKey: pResolvedKey
+    });
+  } else if (action === 'SYNC_ALL') {
+    if (Array.isArray(data.products)) {
+      for (var spIdx = 0; spIdx < data.products.length; spIdx++) {
+        applyOpToSessionData_(snap, { action: 'ADD_PRODUCT', product: data.products[spIdx] });
+      }
+    }
+    if (Array.isArray(data.shops)) {
+      for (var ssIdx = 0; ssIdx < data.shops.length; ssIdx++) {
+        applyOpToSessionData_(snap, { action: 'ADD_SHOP', shop: data.shops[ssIdx] });
+      }
+    }
+    if (Array.isArray(data.dailyTaken)) {
+      applyOpToSessionData_(snap, { action: 'UPDATE_DAILY_TAKEN', items: data.dailyTaken, reconcileWarehouse: false });
+    }
+    if (Array.isArray(data.suppliers)) {
+      for (var suIdx = 0; suIdx < data.suppliers.length; suIdx++) {
+        applyOpToSessionData_(snap, { action: 'ADD_SUPPLIER', supplier: data.suppliers[suIdx] });
+      }
+    }
+  } else {
+    throw new Error('Unknown session action: ' + action);
+  }
+}
+
+function buildSharedSessionResponse_(session, extras) {
+  var res = {
+    status: 'success',
+    version: API_VERSION,
+    sessionSupported: true,
+    mode: 'shared-session',
+    sessionSeq: session.sessionSeq || 0,
+    dirtyCount: (session.pendingOps || []).length,
+    lastSheetFlushAt: (session.meta && session.meta.lastSheetFlushAt) || null,
+    lastOpAt: (session.meta && session.meta.lastOpAt) || null,
+    baseSyncVersion: (session.meta && session.meta.baseSyncVersion) || getSyncVersion_(),
+    products: session.data.products,
+    shops: session.data.shops,
+    dailyTaken: session.data.dailyTaken,
+    salesLog: session.data.salesLog,
+    payments: session.data.payments,
+    suppliers: session.data.suppliers,
+    timestamp: new Date().toISOString()
+  };
+  if (extras) {
+    for (var k in extras) {
+      if (Object.prototype.hasOwnProperty.call(extras, k)) res[k] = extras[k];
+    }
+  }
+  return res;
+}
+
+function getSharedSessionStatus_(ss) {
+  var cached = readSharedSessionCache_();
+  if (cached && cached.meta) {
+    return {
+      status: 'success',
+      version: API_VERSION,
+      sessionSupported: true,
+      cacheWarm: true,
+      sessionSeq: cached.sessionSeq || 0,
+      dirtyCount: (cached.pendingOps || []).length,
+      lastSheetFlushAt: cached.meta.lastSheetFlushAt || null,
+      lastOpAt: cached.meta.lastOpAt || null,
+      baseSyncVersion: cached.meta.baseSyncVersion || getSyncVersion_(),
+      timestamp: new Date().toISOString()
+    };
+  }
+  var stored = loadSharedSessionProps_();
+  return {
+    status: 'success',
+    version: API_VERSION,
+    sessionSupported: true,
+    cacheWarm: false,
+    sessionSeq: Number(stored.meta.sessionSeq) || 0,
+    dirtyCount: (stored.pendingOps || []).length,
+    lastSheetFlushAt: stored.meta.lastSheetFlushAt || null,
+    lastOpAt: stored.meta.lastOpAt || null,
+    baseSyncVersion: stored.meta.baseSyncVersion || getSyncVersion_(),
+    timestamp: new Date().toISOString()
+  };
+}
+
+function getSharedSessionDelta_(ss, sinceSeqParam, force) {
+  var currentSyncCounter = String(getSyncVersion_());
+  if (!force) {
+    var cached = readSharedSessionCache_();
+    var cachedSyncCounter = cached && cached.meta && cached.meta.baseSyncVersion
+      ? String(cached.meta.baseSyncVersion).split('-')[0]
+      : '';
+    if (cached && cached.data && cached.meta && cachedSyncCounter === currentSyncCounter) {
+      if (sinceSeqParam !== '' && Number(sinceSeqParam) === Number(cached.sessionSeq || 0)) {
+        return {
+          status: 'success',
+          version: API_VERSION,
+          sessionSupported: true,
+          mode: 'shared-session',
+          changed: false,
+          sessionSeq: cached.sessionSeq || 0,
+          dirtyCount: (cached.pendingOps || []).length,
+          lastSheetFlushAt: cached.meta.lastSheetFlushAt || null,
+          lastOpAt: cached.meta.lastOpAt || null,
+          baseSyncVersion: cached.meta.baseSyncVersion || currentSyncCounter,
+          timestamp: new Date().toISOString()
+        };
+      }
+      return buildSharedSessionResponse_(cached, { changed: true });
+    }
+  }
+  return withScriptLock_(function() {
+    var curCounter = String(getSyncVersion_());
+    var session = loadOrBootstrapSharedSession_(ss, !!force);
+    var sessSyncCounter = session && session.meta && session.meta.baseSyncVersion
+      ? String(session.meta.baseSyncVersion).split('-')[0]
+      : '';
+    if (!force && sessSyncCounter !== curCounter) {
+      return refreshSharedSessionFromSheet_(ss, {});
+    }
+    if (!force && sinceSeqParam !== '' && Number(sinceSeqParam) === Number(session.sessionSeq || 0)) {
+      return {
+        status: 'success',
+        version: API_VERSION,
+        sessionSupported: true,
+        mode: 'shared-session',
+        changed: false,
+        sessionSeq: session.sessionSeq || 0,
+        dirtyCount: (session.pendingOps || []).length,
+        lastSheetFlushAt: session.meta.lastSheetFlushAt || null,
+        lastOpAt: session.meta.lastOpAt || null,
+        baseSyncVersion: session.meta.baseSyncVersion || curCounter,
+        timestamp: new Date().toISOString()
+      };
+    }
+    return buildSharedSessionResponse_(session, { changed: true });
+  });
+}
+
+function pushSharedSessionOp_(ss, opOrOps) {
+  var ops = Array.isArray(opOrOps) ? opOrOps : (opOrOps ? [opOrOps] : []);
+  if (ops.length === 0) throw new Error('Missing shared session operation');
+
+  var session = loadOrBootstrapSharedSession_(ss, false);
+  var candidateData = JSON.parse(JSON.stringify(session.data));
+  var appliedMap = {};
+  var prevApplied = (session.meta && Array.isArray(session.meta.appliedOpIds)) ? session.meta.appliedOpIds : [];
+  for (var a = 0; a < prevApplied.length; a++) appliedMap[prevApplied[a]] = true;
+
+  var nowIso = new Date().toISOString();
+  var nextSeq = Number(session.sessionSeq) || 0;
+  var newPending = (session.pendingOps || []).slice();
+  var newAppliedIds = prevApplied.slice();
+  var appliedCount = 0;
+  var duplicateCount = 0;
+  var baseSeqMismatch = false;
+
+  for (var i = 0; i < ops.length; i++) {
+    var rawOp = ops[i];
+    if (!rawOp || !rawOp.action) throw new Error('Invalid shared session op at index ' + i);
+    var opId = String(rawOp.opId || ('OP-' + Date.now() + '-' + i)).trim();
+    if (appliedMap[opId]) {
+      duplicateCount++;
+      continue;
+    }
+    if (rawOp.baseSeq !== undefined && Number(rawOp.baseSeq) < nextSeq) {
+      baseSeqMismatch = true;
+    }
+    // Deep clone op so client retries never mutate journaled entry
+    var cleanPayload = JSON.parse(JSON.stringify(rawOp));
+    applyOpToSessionData_(candidateData, cleanPayload);
+    nextSeq++;
+    newPending.push({
+      seq: nextSeq,
+      opId: opId,
+      clientId: rawOp.clientId ? String(rawOp.clientId) : '',
+      timestamp: nowIso,
+      payload: cleanPayload
+    });
+    appliedMap[opId] = true;
+    newAppliedIds.push(opId);
+    appliedCount++;
+  }
+
+  if (appliedCount > 0) {
+    session.data = candidateData;
+    session.sessionSeq = nextSeq;
+    session.pendingOps = newPending;
+    session.meta.sessionSeq = nextSeq;
+    session.meta.lastOpAt = nowIso;
+    session.meta.appliedOpIds = newAppliedIds.slice(-250);
+    saveSharedSessionProps_(session.meta, session.pendingOps);
+    writeSharedSessionCache_(session);
+  }
+
+  return buildSharedSessionResponse_(session, {
+    appliedCount: appliedCount,
+    duplicateCount: duplicateCount,
+    baseSeqMismatch: baseSeqMismatch,
+    duplicate: appliedCount === 0 && duplicateCount > 0
+  });
+}
+
+function flushSharedSessionToSheet_(ss, options) {
+  var session = loadOrBootstrapSharedSession_(ss, false);
+  var pending = (session.pendingOps || []).slice();
+  var flushedMap = {};
+  var prevFlushed = (session.meta && Array.isArray(session.meta.flushedOpIds)) ? session.meta.flushedOpIds : [];
+  for (var f = 0; f < prevFlushed.length; f++) flushedMap[prevFlushed[f]] = true;
+
+  var flushedThisRun = [];
+  var remainingOps = [];
+  var firstError = null;
+
+  for (var i = 0; i < pending.length; i++) {
+    var entry = pending[i];
+    if (!entry || !entry.payload) continue;
+    if (entry.opId && flushedMap[entry.opId]) continue;
+
+    if (firstError) {
+      remainingOps.push(entry);
+      continue;
+    }
+    try {
+      var res = dispatchSheetMutation_(ss, entry.payload);
+      if (!res || res.status !== 'success') {
+        throw new Error((res && res.message) || ('Failed flushing ' + entry.payload.action));
+      }
+      if (entry.opId) {
+        flushedMap[entry.opId] = true;
+        flushedThisRun.push(entry.opId);
+      }
+    } catch (err) {
+      firstError = err;
+      remainingOps.push(entry);
+    }
+  }
+
+  if (flushedThisRun.length > 0) {
+    session.meta.flushedOpIds = prevFlushed.concat(flushedThisRun).slice(-250);
+  }
+
+  if (firstError) {
+    session.pendingOps = remainingOps;
+    saveSharedSessionProps_(session.meta, session.pendingOps);
+    writeSharedSessionCache_(session);
+    throw firstError;
+  }
+
+  var nowIso = new Date().toISOString();
+  session.pendingOps = [];
+  session.meta.lastSheetFlushAt = nowIso;
+  invalidateAllCache_();
+  var baseline = buildBaselineSessionData_(ss);
+  session.meta.baseSyncVersion = baseline.baseSyncVersion;
+  session.data = baseline.data;
+  session.sessionSeq = (Number(session.sessionSeq) || 0) + 1;
+  session.meta.sessionSeq = session.sessionSeq;
+  saveSharedSessionProps_(session.meta, []);
+  writeSharedSessionCache_(session);
+
+  return buildSharedSessionResponse_(session, {
+    flushedCount: flushedThisRun.length,
+    message: 'Committed ' + flushedThisRun.length + ' shared session update(s) to Google Sheet'
+  });
+}
+
+function refreshSharedSessionFromSheet_(ss, options) {
+  var opts = options || {};
+  if (opts.flushFirst) {
+    return flushSharedSessionToSheet_(ss, opts);
+  }
+  if (opts.discardPending) {
+    var stored = loadSharedSessionProps_();
+    stored.meta.lastSheetFlushAt = stored.meta.lastSheetFlushAt || new Date().toISOString();
+    saveSharedSessionProps_(stored.meta, []);
+  }
+  var refreshed = loadOrBootstrapSharedSession_(ss, true);
+  refreshed.sessionSeq = (Number(refreshed.sessionSeq) || 0) + 1;
+  refreshed.meta.sessionSeq = refreshed.sessionSeq;
+  saveSharedSessionProps_(refreshed.meta, refreshed.pendingOps);
+  writeSharedSessionCache_(refreshed);
+  return buildSharedSessionResponse_(refreshed, { refreshedFromSheet: true, changed: true });
+}
+
+function resetSharedSession_(ss) {
+  var nextMeta = {
+    sessionSeq: 1,
+    baseSyncVersion: getSyncVersion_(),
+    lastSheetFlushAt: new Date().toISOString(),
+    lastOpAt: null,
+    appliedOpIds: [],
+    flushedOpIds: []
+  };
+  saveSharedSessionProps_(nextMeta, []);
+  var refreshed = loadOrBootstrapSharedSession_(ss, true);
+  return buildSharedSessionResponse_(refreshed, { reset: true });
 }

@@ -15,7 +15,9 @@ function renderShopsView() {
   const currentRoute = state.activeRoute;
   const routeFiltered = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
   const dueShopsInRoute = routeFiltered.filter(s => (Number(s.previousBalance) || 0) > 0);
+  const remindableDueShops = dueShopsInRoute.filter(s => Boolean(formatWhatsAppPhone(s.phone)));
   const totalRouteDue = roundMoney(dueShopsInRoute.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0));
+  const dupShopNames = getShopDuplicateNameSet(state.shops);
 
   const query = (state.shopSearchQuery || '').toLowerCase().trim();
   const list = routeFiltered.filter(s => {
@@ -23,7 +25,6 @@ function renderShopsView() {
     const matchQuery = !query ||
       String(s.name || '').toLowerCase().includes(query) ||
       String(s.landmark || '').toLowerCase().includes(query) ||
-      String(s.shopKey || '').toLowerCase().includes(query) ||
       String(s.area || '').toLowerCase().includes(query) ||
       String(s.phone || '').toLowerCase().includes(query);
     return matchDue && matchQuery;
@@ -36,10 +37,18 @@ function renderShopsView() {
           <h1 class="text-2xl font-bold text-slate-900">Customer Shops Directory (${state.shops.length} Shops)</h1>
           <p class="text-sm text-slate-500">Tea stalls, bakeries, and coffee bars across delivery routes with live due balances.</p>
         </div>
-        <button type="button" onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
-          <i data-lucide="plus-circle" class="w-4 h-4"></i>
-          <span>Add New Shop</span>
-        </button>
+        <div class="flex flex-wrap gap-2">
+          ${remindableDueShops.length > 0 ? `
+            <button type="button" onclick="openDueRemindersModal()" class="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3.5 py-2.5 rounded-xl text-xs sm:text-sm shadow transition">
+              <i data-lucide="message-circle" class="w-4 h-4"></i>
+              <span>Due Reminders (${remindableDueShops.length})</span>
+            </button>
+          ` : ''}
+          <button type="button" onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
+            <i data-lucide="plus-circle" class="w-4 h-4"></i>
+            <span>Add New Shop</span>
+          </button>
+        </div>
       </div>
 
       <!-- Shops Dues Summary -->
@@ -72,8 +81,9 @@ function renderShopsView() {
         </div>
 
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3"></i>
-          <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name, landmark, ID or phone..." class="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name, landmark or phone..." class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <button type="button" id="shops-search-clear" onclick="filterShopsDirectory('')" aria-label="Clear shop search" class="${state.shopSearchQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
       </div>
 
@@ -91,55 +101,84 @@ function renderShopsView() {
                 <th>Actions</th>
               </tr>
             </thead>
-            <tbody>
-              ${list.length === 0 ? `
-                <tr>
-                  <td colspan="6" class="text-center py-8 text-slate-400 text-xs">No matching shops found.</td>
-                </tr>
-              ` : list.map((s, idx) => {
-                const due = roundMoney(s.previousBalance);
-                return `
-                  <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}" data-shop-key="${escapeHtml(s.shopKey || '')}">
-                    <td class="text-slate-400 text-xs">${escapeHtml(s.slNo || idx + 1)}</td>
-                    <td>
-                      <div class="font-bold text-slate-900">${escapeHtml(s.name)}</div>
-                      <div class="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
-                        ${s.landmark ? `<span class="font-medium text-slate-600">${escapeHtml(s.landmark)}</span><span class="text-slate-300">•</span>` : ''}
-                        <span class="font-mono text-[10px] text-slate-400">${escapeHtml(s.shopKey || '')}</span>
-                      </div>
-                    </td>
-                    <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(s.area)}</span></td>
-                    <td class="text-slate-500 text-xs">${s.phone ? escapeHtml(s.phone) : '—'}</td>
-                    <td>
-                      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${due > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700'}">
-                        ${due > 0 ? `Due: ₹${formatCurrency(due)}` : '₹0.00 Cleared'}
-                      </span>
-                    </td>
-                    <td>
-                      <div class="flex items-center gap-1.5">
-                        <button type="button" onclick="startSaleForShop('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
-                          Bill
-                        </button>
-                        <button type="button" onclick="openCollectPaymentModal('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
-                          Pay Dues
-                        </button>
-                        <button type="button" onclick="openEditShopModal('${safeJsArg(s.id)}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Edit Shop / Landmark" aria-label="Edit Shop">
-                          <i data-lucide="pencil" class="w-4 h-4"></i>
-                        </button>
-                        <button type="button" onclick="openShopLedger('${safeJsArg(s.id)}')" class="p-1 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History" aria-label="Ledger History">
-                          <i data-lucide="eye" class="w-4 h-4"></i>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                `;
-              }).join('')}
+            <tbody id="shops-table-body">
+              ${renderShopRowsHtml(list, dupShopNames)}
             </tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+}
+
+function getFilteredShopsList() {
+  const currentRoute = state.activeRoute;
+  const routeFiltered = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
+  const query = (state.shopSearchQuery || '').toLowerCase().trim();
+  return routeFiltered.filter(s => {
+    const matchDue = !state.shopsDueOnly || (Number(s.previousBalance) || 0) > 0;
+    const matchQuery = !query ||
+      String(s.name || '').toLowerCase().includes(query) ||
+      String(s.landmark || '').toLowerCase().includes(query) ||
+      String(s.area || '').toLowerCase().includes(query) ||
+      String(s.phone || '').toLowerCase().includes(query);
+    return matchDue && matchQuery;
+  });
+}
+
+function renderShopRowsHtml(list, dupShopNames) {
+  if (!list || list.length === 0) {
+    return `
+      <tr>
+        <td colspan="6" class="text-center py-8 text-slate-400 text-xs">No matching shops found.</td>
+      </tr>
+    `;
+  }
+  const icons = typeof UI_ICONS !== 'undefined' ? UI_ICONS : { message: 'WA', pencil: 'Edit', eye: 'View' };
+  return list.map((s, idx) => {
+    const due = roundMoney(s.previousBalance);
+    const sMeta = formatShopDisplayMeta(s, dupShopNames);
+    const waDuePhone = due > 0 ? formatWhatsAppPhone(s.phone) : '';
+    return `
+      <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}" data-shop-key="${escapeHtml(s.shopKey || '')}">
+        <td class="text-slate-500 text-xs">${escapeHtml(s.slNo || idx + 1)}</td>
+        <th scope="row" class="font-bold text-slate-900">
+          <div>${escapeHtml(s.name)}</div>
+          ${sMeta.subLabel ? `<div class="text-[11px] font-medium text-slate-500 mt-0.5">${escapeHtml(sMeta.subLabel)}</div>` : ''}
+        </th>
+        <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(sMeta.area)}</span></td>
+        <td class="text-slate-600 text-xs">
+          ${s.phone ? `<a href="tel:${escapeHtml(s.phone)}" class="hover:text-blue-600 font-medium">${escapeHtml(s.phone)}</a>` : '—'}
+        </td>
+        <td>
+          <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${due > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700'}">
+            ${due > 0 ? `Due: ₹${formatCurrency(due)}` : '₹0.00 Cleared'}
+          </span>
+        </td>
+        <td>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="startSaleForShop('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
+              Bill
+            </button>
+            <button type="button" onclick="openCollectPaymentModal('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
+              Pay Dues
+            </button>
+            ${waDuePhone ? `
+              <button type="button" onclick="sendShopDueWhatsApp('${safeJsArg(s.id)}')" title="Send Free WhatsApp Due Reminder" aria-label="Send WhatsApp reminder to ${escapeHtml(s.name)}" class="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg">
+                ${icons.message}
+              </button>
+            ` : ''}
+            <button type="button" onclick="openEditShopModal('${safeJsArg(s.id)}')" class="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg" title="Edit Shop / Landmark" aria-label="Edit Shop">
+              ${icons.pencil}
+            </button>
+            <button type="button" onclick="openShopLedger('${safeJsArg(s.id)}')" class="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History" aria-label="Ledger History">
+              ${icons.eye}
+            </button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
 function setShopTabRoute(route) {
@@ -157,11 +196,24 @@ function toggleShopsDueFilter() {
 
 function filterShopsDirectory(val) {
   state.shopSearchQuery = val || '';
-  renderCurrentTab();
+  const tbody = document.getElementById('shops-table-body');
+  const clearBtn = document.getElementById('shops-search-clear');
   const input = document.getElementById('shops-search-input');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+  if (input && input.value !== state.shopSearchQuery) {
+    input.value = state.shopSearchQuery;
+  }
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.shopSearchQuery);
+  }
+  if (tbody) {
+    tbody.innerHTML = renderShopRowsHtml(getFilteredShopsList(), getShopDuplicateNameSet(state.shops));
+    return;
+  }
+  renderCurrentTab();
+  const refocused = document.getElementById('shops-search-input');
+  if (refocused) {
+    refocused.focus();
+    refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
   if (window.lucide) window.lucide.createIcons();
 }
@@ -189,19 +241,21 @@ function previewShopKey(mode, excludeShopId = '') {
   if (!previewEl) return;
 
   const name = nameEl ? nameEl.value.trim() : '';
-  const area = areaEl ? areaEl.value : 'Tollgate';
+  const area = areaEl ? normalizeAreaName(areaEl.value) : 'Tollgate';
   const landmark = landmarkEl ? landmarkEl.value.trim() : '';
   if (!name) {
-    previewEl.textContent = 'AUTO-GENERATED';
+    previewEl.textContent = 'Separate ledger & billing by Route + Landmark';
     return;
   }
-  const usedKeys = new Set(
-    (state.shops || [])
-      .filter(s => !excludeShopId || s.id !== excludeShopId)
-      .map(s => normalizeShopKey(s.shopKey))
-      .filter(Boolean)
-  );
-  previewEl.textContent = buildShopKey(name, area, landmark, usedKeys);
+  const normName = normalizeProductName(name);
+  const dupCount = (state.shops || []).filter(s => (!excludeShopId || s.id !== excludeShopId) && normalizeProductName(s.name) === normName).length;
+  if (dupCount > 0) {
+    previewEl.textContent = landmark
+      ? `Separate branch active (${area} • ${landmark})`
+      : `${dupCount} shop(s) share this name — add Landmark if needed`;
+  } else {
+    previewEl.textContent = landmark ? `${area} • ${landmark}` : `${area} route`;
+  }
 }
 
 function openAddShopModal() {
@@ -247,8 +301,8 @@ function openAddShopModal() {
           </div>
 
           <div class="bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-            <span class="text-[11px] font-semibold text-slate-600">Distinct Shop ID:</span>
-            <span id="new-shop-key-preview" class="font-mono text-[11px] font-bold text-blue-700">AUTO-GENERATED</span>
+            <span class="text-[11px] font-semibold text-slate-600">Branch Isolation:</span>
+            <span id="new-shop-key-preview" class="text-[11px] font-semibold text-blue-700">Separate ledger &amp; billing by Route + Landmark</span>
           </div>
 
           <div>
@@ -294,7 +348,7 @@ function handleAddShopSubmit(e) {
     normalizeProductName(s.landmark) === normLm
   );
   if (exactDup) {
-    alert(`Shop "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists (ID: ${exactDup.shopKey}). Add a different Landmark to separate them.`);
+    alert(`Shop "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists. Add a different Landmark to separate them.`);
     return;
   }
 
@@ -323,9 +377,9 @@ function handleAddShopSubmit(e) {
   if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'ADD_SHOP', shop: newShop },
-    { successMessage: `Shop "${name}" (${shopKey}) added to Google Sheet!` }
+    { successMessage: `Shop "${name}" (${area}${landmark ? ' • ' + landmark : ''}) added to Google Sheet!` }
   );
-  showToast(`Shop ${name} (${shopKey}) added to ${area} — syncing to sheet...`);
+  showToast(`Shop ${name} added to ${area}${landmark ? ' (' + landmark + ')' : ''} — syncing to sheet...`);
 }
 
 function openEditShopModal(shopId) {
@@ -373,8 +427,8 @@ function openEditShopModal(shopId) {
           </div>
 
           <div class="bg-blue-50/70 border border-blue-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-            <span class="text-[11px] font-semibold text-slate-600">Distinct Shop ID:</span>
-            <span id="edit-shop-key-preview" class="font-mono text-[11px] font-bold text-blue-700">${escapeHtml(shop.shopKey || '')}</span>
+            <span class="text-[11px] font-semibold text-slate-600">Branch Isolation:</span>
+            <span id="edit-shop-key-preview" class="text-[11px] font-semibold text-blue-700">${escapeHtml(shop.area)}${shop.landmark ? ` • ${escapeHtml(shop.landmark)}` : ''}</span>
           </div>
 
           <div class="pt-3 flex gap-2">
@@ -411,7 +465,7 @@ function handleEditShopSubmit(e, shopId) {
     normalizeProductName(s.landmark) === normLm
   );
   if (conflict) {
-    alert(`Another shop named "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists (ID: ${conflict.shopKey}). Add a different Landmark to keep them separate.`);
+    alert(`Another shop named "${name}" in ${area}${landmark ? ' (' + landmark + ')' : ''} already exists. Add a different Landmark to keep them separate.`);
     return;
   }
 
@@ -483,9 +537,9 @@ function handleEditShopSubmit(e, shopId) {
         previousBalance: shop.previousBalance
       }
     },
-    { successMessage: `Shop "${shop.name}" (${shop.shopKey}) updated in Google Sheet!` }
+    { successMessage: `Shop "${shop.name}" (${shop.area}${shop.landmark ? ' • ' + shop.landmark : ''}) updated in Google Sheet!` }
   );
-  showToast(`Updated "${shop.name}" • ID: ${shop.shopKey}`);
+  showToast(`Updated "${shop.name}" (${shop.area}${shop.landmark ? ' • ' + shop.landmark : ''})`);
 }
 
 function openCollectPaymentModal(shopId) {
@@ -512,7 +566,6 @@ function openCollectPaymentModal(shopId) {
         <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
           <div class="font-bold text-slate-900 text-sm">${escapeHtml(shop.name)}</div>
           <div class="text-slate-500">${escapeHtml(shop.area)}${shop.landmark ? ` • ${escapeHtml(shop.landmark)}` : ''}</div>
-          ${shop.shopKey ? `<div class="font-mono text-[10px] text-slate-400 mt-0.5">ID: ${escapeHtml(shop.shopKey)}</div>` : ''}
           <div class="mt-2 flex justify-between font-bold">
             <span class="text-slate-600">Current Outstanding Due:</span>
             <span class="${currentDue > 0 ? 'text-amber-600' : 'text-emerald-600'} text-sm">₹${formatCurrency(currentDue)}</span>
@@ -679,9 +732,9 @@ function openShopLedger(shopId) {
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-lg font-bold text-slate-900">${escapeHtml(shop.name)}</h2>
             <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800">${escapeHtml(shop.area)}</span>
-            ${shop.shopKey ? `<span class="px-2 py-0.5 text-[10px] font-mono font-semibold rounded-full bg-slate-100 text-slate-600">${escapeHtml(shop.shopKey)}</span>` : ''}
+            ${shop.landmark ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-slate-100 text-slate-700">${escapeHtml(shop.landmark)}</span>` : ''}
           </div>
-          <p class="text-xs text-slate-500">${shop.landmark ? `Landmark: ${escapeHtml(shop.landmark)} • ` : ''}Contact: ${escapeHtml(shop.phone || 'Not specified')}</p>
+          <p class="text-xs text-slate-500 mt-0.5">Contact: ${shop.phone ? `<a href="tel:${escapeHtml(shop.phone)}" class="underline text-blue-600 font-medium">${escapeHtml(shop.phone)}</a>` : 'Not specified'}</p>
         </div>
 
         <div class="grid grid-cols-3 gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200 text-center">
@@ -707,9 +760,9 @@ function openShopLedger(shopId) {
             <p class="text-xs text-slate-400 py-2 text-center">No bills recorded yet.</p>
           ` : `
             <div class="space-y-1.5 max-h-40 overflow-y-auto">
-              ${shopSales.slice().reverse().map(s => {
+              ${shopSales.slice().reverse().sort((a, b) => ((parseFlexibleDate(b.date) ? parseFlexibleDate(b.date).getTime() : 0) - (parseFlexibleDate(a.date) ? parseFlexibleDate(a.date).getTime() : 0))).map(s => {
                 const sDate = parseFlexibleDate(s.date);
-                const sDateStr = sDate ? escapeHtml(sDate.toLocaleDateString()) : escapeHtml(s.displayDate || s.date || '');
+                const sDateStr = sDate ? escapeHtml(formatDateTimeIST(sDate)) : escapeHtml(s.displayDate || s.date || '');
                 const subInfo = s.subtotal !== undefined
                   ? `Items: ₹${formatCurrency(s.subtotal)}${Number(s.previousBalance) > 0 ? ` + Prev Due: ₹${formatCurrency(s.previousBalance)}` : ''}`
                   : `${s.items ? s.items.length : 0} item(s)`;
@@ -739,9 +792,9 @@ function openShopLedger(shopId) {
             <p class="text-xs text-slate-400 py-2 text-center">No separate due payments collected yet.</p>
           ` : `
             <div class="space-y-1.5 max-h-36 overflow-y-auto">
-              ${shopPayments.slice().reverse().map(p => {
+              ${shopPayments.slice().reverse().sort((a, b) => ((parseFlexibleDate(b.date) ? parseFlexibleDate(b.date).getTime() : 0) - (parseFlexibleDate(a.date) ? parseFlexibleDate(a.date).getTime() : 0))).map(p => {
                 const pDate = parseFlexibleDate(p.date);
-                const pDateStr = pDate ? escapeHtml(pDate.toLocaleDateString()) : escapeHtml(p.date || '');
+                const pDateStr = pDate ? escapeHtml(formatDateTimeIST(pDate)) : escapeHtml(p.date || '');
                 return `
                   <div class="p-2.5 bg-emerald-50/50 rounded-lg border border-emerald-100 flex justify-between items-center text-xs">
                     <div>
@@ -759,18 +812,114 @@ function openShopLedger(shopId) {
           `}
         </div>
 
-        <div class="pt-3 flex gap-2 border-t border-slate-100">
-          <button type="button" onclick="startSaleForShop('${safeJsArg(shop.id)}'); closeModal();" class="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition">
+        <div class="pt-3 flex flex-wrap gap-2 border-t border-slate-100">
+          <button type="button" onclick="startSaleForShop('${safeJsArg(shop.id)}'); closeModal();" class="flex-1 min-w-[110px] py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition">
             Create New Bill
           </button>
-          <button type="button" onclick="openCollectPaymentModal('${safeJsArg(shop.id)}')" class="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs transition">
+          <button type="button" onclick="openCollectPaymentModal('${safeJsArg(shop.id)}')" class="flex-1 min-w-[90px] py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs transition">
             Pay Dues
           </button>
+          ${roundMoney(shop.previousBalance) > 0 ? `
+            <button type="button" onclick="sendShopDueWhatsApp('${safeJsArg(shop.id)}')" class="flex-1 min-w-[120px] py-2 bg-slate-800 hover:bg-slate-900 text-white font-semibold rounded-xl text-xs transition inline-flex items-center justify-center gap-1">
+              <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+              <span>WhatsApp Reminder</span>
+            </button>
+          ` : ''}
         </div>
       </div>
     </div>
   `;
   if (window.lucide) window.lucide.createIcons();
+}
+
+function buildDueReminderMessage(shop) {
+  const bizName = ((state.settings && state.settings.shopName) || 'Mohana Traders').toUpperCase();
+  const bizPhone = (state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE;
+  const due = formatCurrency(roundMoney(shop.previousBalance));
+  const loc = shop.landmark ? `${shop.area} - ${shop.landmark}` : shop.area;
+  return [
+    `*${bizName} - Payment Due Reminder*`,
+    `Hello *${shop.name}* (${loc}),`,
+    `Your current pending balance is *Rs.${due}*.`,
+    `Kindly settle on next delivery or UPI / Cash.`,
+    `Contact: ${bizPhone}`
+  ].join('\n');
+}
+
+function sendShopDueWhatsApp(shopId) {
+  const shop = (state.shops || []).find(s => s.id === shopId);
+  if (!shop) return;
+  const text = buildDueReminderMessage(shop);
+  const url = buildWhatsAppChatUrl(shop.phone, text);
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(url, '_blank');
+  }
+  return url;
+}
+
+const dueReminderSentIds = new Set();
+
+function openDueRemindersModal() {
+  const routeFiltered = state.activeRoute === 'All'
+    ? state.shops
+    : state.shops.filter(s => s.area === state.activeRoute);
+  const list = routeFiltered
+    .filter(s => roundMoney(s.previousBalance) > 0 && Boolean(formatWhatsAppPhone(s.phone)))
+    .sort((a, b) => roundMoney(b.previousBalance) - roundMoney(a.previousBalance));
+
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Free WhatsApp Due Reminders">
+      <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+
+        <div>
+          <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+            <i data-lucide="message-circle" class="w-5 h-5 text-emerald-600"></i>
+            <span>Free WhatsApp Due Reminders (${list.length})</span>
+          </h2>
+          <p class="text-xs text-slate-500 mt-0.5">₹0.00 cost: Tap Send beside any shop to open their pre-filled WhatsApp chat directly.</p>
+        </div>
+
+        ${list.length === 0 ? `
+          <div class="text-center py-8 text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+            No pending-due shops have a saved phone number in this route yet.
+          </div>
+        ` : `
+          <div class="space-y-2 max-h-96 overflow-y-auto pr-1">
+            ${list.map(s => {
+              const sent = dueReminderSentIds.has(s.id);
+              return `
+                <div class="p-3 rounded-xl border ${sent ? 'bg-emerald-50/50 border-emerald-200' : 'bg-slate-50 border-slate-200'} flex items-center justify-between gap-3 text-xs">
+                  <div class="min-w-0">
+                    <div class="font-bold text-slate-900 truncate">${escapeHtml(s.name)}</div>
+                    <div class="text-[11px] text-slate-500 truncate">${escapeHtml(s.area)}${s.landmark ? ` • ${escapeHtml(s.landmark)}` : ''} • ${escapeHtml(s.phone)}</div>
+                    <div class="font-bold text-amber-700 mt-0.5">Due: ₹${formatCurrency(s.previousBalance)}</div>
+                  </div>
+                  <button type="button" onclick="triggerQueuedDueReminder('${safeJsArg(s.id)}')" class="px-3 py-2 rounded-xl font-bold text-xs whitespace-nowrap transition ${
+                    sent ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm'
+                  }">
+                    ${sent ? 'Sent ✓ (Resend)' : 'Send WhatsApp'}
+                  </button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function triggerQueuedDueReminder(shopId) {
+  dueReminderSentIds.add(shopId);
+  sendShopDueWhatsApp(shopId);
+  openDueRemindersModal();
 }
 
 // -------------------------------------------------------------

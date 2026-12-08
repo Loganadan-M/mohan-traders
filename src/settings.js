@@ -11,7 +11,7 @@ function renderSettingsView() {
   const backendVer = Number(state.settings && state.settings.backendVersion) || 0;
   const needsScriptUpgrade = state.backendUnsupportedAction || (backendVer > 0 && backendVer < 8);
   const lastSyncStr = state.settings.lastSync
-    ? new Date(state.settings.lastSync).toLocaleString()
+    ? (formatDateTimeIST(state.settings.lastSync) || state.settings.lastSync)
     : 'Not synced yet';
 
   return `
@@ -19,6 +19,58 @@ function renderSettingsView() {
       <div>
         <h1 class="text-2xl font-bold text-slate-900">Google Sheet Sync &amp; System Settings</h1>
         <p class="text-sm text-slate-500">Connect directly with your Google Sheet for 100% free, two-way automated data storage.</p>
+      </div>
+
+      <!-- Shared Live Cross-Device Session Engine -->
+      <div class="bg-white p-6 rounded-2xl border border-indigo-200/80 shadow-sm space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div class="flex items-center gap-3">
+            <div class="p-2.5 bg-indigo-50 text-indigo-600 rounded-xl">
+              <i data-lucide="zap" class="w-6 h-6"></i>
+            </div>
+            <div>
+              <h2 class="font-bold text-slate-900 text-base">Real-Time Shared Session (Fast Cross-Device Cache + Thread Lock)</h2>
+              <p class="text-xs text-slate-500">Syncs all Mobile &amp; Desktop apps in milliseconds with zero instant Google Sheet writes, using idempotent atomic replay onto Sheets.</p>
+            </div>
+          </div>
+          <button type="button" id="toggle-shared-session-btn" onclick="toggleSharedSessionMode(${!Boolean(state.settings && state.settings.sharedSessionEnabled)})" class="px-4 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap shadow-sm ${
+            (state.settings && state.settings.sharedSessionEnabled)
+              ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+              : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+          }">
+            ${(state.settings && state.settings.sharedSessionEnabled) ? 'Shared Session: ON' : 'Enable Shared Session'}
+          </button>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Sync Mode</span>
+            <span class="font-bold text-slate-900 mt-0.5 block">${(state.settings && state.settings.sharedSessionEnabled) ? 'Shared Live Session' : 'Direct Sheet Sync'}</span>
+          </div>
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Session Sequence</span>
+            <span class="font-bold text-indigo-700 mt-0.5 block">#${Number(state.settings && state.settings.sharedSessionSeq) || 0}</span>
+          </div>
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Unflushed Ops</span>
+            <span class="font-bold ${(Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'} mt-0.5 block">${Number(state.settings && state.settings.sharedSessionDirtyCount) || 0} Pending</span>
+          </div>
+          <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <span class="block text-[10px] font-semibold text-slate-400 uppercase">Last Sheet Commit</span>
+            <span class="font-bold text-slate-700 mt-0.5 block truncate">${state.settings && state.settings.lastSheetFlushAt ? escapeHtml(formatTimeIST(state.settings.lastSheetFlushAt) || state.settings.lastSheetFlushAt) : 'Not committed yet'}</span>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <button type="button" id="flush-shared-session-btn" onclick="flushSharedSessionToSheet({ interactive: true })" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs shadow-sm transition">
+            <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
+            <span>Commit Session to Google Sheet${(Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}</span>
+          </button>
+          <button type="button" onclick="refreshSharedSessionFromSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs transition">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            <span>Merge Manual Sheet Edits into Session</span>
+          </button>
+        </div>
       </div>
 
       <!-- Google Sheet Connection Box -->
@@ -107,13 +159,26 @@ function renderSettingsView() {
         </div>
       </div>
 
-      <!-- Deployment Guide Box -->
-      <div class="bg-slate-50 p-6 rounded-2xl border border-slate-200/80 space-y-4">
+      <!-- Free WhatsApp Messaging & PDF Guide -->
+      <div class="bg-emerald-50/60 p-6 rounded-2xl border border-emerald-200/80 space-y-3">
         <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
-          <i data-lucide="help-circle" class="w-4 h-4 text-blue-600"></i>
-          <span>How to connect or update your Google Sheet script:</span>
+          <i data-lucide="message-circle" class="w-4 h-4 text-emerald-600"></i>
+          <span>Free ₹0.00 WhatsApp PDF Billing &amp; Due Reminder Workflow</span>
         </h3>
-        <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600">
+        <ul class="list-disc list-inside space-y-1 text-xs text-slate-700">
+          <li><strong>1-Tap Print-Matched PDF:</strong> Opening any receipt lets you send the formatted thermal PDF directly to WhatsApp on Mobile (Web Share) or save + open customer chat on Desktop.</li>
+          <li><strong>Direct Customer Chat:</strong> Shops with saved mobile numbers open <code>wa.me/91...</code> directly in that shop's chat — zero Meta Business API template fees.</li>
+          <li><strong>Free Due Reminders Queue:</strong> Use <strong>Shops &rarr; Due Reminders</strong> to step through all overdue shops in seconds without paid messaging APIs.</li>
+        </ul>
+      </div>
+
+      <!-- Deployment Guide Box (Collapsible) -->
+      <details class="bg-slate-50 p-5 rounded-2xl border border-slate-200/80">
+        <summary class="cursor-pointer font-bold text-slate-900 text-sm flex items-center gap-2 select-none">
+          <i data-lucide="help-circle" class="w-4 h-4 text-blue-600"></i>
+          <span>How to connect or update your Google Sheet script (Setup Steps)</span>
+        </summary>
+        <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600 mt-3 pt-3 border-t border-slate-200/70">
           <li>Open your converted <strong>native Google Sheet</strong> (not the raw <code>Mohana traders.xlsx</code> file — Apps Script only updates the Google Sheet copy it is attached to${state.settings.liveSheetUrl ? `: <a href="${escapeHtml(state.settings.liveSheetUrl)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-medium">Open Connected Sheet</a>` : ''}).</li>
           <li>Click <strong>Extensions &gt; Apps Script</strong> in the top menu.</li>
           <li>Delete any existing code and copy-paste the code from <code>google-apps-script/Code.gs</code> and press <strong>Save</strong>.</li>
@@ -121,7 +186,7 @@ function renderSettingsView() {
           <li>For a fresh setup: click <strong>Deploy &gt; New deployment</strong>, type <strong>Web app</strong>, Execute as <strong>Me</strong>, Who has access <strong>Anyone</strong>.</li>
           <li>Copy the <strong>Web app URL</strong> (ends in <code>/exec</code>), paste it above, and click <strong>Save &amp; Test Connection</strong>!</li>
         </ol>
-      </div>
+      </details>
 
       <!-- Local Backup & Export -->
       <div class="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
@@ -157,11 +222,11 @@ function exportJSONBackup() {
 }
 
 function exportSalesCSV() {
-  const rows = getConsolidatedSalesLogRows().slice().reverse();
-  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type,Shop ID\n';
+  const rows = getConsolidatedSalesLogRows();
+  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type,Shop ID,Net Payable\n';
   rows.forEach(r => {
     csv += [
-      sanitizeCsvCell(r.date),
+      sanitizeCsvCell(formatDateTimeIST(r.date) || r.date),
       sanitizeCsvCell(r.id),
       sanitizeCsvCell(r.shopName),
       sanitizeCsvCell(r.area),
@@ -172,7 +237,8 @@ function exportSalesCSV() {
       sanitizeCsvCell(r.amountPaid),
       sanitizeCsvCell(r.balance),
       sanitizeCsvCell(r.cashType || 'Cash'),
-      sanitizeCsvCell(r.shopKey || '')
+      sanitizeCsvCell(r.shopKey || ''),
+      sanitizeCsvCell(r.netPayable !== undefined ? r.netPayable : '')
     ].join(',') + '\n';
   });
   downloadCSV(csv, 'mohan_traders_sales_log.csv');

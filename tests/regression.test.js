@@ -84,7 +84,7 @@ async function testAsync(id, description, fn) {
     assert.deepStrictEqual(prodSheet._rows[0], ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK']);
     assert.deepStrictEqual(dtSheet._rows[0], ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE']);
     assert.deepStrictEqual(shopsSheet._rows[0], ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID']);
-    assert.deepStrictEqual(sheetsMap['SALES LOG']._rows[0], ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID']);
+    assert.deepStrictEqual(sheetsMap['SALES LOG']._rows[0], ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable']);
     assert.deepStrictEqual(sheetsMap['PAYMENTS LOG']._rows[0], ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']);
     assert.deepStrictEqual(sheetsMap['SUPPLIERS']._rows[0], ['SL', 'SUPPLIER ID', 'NAME', 'CONTACT PERSON', 'PHONE', 'ADDRESS', 'PRODUCTS SUPPLIED']);
     const hdrRes = callGasGet(gasContext, { action: 'GET_HEADERS' });
@@ -239,11 +239,15 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(dtSheet._rows[3][6], 137.25);
 
     const slRows = sheetsMap['SALES LOG']._rows;
-    assert.strictEqual(slRows[0].length, 12);
+    assert.strictEqual(slRows[0].length, 13);
+    assert.strictEqual(slRows[0][12], 'Net Payable');
     assert.strictEqual(slRows.length, 4);
     assert.strictEqual(slRows[2][6], 4);
-    assert.strictEqual(slRows[2][7], 256);
+    assert.strictEqual(slRows[2][7], 236, 'SALES LOG Col H Total stores pure product sale without prevBal inflation');
+    assert.strictEqual(slRows[2][12], 431.75, 'SALES LOG Col M stores separate bill Net Payable');
+    assert.strictEqual(slRows[3][7], 137.25);
     assert.strictEqual(slRows[3][8], 0);
+    assert.strictEqual(slRows[3][12], 0);
     assert.strictEqual(shopsSheet._rows[1][4], 131.75);
 
     // QA-09 + R2-05: Sale when remaining daily return=0 reconciles warehouse stock & keeps Sales <= Taken; empty bill id auto-generates BILL-*
@@ -636,8 +640,10 @@ async function testAsync(id, description, fn) {
 
     await ctx.autoSyncFromSheet(true);
     assert.ok(calls[1].url.includes('action=GET_IF_CHANGED&since=42'));
+    await ctx.autoSyncFromSheet(true);
+    assert.ok(calls[2].url.includes('action=GET_IF_CHANGED&since=42'), 'Consecutive silent polls always use lightweight GET_IF_CHANGED');
     await ctx.autoSyncFromSheet(false);
-    assert.ok(calls[2].url.includes('action=GET_ALL&force=1'));
+    assert.ok(calls[3].url.includes('action=GET_ALL&force=1'));
 
     simulateOldBackend = true;
     calls.length = 0;
@@ -1099,6 +1105,913 @@ async function testAsync(id, description, fn) {
     assert.ok(modal.innerHTML.includes('inputmode="decimal"') && modal.innerHTML.includes('inputmode="numeric"'));
     ctx.openAddShopModal();
     assert.ok(modal.innerHTML.includes('inputmode="decimal"'));
+  });
+
+  console.log('\n=== Suite C: Shared Live Session, Thread Lock, Atomic Replayability & Deferred Sheet Sync ===');
+
+  function makeSharedSessionGasFixture() {
+    const ssSheets = {
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [
+        ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'],
+        [1, '200GM BOOST(B)', 100, 'Health Drink', 50],
+        [2, '3ROSE', 500, 'Tea', 40]
+      ]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [
+        ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'],
+        [1, '200GM BOOST(B)', 100, 0, 0, 0, 0],
+        [2, '3ROSE', 500, 0, 0, 0, 0],
+        ['TOTAL', '', '', 0, 0, 0, 0]
+      ]),
+      'SHOPS': createMockSheet('SHOPS', [
+        ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'],
+        [1, 'SIVA TEA', 'TOLGATE', '', 0, '', 'SIVA-TEA__TOLLGATE'],
+        [2, 'SIVA TEA', 'SAMAYAPURAM', '', 100, 'Temple Road', 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD']
+      ]),
+      'SALES LOG': createMockSheet('SALES LOG', [
+        ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID']
+      ]),
+      'PAYMENTS LOG': createMockSheet('PAYMENTS LOG', [
+        ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']
+      ])
+    };
+    const { ctx: gas, scriptProps, scriptCache } = makeGasContext(ssSheets);
+    return { gas, ssSheets, scriptProps, scriptCache };
+  }
+
+  testSync('SS-01', 'PING & GET_SESSION_STATUS advertise Shared Session capability & initial seq=0', () => {
+    const { gas } = makeSharedSessionGasFixture();
+    const ping = callGasGet(gas, { action: 'PING' });
+    assert.strictEqual(ping.version, 8);
+    assert.strictEqual(ping.sessionSupported, true);
+    const status = callGasGet(gas, { action: 'GET_SESSION_STATUS' });
+    assert.strictEqual(status.status, 'success');
+    assert.strictEqual(status.dirtyCount, 0);
+    assert.strictEqual(status.sessionSeq, 0);
+  });
+
+  testSync('SS-02', 'SESSION_PUSH_OP updates shared cache across devices with ZERO instant Sheet writes & fast GET_SESSION_DELTA', () => {
+    const { gas, ssSheets } = makeSharedSessionGasFixture();
+
+    const op1 = callGasPost(gas, {
+      action: 'SESSION_PUSH_OP',
+      op: { opId: 'OP-A1', clientId: 'DEV-LAPTOP', baseSeq: 0, action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 10 }
+    });
+    assert.strictEqual(op1.status, 'success');
+    assert.strictEqual(op1.sessionSeq, 1);
+    assert.strictEqual(op1.dirtyCount, 1);
+    assert.strictEqual(op1.products.find(p => p.name === '3ROSE').stock, 30);
+    assert.strictEqual(op1.dailyTaken.find(d => d.productName === '3ROSE').taken, 10);
+
+    // Crucial: Google Sheet rows MUST remain untouched during Shared Session ops!
+    assert.strictEqual(ssSheets['PRODUCT RATE']._rows[2][4], 40, 'Sheet warehouse stock untouched prior to flush');
+    assert.strictEqual(ssSheets['DAILY TAKEN']._rows[2][3], 0, 'Sheet daily taken untouched prior to flush');
+
+    const op2 = callGasPost(gas, {
+      action: 'SESSION_PUSH_OP',
+      op: {
+        opId: 'OP-A2',
+        clientId: 'DEV-LAPTOP',
+        baseSeq: 1,
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-SS-1',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          landmark: 'Temple Road',
+          previousBalance: 100,
+          totalAmount: 1600,
+          amountPaid: 600,
+          remainingBalance: 1000,
+          paymentMode: 'Cash',
+          items: [{ name: '3ROSE', qty: 3, rate: 500 }]
+        }
+      }
+    });
+    assert.strictEqual(op2.sessionSeq, 2);
+    assert.strictEqual(op2.dirtyCount, 2);
+    assert.strictEqual(ssSheets['SHOPS']._rows[2][4], 100, 'Sheet shop balance untouched prior to flush');
+    assert.strictEqual(ssSheets['SALES LOG']._rows.length, 1, 'Sheet SALES LOG header-only prior to flush');
+
+    // Second mobile device polling at sinceSeq=0 gets immediate real-time shared snapshot; polling at sinceSeq=2 gets fast changed=false
+    const mobileDelta = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    assert.strictEqual(mobileDelta.changed, true);
+    assert.strictEqual(mobileDelta.sessionSeq, 2);
+    assert.strictEqual(mobileDelta.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD').previousBalance, 1000);
+    assert.strictEqual(mobileDelta.dailyTaken.find(d => d.productName === '3ROSE').sales, 3);
+
+    const idleDelta = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '2' });
+    assert.strictEqual(idleDelta.changed, false);
+    assert.strictEqual(idleDelta.dirtyCount, 2);
+  });
+
+  testSync('SS-03', 'Idempotent Replayability: Retrying duplicate opId is a safe no-op with zero double charge', () => {
+    const { gas } = makeSharedSessionGasFixture();
+    const saleOp = {
+      opId: 'OP-RETRY-99',
+      clientId: 'DEV-MOB',
+      baseSeq: 0,
+      action: 'RECORD_PAYMENT',
+      payment: { id: 'PAY-IDEMP-1', shopName: 'SIVA TEA', area: 'Samayapuram', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', amount: 40, mode: 'UPI' }
+    };
+    const r1 = callGasPost(gas, { action: 'SESSION_PUSH_OP', op: saleOp });
+    assert.strictEqual(r1.status, 'success');
+    assert.strictEqual(r1.sessionSeq, 1);
+    assert.strictEqual(r1.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD').previousBalance, 60);
+
+    // Exact same opId retried after mobile network drop
+    const r2 = callGasPost(gas, { action: 'SESSION_PUSH_OP', op: saleOp });
+    assert.strictEqual(r2.status, 'success');
+    assert.strictEqual(r2.duplicate, true);
+    assert.strictEqual(r2.sessionSeq, 1, 'Sequence must NOT increment on duplicate retry');
+    assert.strictEqual(r2.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD').previousBalance, 60, 'Due balance must NOT double-deduct');
+  });
+
+  testSync('SS-04', 'Atomic Rollback & Thread Lock: Failed batch op mutates ZERO shared state and releases LockService', () => {
+    const { gas } = makeSharedSessionGasFixture();
+    const lockBefore = gas.__getLockCounts();
+    const badBatch = callGasPost(gas, {
+      action: 'SESSION_PUSH_OP',
+      ops: [
+        { opId: 'OP-BATCH-1', action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 5 },
+        { opId: 'OP-BATCH-2', action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 999 } // Exceeds warehouse!
+      ]
+    });
+    assert.strictEqual(badBatch.status, 'error');
+    const afterDelta = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '' });
+    assert.strictEqual(afterDelta.sessionSeq, 0, 'Session sequence stayed 0 after failed atomic batch');
+    assert.strictEqual(afterDelta.products.find(p => p.name === '3ROSE').stock, 40, 'OP-BATCH-1 rolled back atomically');
+    const lockAfter = gas.__getLockCounts();
+    assert.strictEqual(lockAfter.acquire - lockBefore.acquire, lockAfter.release - lockBefore.release, 'LockService released even on rollback error');
+  });
+
+  testSync('SS-05', 'CacheService Eviction Recovery: Rebuilds exact session state by replaying chunked Properties op-log', () => {
+    const { gas, scriptCache } = makeSharedSessionGasFixture();
+    callGasPost(gas, { action: 'SESSION_PUSH_OP', op: { opId: 'OP-EV-1', action: 'ADD_DAILY_GOOD', productName: '200GM BOOST(B)', qty: 6 } });
+    callGasPost(gas, { action: 'SESSION_PUSH_OP', op: { opId: 'OP-EV-2', action: 'RECORD_PAYMENT', payment: { id: 'PAY-EV', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', shopName: 'SIVA TEA', amount: 25, mode: 'Cash' } } });
+
+    // Wipe ALL CacheService keys simulating 6-hour cache expiration
+    Object.keys(scriptCache).forEach(k => delete scriptCache[k]);
+
+    const recovered = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    assert.strictEqual(recovered.status, 'success');
+    assert.strictEqual(recovered.sessionSeq, 2);
+    assert.strictEqual(recovered.dirtyCount, 2);
+    assert.strictEqual(recovered.products.find(p => p.name === '200GM BOOST(B)').stock, 44);
+    assert.strictEqual(recovered.dailyTaken.find(d => d.productName === '200GM BOOST(B)').taken, 6);
+    assert.strictEqual(recovered.shops.find(s => s.shopKey === 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD').previousBalance, 75);
+  });
+
+  testSync('SS-06', 'FLUSH_SESSION_TO_SHEET commits pending ops atomically to Sheets and clears dirtyCount idempotently', () => {
+    const { gas, ssSheets } = makeSharedSessionGasFixture();
+    callGasPost(gas, { action: 'SESSION_PUSH_OP', op: { opId: 'OP-FL-1', action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 8 } });
+    callGasPost(gas, {
+      action: 'SESSION_PUSH_OP',
+      op: {
+        opId: 'OP-FL-2',
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-FLUSH-1',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          previousBalance: 100,
+          totalAmount: 1100,
+          amountPaid: 500,
+          remainingBalance: 600,
+          paymentMode: 'UPI',
+          items: [{ name: '3ROSE', qty: 2, rate: 500 }]
+        }
+      }
+    });
+
+    const flushRes = callGasPost(gas, { action: 'FLUSH_SESSION_TO_SHEET' });
+    assert.strictEqual(flushRes.status, 'success');
+    assert.strictEqual(flushRes.flushedCount, 2);
+    assert.strictEqual(flushRes.dirtyCount, 0);
+    assert.strictEqual(ssSheets['PRODUCT RATE']._rows[2][4], 32);
+    assert.strictEqual(ssSheets['DAILY TAKEN']._rows[2][3], 8);
+    assert.strictEqual(ssSheets['DAILY TAKEN']._rows[2][4], 2);
+    assert.strictEqual(ssSheets['SHOPS']._rows[2][4], 600);
+    assert.strictEqual(ssSheets['SALES LOG']._rows.length, 2);
+
+    // Repeating flush stays idempotent (0 ops replayed)
+    const flushAgain = callGasPost(gas, { action: 'FLUSH_SESSION_TO_SHEET' });
+    assert.strictEqual(flushAgain.flushedCount, 0);
+    assert.strictEqual(ssSheets['SALES LOG']._rows.length, 2);
+  });
+
+  testSync('SS-07', 'REFRESH_SHARED_SESSION merges direct manual Sheet edits underneath uncommitted pendingOps', () => {
+    const { gas, ssSheets } = makeSharedSessionGasFixture();
+    callGasPost(gas, { action: 'SESSION_PUSH_OP', op: { opId: 'OP-MRG-1', action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 5 } });
+
+    // Admin directly edits BOOST price on Google Sheet while 3ROSE Shared Session op is still uncommitted!
+    ssSheets['PRODUCT RATE']._rows[1][2] = 199;
+    const merged = callGasPost(gas, { action: 'REFRESH_SHARED_SESSION' });
+    assert.strictEqual(merged.status, 'success');
+    assert.strictEqual(merged.products.find(p => p.name === '200GM BOOST(B)').rate, 199, 'Manual Sheet edit pulled into Shared Session');
+    assert.strictEqual(merged.dailyTaken.find(d => d.productName === '3ROSE').taken, 5, 'Uncommitted Shared Session op cleanly preserved & replayed');
+    assert.strictEqual(merged.dirtyCount, 1);
+  });
+
+  await testAsync('SS-08', 'Frontend Shared Session client coalesces offline ops, preserves opId, flushes on disable & falls back cleanly', async () => {
+    const { gas, ssSheets } = makeSharedSessionGasFixture();
+    const wireActions = [];
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-002', slNo: 2, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', previousBalance: 100 }],
+        products: [{ id: 'PRD-002', slNo: 2, name: '3ROSE', rate: 500, category: 'Tea', stock: 40 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 500, taken: 0, sales: 0, return: 0, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [],
+        settings: { googleSheetUrl: 'https://mock.gas/exec', sharedSessionEnabled: true }
+      },
+      fetchImpl: async (url, opts = {}) => {
+        if (opts.method === 'POST') {
+          const parsedBody = JSON.parse(opts.body);
+          wireActions.push(parsedBody.action);
+          const out = callGasPost(gas, parsedBody);
+          return { ok: true, status: 200, text: async () => JSON.stringify(out) };
+        }
+        const u = new URL(url);
+        const params = Object.fromEntries(u.searchParams.entries());
+        wireActions.push(params.action);
+        const out = callGasGet(gas, params);
+        return { ok: true, status: 200, json: async () => out };
+      }
+    });
+    const st = ctx.__stateRef;
+    await drainMicrotasks(6);
+
+    ctx.addProductToDailyGoods('PRD-002', 4);
+    await drainMicrotasks(6);
+    assert.ok(wireActions.includes('SESSION_PUSH_OP'));
+    assert.strictEqual(st.settings.sharedSessionDirtyCount, 1);
+    assert.strictEqual(ssSheets['DAILY TAKEN']._rows[2][3], 0, 'Google Sheet stayed untouched in Shared Session mode');
+
+    // Switching off Shared Session automatically flushes uncommitted shared ops to Sheet!
+    await ctx.toggleSharedSessionMode(false);
+    await drainMicrotasks(6);
+    assert.ok(wireActions.includes('FLUSH_SESSION_TO_SHEET'));
+    assert.strictEqual(st.settings.sharedSessionEnabled, false);
+    assert.strictEqual(ssSheets['DAILY TAKEN']._rows[2][3], 4, 'Disabling Shared Session flushed to Google Sheet safely');
+  });
+
+  console.log('\n=== Suite D: Print-Matched Vector PDF Receipts & WhatsApp PDF Sharing ===');
+
+  testSync('PDF-01', 'Single Source of Truth: Print DOM and Vector PDF consume identical buildReceiptViewModel fields', () => {
+    const nowIso = new Date().toISOString();
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-111', slNo: 111, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', previousBalance: 500 }],
+        products: [], dailyTaken: [],
+        sales: [{
+          id: 'BILL-PDF-101',
+          date: nowIso,
+          shopId: 'SHP-111',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          landmark: 'Temple Road',
+          subtotal: 750,
+          previousBalance: 250,
+          totalAmount: 1000,
+          amountPaid: 500,
+          remainingBalance: 500,
+          paymentMode: 'UPI',
+          items: [
+            { name: '200GM BOOST(B)', qty: 2, rate: 150, lineTotal: 300 },
+            { name: 'TAJ MAHAL EXTRA LONG PACKET 500G TEA', qty: 1, rate: 450, lineTotal: 450 }
+          ]
+        }],
+        salesLog: [], payments: [], settings: { phone: '9092941154', googleSheetUrl: '' }
+      }
+    });
+
+    ctx.viewReceipt('BILL-PDF-101');
+    const html = ctx._elements.get('modal-container').innerHTML;
+    assert.ok(html.includes('BILL-PDF-101') && html.includes('SIVA TEA') && html.includes('Temple Road'));
+    assert.ok(!html.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'), 'Receipt UI must hide raw technical shopKey from end users');
+    assert.ok(html.includes('WhatsApp PDF') && html.includes('downloadReceiptPdf'));
+
+    const pdfBytes = ctx.generateReceiptPdfBytes(ctx.__stateRef.sales[0]);
+    const pdfText = Buffer.from(pdfBytes).toString('latin1');
+    assert.ok(pdfText.includes('MOHANA TRADERS'));
+    assert.ok(pdfText.includes('BILL-PDF-101'));
+    assert.ok(pdfText.includes('SIVA TEA'));
+    assert.ok(pdfText.includes('Samayapuram') && pdfText.includes('Temple Road'));
+    assert.ok(!pdfText.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'), 'Generated PDF must hide raw technical shopKey from customers');
+    assert.ok(!pdfText.includes('Rs.'), 'PDF must NOT use "Rs." placeholder text; uses ₹ vector/canvas rendering');
+    assert.ok(pdfText.includes('Items Total:') && pdfText.includes('750.00'));
+    assert.ok(pdfText.includes('Previous Balance:') && pdfText.includes('250.00'));
+    assert.ok(pdfText.includes('Net Payable:') && pdfText.includes('1,000.00'));
+    assert.ok(pdfText.includes('Amount Paid \\(UPI\\):') && pdfText.includes('500.00'));
+    assert.ok(pdfText.includes('Balance Remaining:'));
+    assert.ok(pdfText.includes('9092941154'));
+    assert.ok(pdfText.includes(' c ') && pdfText.includes(' l S Q'), 'Draws crisp vector Indian Rupee (₹) glyph curves');
+    const summaryText = ctx.buildReceiptShareSummaryText(ctx.buildReceiptViewModel(ctx.__stateRef.sales[0]));
+    assert.ok(!summaryText.includes('Rs.') && summaryText.includes('₹1,000.00'), 'WhatsApp summary text uses ₹ and not Rs.');
+  });
+
+  testSync('PDF-02', 'Structural %PDF-1.4 Validation: Valid header, Courier fonts, exact byte-offset xref & %%EOF', () => {
+    const ctx = makeAppContext();
+    const sale = {
+      id: 'BILL-STRUCT-1',
+      date: new Date().toISOString(),
+      shopName: 'ANNAPOORNA TEA',
+      area: 'Samayapuram',
+      shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+      subtotal: 620,
+      previousBalance: 0,
+      totalAmount: 620,
+      amountPaid: 620,
+      remainingBalance: 0,
+      paymentMode: 'Cash',
+      items: [{ name: '3ROSE', qty: 1, rate: 620 }]
+    };
+    const bytes = ctx.generateReceiptPdfBytes(sale);
+    const pdfStr = Buffer.from(bytes).toString('latin1');
+    assert.ok(pdfStr.startsWith('%PDF-1.4\n'), 'PDF must start with %PDF-1.4');
+    assert.ok(pdfStr.includes('/BaseFont /Courier'), 'Embeds monospace Courier matching thermal font');
+    assert.ok(pdfStr.includes('/BaseFont /Courier-Bold'), 'Embeds Courier-Bold');
+    assert.ok(pdfStr.endsWith('%%EOF'), 'Ends cleanly with %%EOF');
+
+    const sxMatch = pdfStr.match(/startxref\n(\d+)\n%%EOF$/);
+    assert.ok(sxMatch, 'Must contain numeric startxref pointer');
+    const xrefByteOffset = Number(sxMatch[1]);
+    assert.strictEqual(Buffer.from(bytes).slice(xrefByteOffset, xrefByteOffset + 4).toString('latin1'), 'xref', 'startxref must point to exact byte offset of xref table');
+  });
+
+  testSync('PDF-03', 'WhatsApp PDF Sharing (Mobile Web Share API): Passes valid %PDF-1.4 File to navigator.share({ files }) without downloading', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE' }],
+        products: [], dailyTaken: [],
+        sales: [{ id: 'BILL-MOB-PDF', date: new Date().toISOString(), shopId: 'SHP-001', shopKey: 'SIVA-TEA__TOLLGATE', shopName: 'SIVA TEA', area: 'Tollgate', totalAmount: 150, amountPaid: 150, remainingBalance: 0, paymentMode: 'Cash', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 150 }] }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    let downloadTriggerCount = 0;
+    ctx.URL.createObjectURL = () => { downloadTriggerCount++; return 'blob:unexpected'; };
+    let sharedPayload = null;
+    ctx.navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
+    ctx.navigator.share = async (data) => { sharedPayload = data; };
+
+    ctx.shareViaWhatsApp('BILL-MOB-PDF');
+    assert.strictEqual(downloadTriggerCount, 0, 'WhatsApp Web Share does NOT trigger local PDF download');
+    assert.ok(sharedPayload && Array.isArray(sharedPayload.files), 'Mobile Web Share API called with files array');
+    assert.strictEqual(sharedPayload.files[0].type, 'application/pdf');
+    assert.ok(sharedPayload.files[0].name.endsWith('.pdf'));
+    const bytes = sharedPayload.files[0].parts[0];
+    assert.ok(Buffer.from(bytes).toString('latin1').startsWith('%PDF-1.4\n'), 'Attached File contains valid PDF header');
+  });
+
+  testSync('PDF-04', 'WhatsApp Share Fallback (Desktop/HTTP): Opens WhatsApp composer WITHOUT unwanted PDF file download; PDF Bill downloads explicitly', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE' }],
+        products: [], dailyTaken: [],
+        sales: [{ id: 'BILL-DESK-PDF', date: new Date().toISOString(), shopId: 'SHP-001', shopKey: 'SIVA-TEA__TOLLGATE', shopName: 'SIVA TEA', area: 'Tollgate', totalAmount: 150, amountPaid: 150, remainingBalance: 0, paymentMode: 'Cash', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 150 }] }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    delete ctx.navigator.share;
+    delete ctx.navigator.canShare;
+    let downloadTriggerCount = 0;
+    ctx.URL.createObjectURL = () => { downloadTriggerCount++; return 'blob:qa-download'; };
+
+    ctx.shareViaWhatsApp('BILL-DESK-PDF');
+    assert.strictEqual(downloadTriggerCount, 0, 'WA Send must NOT auto-download a PDF file onto the user device');
+    assert.ok(String(ctx._getLastOpenedUrl()).includes('api.whatsapp.com/send?text='), 'Opens WhatsApp summary composer cleanly');
+    assert.ok(!decodeURIComponent(String(ctx._getLastOpenedUrl())).includes('Rs.'), 'WhatsApp share URL uses ₹ instead of Rs.');
+
+    // Explicit "PDF Bill" button still downloads cleanly
+    ctx.downloadReceiptPdf('BILL-DESK-PDF');
+    assert.strictEqual(downloadTriggerCount, 1, 'Explicit downloadReceiptPdf triggers PDF download');
+    assert.ok(ctx._getLastBlobParts() && Buffer.from(ctx._getLastBlobParts()[0]).toString('latin1').startsWith('%PDF-1.4\n'), 'Downloaded file is valid %PDF-1.4');
+  });
+
+  console.log('\n=== Suite E: Clean UI (Hidden Shop IDs), Mobile POS Ergonomics & Free WhatsApp Automation ===');
+
+  testSync('UI-01', 'All UI renderers hide technical shopKey (SIVA-TEA__...) while preserving duplicate branch landmarks', () => {
+    const nowIso = new Date().toISOString();
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', landmark: '', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__TOLLGATE' },
+          { id: 'SHP-050', slNo: 50, name: 'SIVA TEA', area: 'Tollgate', landmark: '', phone: '9876543211', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE__2' },
+          { id: 'SHP-111', slNo: 111, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', phone: '9876500001', previousBalance: 360, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 1, return: 9, salesPrice: 100 }],
+        sales: [{
+          id: 'BILL-UI-1', date: nowIso, shopId: 'SHP-111', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road',
+          subtotal: 100, previousBalance: 260, totalAmount: 360, amountPaid: 0, remainingBalance: 360,
+          paymentMode: 'Credit', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 100, lineTotal: 100 }]
+        }],
+        salesLog: [{
+          date: nowIso, id: 'BILL-UI-1', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road',
+          productName: '200GM BOOST(B)', qty: 1, remainingStock: 9, total: 100, amountPaid: 0, balance: 360, cashType: 'Credit'
+        }],
+        payments: [],
+        settings: { googleSheetUrl: '' }
+      }
+    });
+
+    const dupSet = ctx.getShopDuplicateNameSet(ctx.__stateRef.shops);
+    const meta1 = ctx.formatShopDisplayMeta(ctx.__stateRef.shops[0], dupSet);
+    const meta2 = ctx.formatShopDisplayMeta(ctx.__stateRef.shops[1], dupSet);
+    const meta3 = ctx.formatShopDisplayMeta(ctx.__stateRef.shops[2], dupSet);
+    assert.strictEqual(meta1.locationLabel, 'Tollgate');
+    assert.strictEqual(meta2.locationLabel, 'Tollgate • Branch #2');
+    assert.strictEqual(meta3.locationLabel, 'Samayapuram • Temple Road');
+
+    ctx.__stateRef.currentShopId = 'SHP-111';
+    const checkNoRawKey = (label, html) => {
+      const visibleTextOnly = String(html || '')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ');
+      assert.ok(!visibleTextOnly.includes('SIVA-TEA__'), `${label} must never expose raw SIVA-TEA__ shopKey in visible UI text`);
+    };
+
+    checkNoRawKey('POS View', ctx.renderPOSView());
+    checkNoRawKey('Shops Directory', ctx.renderShopsView());
+    checkNoRawKey('Overview Dashboard', ctx.renderOverviewView());
+    checkNoRawKey('Sales Log', ctx.renderSalesLogView());
+
+    ctx.openEditShopModal('SHP-111');
+    checkNoRawKey('Edit Shop Modal', ctx._elements.get('modal-container').innerHTML);
+    assert.ok(ctx._elements.get('modal-container').innerHTML.includes('Branch Isolation'));
+
+    ctx.openCollectPaymentModal('SHP-111');
+    checkNoRawKey('Collect Payment Modal', ctx._elements.get('modal-container').innerHTML);
+
+    ctx.openShopLedger('SHP-111');
+    checkNoRawKey('Shop Ledger Modal', ctx._elements.get('modal-container').innerHTML);
+  });
+
+  testSync('UI-02', 'Mobile POS conveniences: shop quick-filter preserves selection & inline numeric cart qty updates cleanly', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 250, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' },
+          { id: 'SHP-099', slNo: 99, name: 'ANNAPOORNA BAKERY', area: 'Samayapuram', landmark: '', phone: '', previousBalance: 0, shopKey: 'ANNAPOORNA-BAKERY__SAMAYAPURAM' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 20, sales: 0, return: 20, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    ctx.__stateRef.activeTab = 'pos';
+    ctx.__stateRef.currentShopId = 'SHP-015';
+    ctx.addToCart('PRD-001');
+    const posHtml = ctx.renderPOSView();
+    assert.ok(posHtml.includes('id="pos-shop-search"'), 'POS renders shop quick-filter input');
+    assert.ok(!posHtml.includes('id="pos-mobile-bar"'), 'Familiar POS layout avoids unplanned floating bottom bar overlay');
+    assert.ok(posHtml.includes("updateCartQty('PRD-001', this.value)"), 'Cart renders inline numeric qty input');
+    assert.ok(posHtml.includes('setFullPayment(100)'), 'Balance-aware Today Bill preset rendered when previous balance > 0');
+
+    ctx.updateCartQty('PRD-001', '4');
+    assert.strictEqual(ctx.__stateRef.cart[0].qty, 4);
+
+    ctx.filterPOSShops('annapoorna');
+    assert.strictEqual(ctx.__stateRef.posShopQuery, 'annapoorna');
+    const filteredHtml = ctx.renderPOSView();
+    assert.ok(filteredHtml.includes('ANNAPOORNA BAKERY') && filteredHtml.includes('SHP-015'), 'Filter matches ANNAPOORNA while keeping active selected shop');
+  });
+
+  testSync('UI-05', 'Familiar Shops table & fast in-place DOM filtering without full-page rebuilds', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 250, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' },
+          { id: 'SHP-099', slNo: 99, name: 'ANNAPOORNA BAKERY', area: 'Samayapuram', landmark: '', phone: '', previousBalance: 0, shopKey: 'ANNAPOORNA-BAKERY__SAMAYAPURAM' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    const shopsHtml = ctx.renderShopsView();
+    assert.ok(!shopsHtml.includes('shops-table-wrapper'), 'Shops Directory preserves familiar compact .table-wrapper table layout');
+    assert.ok(shopsHtml.includes('id="shops-table-body"'), 'Shops table renders targeted tbody container for instant filtering');
+
+    // In-place Shop filter updates #shops-table-body directly without calling renderCurrentTab()
+    const tbodyEl = ctx._makeEl('shops-table-body');
+    const clearEl = ctx._makeEl('shops-search-clear');
+    const mainEl = ctx._elements.get('main-content');
+    mainEl.innerHTML = 'SENTINEL_UNTOUCHED';
+    ctx._elements.set('shops-table-body', tbodyEl);
+    ctx._elements.set('shops-search-clear', clearEl);
+
+    ctx.filterShopsDirectory('annapoorna');
+    assert.strictEqual(mainEl.innerHTML, 'SENTINEL_UNTOUCHED', 'In-place filterShopsDirectory does not rebuild main-content');
+    assert.ok(tbodyEl.innerHTML.includes('ANNAPOORNA BAKERY') && !tbodyEl.innerHTML.includes('SIVA TEA'));
+
+    // In-place POS shop filter updates #pos-shop-select directly without wiping #main-content
+    const posSel = ctx._makeEl('pos-shop-select');
+    ctx._elements.set('pos-shop-select', posSel);
+    ctx.filterPOSShops('tollgate');
+    assert.strictEqual(mainEl.innerHTML, 'SENTINEL_UNTOUCHED', 'In-place filterPOSShops does not rebuild main-content');
+    assert.ok(posSel.innerHTML.includes('SIVA TEA') && !posSel.innerHTML.includes('ANNAPOORNA BAKERY'));
+  });
+
+  testSync('UI-03', 'Free Rs.0 WhatsApp URL targeting: normalizes 10-digit Indian numbers to wa.me/91... without raw Shop ID', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', phone: '9876543210', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD' }],
+        products: [], dailyTaken: [],
+        sales: [{ id: 'BILL-WA-91', date: new Date().toISOString(), shopId: 'SHP-015', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', subtotal: 150, previousBalance: 0, totalAmount: 150, amountPaid: 150, remainingBalance: 0, paymentMode: 'Cash', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 150 }] }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    assert.strictEqual(ctx.formatWhatsAppPhone('98765 43210'), '919876543210');
+    assert.strictEqual(ctx.formatWhatsAppPhone('09876543210'), '919876543210');
+    assert.strictEqual(ctx.formatWhatsAppPhone('+91-9876543210'), '919876543210');
+    assert.strictEqual(ctx.formatWhatsAppPhone('123'), '');
+
+    const directUrl = ctx.buildWhatsAppChatUrl('9876543210', 'Hello Bill');
+    assert.strictEqual(directUrl, 'https://wa.me/919876543210?text=Hello%20Bill');
+
+    delete ctx.navigator.share;
+    delete ctx.navigator.canShare;
+    ctx.shareViaWhatsApp('BILL-WA-91');
+    const opened = String(ctx._getLastOpenedUrl());
+    assert.ok(opened.startsWith('https://wa.me/919876543210?text='), 'Targets customer saved WhatsApp chat directly');
+    assert.ok(!decodeURIComponent(opened).includes('SIVA-TEA__'), 'WhatsApp bill caption excludes raw shopKey');
+  });
+
+  testSync('UI-04', 'Zero-cost Due Reminders Queue filters overdue shops with valid numbers and sends clean reminders', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 450, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' },
+          { id: 'SHP-2', slNo: 2, name: 'NO PHONE SHOP', area: 'Tollgate', landmark: '', phone: '', previousBalance: 300, shopKey: 'NO-PHONE-SHOP__TOLLGATE' },
+          { id: 'SHP-3', slNo: 3, name: 'PAID SHOP', area: 'Samayapuram', landmark: '', phone: '9876543299', previousBalance: 0, shopKey: 'PAID-SHOP__SAMAYAPURAM' }
+        ],
+        products: [], dailyTaken: [], sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    const msg = ctx.buildDueReminderMessage(ctx.__stateRef.shops[0]);
+    assert.ok(msg.includes('SIVA TEA') && msg.includes('Bus Stand') && msg.includes('450.00'));
+    assert.ok(!msg.includes('SIVA-TEA__'), 'Reminder message must not include raw technical shopKey');
+
+    ctx.openDueRemindersModal();
+    const modalHtml = ctx._elements.get('modal-container').innerHTML;
+    assert.ok(modalHtml.includes('Free WhatsApp Due Reminders (1)') && modalHtml.includes('SIVA TEA'), 'Includes overdue shop with valid phone');
+    assert.ok(!modalHtml.includes('NO PHONE SHOP') && !modalHtml.includes('PAID SHOP'), 'Excludes unpaid shops without phone and zero-due shops');
+    assert.ok(!modalHtml.includes('SIVA-TEA__'));
+
+    ctx.triggerQueuedDueReminder('SHP-1');
+    assert.ok(String(ctx._getLastOpenedUrl()).startsWith('https://wa.me/919876543210?text='));
+    assert.ok(ctx._elements.get('modal-container').innerHTML.includes('Sent ✓ (Resend)'));
+  });
+
+  testSync('UI-06', 'Same-day multi-purchase with previous due: zero sales over-counting + separate Net Payable column across Sheet, UI & CSV', () => {
+    const sheets = {
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '200GM BOOST(B)', 100, 'Health Drink', 50]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '200GM BOOST(B)', 100, 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'SIVA TEA', 'Tollgate', '9876543210', 100, 'Bus Stand', 'SIVA-TEA__TOLLGATE__BUS-STAND']])
+    };
+    const { ctx: gas } = makeGasContext(sheets);
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+
+    // Purchase 1 same day: ₹200 products + ₹100 prev due = ₹300 Net Payable, ₹150 paid -> ₹150 due left
+    st.currentShopId = 'SHP-1';
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 2);
+    ctx._elements.get('pos-amount-paid').value = '150';
+    ctx.completeSale('save');
+
+    // Purchase 2 same day for SAME shop: ₹300 products + ₹150 prev due = ₹450 Net Payable, ₹200 paid -> ₹250 due left
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 3);
+    ctx._elements.get('pos-amount-paid').value = '200';
+    ctx.completeSale('save');
+
+    const ovHtml = ctx.renderOverviewView();
+    assert.ok(ovHtml.includes('₹500.00'), 'TODAY SALES & Route Dispatched must equal pure product total ₹500 (not ₹750)');
+    assert.ok(!ovHtml.includes('₹750.00'), 'Must never over-count carried-over dues in Total Sales');
+    assert.ok(ovHtml.includes('Net Payable (₹)') && ovHtml.includes('₹300.00') && ovHtml.includes('₹450.00'), 'Home Bills separates Product Total from Net Payable column');
+    assert.ok(ovHtml.includes('₹350.00'), 'Cash Collected reflects actual payments ₹150 + ₹200 = ₹350');
+
+    const slHtml = ctx.renderSalesLogView();
+    assert.ok(slHtml.includes('₹500.00 / ₹350.00'), 'Sales Log Total Sales / Paid card sums product sales ₹500 without over-counting dues');
+    assert.ok(slHtml.includes('Net Payable (₹)') && slHtml.includes('₹300.00') && slHtml.includes('₹450.00'), 'Sales Log displays separate Net Payable column');
+
+    ctx.exportSalesCSV();
+    const csv = ctx._getLastBlobParts().join('');
+    assert.ok(csv.includes('Shop ID,Net Payable'), 'CSV includes separate Net Payable column header');
+
+    // Verify backend Sheet & GET_ALL reconstruction preserve exact separation across reload
+    for (const q of st.pendingSyncQueue) {
+      callGasPost(gas, q.payload);
+    }
+    const slRows = sheets['SALES LOG']._rows;
+    assert.strictEqual(slRows[1][7], 200, 'Sheet Row 1 Col H Total = pure ₹200 product sale');
+    assert.strictEqual(slRows[1][12], 300, 'Sheet Row 1 Col M Net Payable = ₹300');
+    assert.strictEqual(slRows[2][7], 300, 'Sheet Row 2 Col H Total = pure ₹300 product sale');
+    assert.strictEqual(slRows[2][12], 450, 'Sheet Row 2 Col M Net Payable = ₹450');
+
+    const remoteAll = callGasGet(gas, { action: 'GET_ALL' });
+    st.sales = [];
+    st.salesLog = remoteAll.salesLog;
+    const syncedOverview = ctx.renderOverviewView();
+    assert.ok(syncedOverview.includes('₹500.00') && !syncedOverview.includes('₹750.00'), 'Cross-device synced Overview retains exact ₹500 product sales total');
+  });
+
+  testSync('UI-07', 'Dashboard Total Customer Dues reflects ONLY today outstanding amount, ignoring older pre-existing shop dues', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'OLD DUE SHOP', area: 'Tollgate', landmark: '', phone: '', previousBalance: 1094.05, shopKey: 'OLD-DUE-SHOP__TOLLGATE' },
+          { id: 'SHP-2', slNo: 2, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple Road', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD' }
+        ],
+        products: [{ id: 'PRD-1', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+
+    // Morning with 0 today bills: Dashboard Total Customer Dues = ₹0.00 despite ₹1,194.05 historical ledger dues
+    const morningHtml = ctx.renderOverviewView();
+    assert.ok(!morningHtml.includes('1,094.05') && !morningHtml.includes('1,194.05'), 'Dashboard excludes historical pre-existing dues before today activity');
+    assert.ok(morningHtml.includes("Today's pending balance"), 'Card clarifies scope is today');
+
+    // Shops Directory STILL shows full lifetime dues across all shops
+    const shopsHtml = ctx.renderShopsView();
+    assert.ok(shopsHtml.includes('1,194.05'), 'Shops directory retains full lifetime outstanding ledger balance');
+
+    // SIVA TEA (with ₹100 old due) buys ₹200 today & pays ₹150 (Bill 1), then buys ₹300 today & pays ₹200 (Bill 2)
+    // Today outstanding = (200 - 150) + (300 - 200) = ₹150.00 (NOT overall ₹1,094.05 + ₹250 = ₹1,344.05)
+    st.currentShopId = 'SHP-2';
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 2);
+    ctx._elements.get('pos-amount-paid').value = '150';
+    ctx.completeSale('save');
+
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 3);
+    ctx._elements.get('pos-amount-paid').value = '200';
+    ctx.completeSale('save');
+
+    const afterSalesHtml = ctx.renderOverviewView();
+    assert.ok(afterSalesHtml.includes('₹150.00'), 'Dashboard Total Customer Dues shows exact ₹150.00 today unpaid balance');
+    assert.ok(!afterSalesHtml.includes('1,094.05') && !afterSalesHtml.includes('1,344.05'), 'Overall old shop dues still excluded from Dashboard');
+
+    // Collect ₹100 via Pay Dues today -> today's unpaid due drops to ₹50.00
+    st.payments.push({ id: 'PAY-TODAY', date: new Date().toISOString(), shopId: 'SHP-2', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD', shopName: 'SIVA TEA', area: 'Samayapuram', amount: 100, mode: 'Cash' });
+    st.shops[1].previousBalance = 150;
+    const afterPayHtml = ctx.renderOverviewView();
+    const dueCardSlice = afterPayHtml.split('Total Customer Dues')[1].split('Active Shops')[0];
+    assert.ok(dueCardSlice.includes('₹50.00') && !dueCardSlice.includes('₹150.00'), 'Today Pay Dues collection reduces Dashboard today outstanding cleanly');
+  });
+
+  testSync('UI-08', 'Cross-device sync: clamps future-skewed phone clocks, bridges Direct <-> Shared modes & recovers skewed Sheet dates on Dashboard', () => {
+    const { gas, ssSheets } = makeSharedSessionGasFixture();
+
+    // 1) Shared-mode Device 2 warms session cache at seq=0
+    const d2Init = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '' });
+    assert.strictEqual(d2Init.sessionSeq, 0);
+
+    // 2) Direct-mode Device 1 with skewed clock (+14 hours ahead) submits RECORD_SALE directly to Sheet
+    callGasPost(gas, { action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 5 });
+    const skewedFutureIso = new Date(Date.now() + 14 * 3600 * 1000).toISOString();
+    const saleRes = callGasPost(gas, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-SKEW-1',
+        date: skewedFutureIso,
+        shopName: 'SIVA TEA',
+        area: 'Samayapuram',
+        landmark: 'Temple Road',
+        shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+        previousBalance: 100,
+        subtotal: 500,
+        totalAmount: 600,
+        amountPaid: 200,
+        remainingBalance: 400,
+        paymentMode: 'Cash',
+        items: [{ name: '3ROSE', qty: 1, rate: 500 }]
+      }
+    });
+    assert.strictEqual(saleRes.status, 'success');
+    const savedRow = ssSheets['SALES LOG']._rows[ssSheets['SALES LOG']._rows.length - 1];
+    const parseHelperCtx = makeAppContext();
+    const parsedSavedDt = parseHelperCtx.parseFlexibleDate(savedRow[0]);
+    assert.ok(parsedSavedDt && Math.abs(parsedSavedDt.getTime() - Date.now()) < 60000, 'Code.gs clamps future-skewed phone clock to authoritative server time');
+
+    // 3) Shared-mode Device 2 polls GET_SESSION_DELTA with old sinceSeq=0 -> MUST still detect Direct-mode Sheet write!
+    const d2Delta = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    assert.strictEqual(d2Delta.changed, true, 'Shared-session device detects Direct-mode purchase without manual refresh');
+    assert.ok((d2Delta.salesLog || []).some(r => r.id === 'BILL-SKEW-1'), 'Direct-mode bill synced into Shared-session delta');
+
+    // 4) Pre-existing future-skewed bills already saved on Sheet (e.g. ROYAL TEA at serverNow + 13h) still appear on Mobile 2 Dashboard today
+    const aheadTs1 = new Date(Date.now() + 13 * 3600 * 1000).toString();
+    const aheadTs2 = new Date(Date.now() + 13 * 3600 * 1000 + 180000).toString();
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-4', slNo: 4, name: 'ROYAL TEA', area: 'Tollgate', landmark: '', phone: '', previousBalance: 474.05, shopKey: 'ROYAL-TEA__TOLLGATE' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '200GM HORLICKS(B)', rate: 114.81, category: 'Health Drink', stock: 20 }, { id: 'PRD-2', slNo: 2, name: '200GM BOOST(B)', rate: 200, category: 'Health Drink', stock: 70 }],
+        dailyTaken: [],
+        sales: [],
+        salesLog: [
+          { date: aheadTs1, id: 'BILL-566209', shopKey: 'ROYAL-TEA__TOLLGATE', shopName: 'ROYAL TEA', area: 'Tollgate', productName: '200GM HORLICKS(B)', qty: 5, remainingStock: 14, total: 574.05, amountPaid: 100, balance: 474.05, cashType: 'Cash', netPayable: 574.05 },
+          { date: aheadTs2, id: 'BILL-723101', shopKey: 'ROYAL-TEA__TOLLGATE', shopName: 'ROYAL TEA', area: 'Tollgate', productName: '200GM BOOST(B)', qty: 3, remainingStock: 67, total: 600, amountPaid: 600, balance: 474.05, cashType: 'Cash', netPayable: 1074.05 }
+        ],
+        payments: [],
+        settings: { googleSheetUrl: '', serverTimeOffsetMs: 0 }
+      }
+    });
+    const ov = ctx.renderOverviewView();
+    assert.ok(ov.includes('1,174.05'), 'Dashboard TODAY SALES includes skewed-clock phone bills (574.05 + 600)');
+    assert.ok(ov.includes('700.00'), 'Dashboard Cash Collected reflects ₹100 + ₹600 = ₹700.00');
+    assert.ok(ov.includes('474.05'), 'Dashboard Total Customer Dues reflects ₹474.05 remaining today due');
+    assert.ok(ov.includes('BILL-723101') || ctx.getDailyFreshBills().length === 2, 'Daily Fresh Bills displays both purchases on Mobile 2');
+  });
+
+  testSync('UI-09', 'Formats logs strictly in IST (+05:30) across Code.gs, Sales Log & CSV and sorts Sales Log latest-on-top', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'ROYAL TEA', area: 'Tollgate', landmark: '', phone: '', previousBalance: 100, shopKey: 'ROYAL-TEA__TOLLGATE' }
+        ],
+        products: [
+          { id: 'PRD-1', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 },
+          { id: 'PRD-2', slNo: 2, name: '3ROSE', rate: 200, category: 'Tea', stock: 50 }
+        ],
+        dailyTaken: [],
+        sales: [
+          {
+            id: 'BILL-LOCAL-NEWEST',
+            date: '2026-12-08T17:56:30.000Z', // 08 Dec 2026, 11:26:30 pm IST
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            previousBalance: 0,
+            subtotal: 100,
+            totalAmount: 100,
+            amountPaid: 100,
+            remainingBalance: 0,
+            paymentMode: 'Cash',
+            items: [{ name: '200GM BOOST(B)', qty: 1, rate: 100 }]
+          }
+        ],
+        salesLog: [
+          {
+            date: '2026-05-10T06:00:00.000Z', // 10 May 2026, 11:30:00 am IST (oldest)
+            id: 'BILL-OLD-MAY',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '200GM BOOST(B)',
+            qty: 1,
+            remainingStock: 49,
+            total: 100,
+            netPayable: 100,
+            amountPaid: 100,
+            balance: 0,
+            cashType: 'Cash'
+          },
+          {
+            date: 'Wed Dec 09 2026 00:30:00 GMT+0530 (India Standard Time)',
+            id: 'BILL-MID-MULTI',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '200GM BOOST(B)',
+            qty: 1,
+            remainingStock: 48,
+            total: 100,
+            netPayable: 300,
+            amountPaid: 200,
+            balance: 100,
+            cashType: 'UPI'
+          },
+          {
+            date: 'Wed Dec 09 2026 00:30:00 GMT+0530 (India Standard Time)',
+            id: 'BILL-MID-MULTI',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '3ROSE',
+            qty: 1,
+            remainingStock: 49,
+            total: 200,
+            netPayable: 0,
+            amountPaid: 0,
+            balance: 0,
+            cashType: 'UPI'
+          },
+          {
+            date: '2026-12-08T19:00:00.000Z', // 09 Dec 2026, 12:30:00 am IST -> equals BILL-MID-MULTI, wait let's put earlier today
+            id: 'BILL-EARLY-TODAY',
+            shopKey: 'ROYAL-TEA__TOLLGATE',
+            shopName: 'ROYAL TEA',
+            area: 'Tollgate',
+            productName: '3ROSE',
+            qty: 1,
+            remainingStock: 47,
+            total: 200,
+            netPayable: 200,
+            amountPaid: 200,
+            balance: 0,
+            cashType: 'Cash'
+          }
+        ],
+        payments: [],
+        settings: { googleSheetUrl: '', serverTimeOffsetMs: 0 }
+      }
+    });
+
+    // 1) Pure IST formatting verification
+    assert.strictEqual(ctx.formatDateTimeIST('2026-12-08T17:56:30.000Z'), '08 Dec 2026, 11:26:30 pm');
+    assert.strictEqual(ctx.formatDateTimeIST('2026-12-08T19:00:00.000Z'), '09 Dec 2026, 12:30:00 am');
+    assert.strictEqual(ctx.formatDateTimeIST('Wed Dec 09 2026 00:30:00 GMT+0530 (India Standard Time)'), '09 Dec 2026, 12:30:00 am');
+    const roundTrip = ctx.parseFlexibleDate('08 Dec 2026, 11:26:30 pm');
+    assert.strictEqual(roundTrip.getTime(), Date.UTC(2026, 11, 8, 17, 56, 30), 'Named-month IST timestamp parses to exact UTC epoch');
+
+    // 2) Sales Log latest-on-top ordering + preserving multi-item order within bill
+    // BILL-EARLY-TODAY / BILL-MID-MULTI are 09 Dec 12:30 am IST (newer than 08 Dec 11:26 pm IST BILL-LOCAL-NEWEST), BILL-OLD-MAY is oldest
+    const rows = ctx.getConsolidatedSalesLogRows();
+    assert.strictEqual(rows.length, 5);
+    assert.strictEqual(rows[0].id, 'BILL-EARLY-TODAY', 'Latest timestamp row sorts to top of Sales Log');
+    assert.strictEqual(rows[1].id, 'BILL-MID-MULTI', 'Equal-timestamp bill retains multi-item grouping');
+    assert.strictEqual(rows[1].productName, '200GM BOOST(B)', 'Multi-item row 0 precedes item 1');
+    assert.strictEqual(rows[2].id, 'BILL-MID-MULTI');
+    assert.strictEqual(rows[2].productName, '3ROSE', 'Multi-item row 1 stays grouped under row 0');
+    assert.strictEqual(rows[3].id, 'BILL-LOCAL-NEWEST', '08 Dec 11:26 pm sorts below 09 Dec 12:30 am');
+    assert.strictEqual(rows[4].id, 'BILL-OLD-MAY', 'Oldest May record appears last at the bottom');
+
+    // 3) Rendered HTML uses IST strings and never leaks GMT+0530 or .000Z
+    const slHtml = ctx.renderSalesLogView();
+    assert.ok(!slHtml.includes('GMT+0530'), 'Sales Log UI strips verbose GMT+0530 strings');
+    assert.ok(!slHtml.includes('.000Z'), 'Sales Log UI never renders raw UTC ISO strings');
+    assert.ok(slHtml.includes('08 Dec 2026, 11:26:30 pm') && slHtml.includes('09 Dec 2026, 12:30:00 am'), 'Sales Log UI renders readable IST dates');
+    assert.ok(slHtml.indexOf('BILL-EARLY-TODAY') < slHtml.indexOf('BILL-LOCAL-NEWEST') && slHtml.indexOf('BILL-LOCAL-NEWEST') < slHtml.indexOf('BILL-OLD-MAY'));
+
+    // 4) Apps Script Code.gs normalizes Sheet Date objects & verbose GMT strings to IST on read & write
+    const { ctx: gas } = makeGasContext({
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '3ROSE', 200, 'Tea', 20]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '3ROSE', 200, 10, 0, 10, 0], ['TOTAL', '', '', 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'ROYAL TEA', 'TOLLGATE', '', 0, '', 'ROYAL-TEA__TOLLGATE']]),
+      'SALES LOG': createMockSheet('SALES LOG', [
+        ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable'],
+        [new Date('2026-12-08T17:56:30.000Z'), 'BILL-GAS-DT', 'ROYAL TEA', 'Tollgate', '3ROSE', 1, 10, 200, 200, 0, 'Cash', 'ROYAL-TEA__TOLLGATE', 200],
+        ['2026-12-01', 'BILL-DATEONLY', 'ROYAL TEA', 'Tollgate', '3ROSE', 1, 10, 200, 200, 0, 'Cash', 'ROYAL-TEA__TOLLGATE', 200]
+      ]),
+      'PAYMENTS LOG': createMockSheet('PAYMENTS LOG', [['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']])
+    });
+    const getAll = callGasGet(gas, { action: 'GET_ALL' });
+    assert.strictEqual(getAll.salesLog[0].date, '08 Dec 2026, 11:26:30 pm', 'Code.gs normalizes Date cells to IST');
+    assert.strictEqual(getAll.salesLog[1].date, '2026-12-01', 'Code.gs preserves legacy date-only YYYY-MM-DD');
+
+    // 5) Shared Session RECORD_SALE & RECORD_PAYMENT store IST timestamps
+    const sessFix = makeSharedSessionGasFixture();
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: { opId: 'op-ist-dg-1', clientId: 'DEV-IST', baseSeq: 0, action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 5 }
+    });
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: {
+        opId: 'op-ist-sale-1',
+        clientId: 'DEV-IST',
+        baseSeq: 1,
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-SESS-IST',
+          date: '2026-12-08T17:56:30.000Z',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          landmark: 'Temple Road',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          subtotal: 500,
+          totalAmount: 500,
+          amountPaid: 500,
+          remainingBalance: 0,
+          paymentMode: 'Cash',
+          items: [{ name: '3ROSE', qty: 1, rate: 500 }]
+        }
+      }
+    });
+    const delta = callGasGet(sessFix.gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    const sessRow = (delta.salesLog || []).find(r => r.id === 'BILL-SESS-IST');
+    assert.ok(sessRow && sessRow.date === '08 Dec 2026, 11:26:30 pm', 'Shared Session stores formatted IST timestamp');
   });
 
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
