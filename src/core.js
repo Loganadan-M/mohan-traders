@@ -11,9 +11,11 @@ const LEGACY_GOOGLE_SHEET_URLS = [
   'https://script.google.com/macros/s/AKfycbwHeP1zW2FpxpYFueytddvieBp_lISUCrK2Q3XsEGlaCuiZzxL89UenIudNW9KQzepvIA/exec',
   'https://script.google.com/macros/s/AKfycbyjAcHv7CWQmhOKPUk4bjLGkAUB8B1Ohu9_iUGc-aJRXsF8__VxNY7dXypPP2rLKzZlhw/exec',
   'https://script.google.com/macros/s/AKfycbzPPGeviqUR5pLtX4zEjMbeWS7_Ntb8gIZ2Uvsgtk7PyPxb2uQiMLR3O04WEDsu3jnxyA/exec',
-  'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec'
+  'https://script.google.com/macros/s/AKfycbxe5kH84Jfub_b98pXH2KHHGzg3CKjn4Mz1f_N7JTDovTBby5zvdHLCwvQ-SDltVRWoNw/exec',
+  'https://script.google.com/macros/s/AKfycbwA9QIAQ5p5m0QucJr6OeF8tDeCOUhAeEhR09LPKUudEYImphUPvRv8gxiAAvOR2xQjcg/exec',
+  'https://script.google.com/macros/s/AKfycbxThW8GZr5_p6cNgxf6q-Y4Ca8H3amu0uvJ__ddhXt1i8AXgTLfe8yNeGKQeI8jETZgzw/exec'
 ];
-const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbxThW8GZr5_p6cNgxf6q-Y4Ca8H3amu0uvJ__ddhXt1i8AXgTLfe8yNeGKQeI8jETZgzw/exec';
+const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbzXUyBlBHNgQMGPe1zllcBG0WidCkFr9Eoe3Jl7mKUfx1U6rc7a2Wc-gqjFuXahl4175g/exec';
 
 const DEFAULT_SHOP_PHONE = '9092941154';
 const LEGACY_SHOP_PHONES = ['9677353982'];

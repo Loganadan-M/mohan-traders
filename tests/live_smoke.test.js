@@ -1,7 +1,7 @@
 const assert = require('assert');
 
 const LIVE_PAGES_URL = 'https://loganadan-m.github.io/mohan-traders/';
-const LIVE_GAS_URL = 'https://script.google.com/macros/s/AKfycbwA9QIAQ5p5m0QucJr6OeF8tDeCOUhAeEhR09LPKUudEYImphUPvRv8gxiAAvOR2xQjcg/exec';
+const LIVE_GAS_URL = 'https://script.google.com/macros/s/AKfycbzXUyBlBHNgQMGPe1zllcBG0WidCkFr9Eoe3Jl7mKUfx1U6rc7a2Wc-gqjFuXahl4175g/exec';
 const STRICT_BACKEND_V8 = process.argv.includes('--strict');
 
 (async () => {
