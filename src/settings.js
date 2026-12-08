@@ -223,7 +223,7 @@ function exportJSONBackup() {
 
 function exportSalesCSV() {
   const rows = getConsolidatedSalesLogRows().slice().reverse();
-  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type,Shop ID\n';
+  let csv = 'Date,ID,Shop,Area,Product Name,Quantity Purchased,Remaining in Stock,Total,Amount Paid,Balance,Cash Type,Shop ID,Net Payable\n';
   rows.forEach(r => {
     csv += [
       sanitizeCsvCell(r.date),
@@ -237,7 +237,8 @@ function exportSalesCSV() {
       sanitizeCsvCell(r.amountPaid),
       sanitizeCsvCell(r.balance),
       sanitizeCsvCell(r.cashType || 'Cash'),
-      sanitizeCsvCell(r.shopKey || '')
+      sanitizeCsvCell(r.shopKey || ''),
+      sanitizeCsvCell(r.netPayable !== undefined ? r.netPayable : '')
     ].join(',') + '\n';
   });
   downloadCSV(csv, 'mohan_traders_sales_log.csv');

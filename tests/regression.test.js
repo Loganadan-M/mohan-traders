@@ -84,7 +84,7 @@ async function testAsync(id, description, fn) {
     assert.deepStrictEqual(prodSheet._rows[0], ['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK']);
     assert.deepStrictEqual(dtSheet._rows[0], ['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE']);
     assert.deepStrictEqual(shopsSheet._rows[0], ['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID']);
-    assert.deepStrictEqual(sheetsMap['SALES LOG']._rows[0], ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID']);
+    assert.deepStrictEqual(sheetsMap['SALES LOG']._rows[0], ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable']);
     assert.deepStrictEqual(sheetsMap['PAYMENTS LOG']._rows[0], ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']);
     assert.deepStrictEqual(sheetsMap['SUPPLIERS']._rows[0], ['SL', 'SUPPLIER ID', 'NAME', 'CONTACT PERSON', 'PHONE', 'ADDRESS', 'PRODUCTS SUPPLIED']);
     const hdrRes = callGasGet(gasContext, { action: 'GET_HEADERS' });
@@ -239,11 +239,15 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(dtSheet._rows[3][6], 137.25);
 
     const slRows = sheetsMap['SALES LOG']._rows;
-    assert.strictEqual(slRows[0].length, 12);
+    assert.strictEqual(slRows[0].length, 13);
+    assert.strictEqual(slRows[0][12], 'Net Payable');
     assert.strictEqual(slRows.length, 4);
     assert.strictEqual(slRows[2][6], 4);
-    assert.strictEqual(slRows[2][7], 256);
+    assert.strictEqual(slRows[2][7], 236, 'SALES LOG Col H Total stores pure product sale without prevBal inflation');
+    assert.strictEqual(slRows[2][12], 431.75, 'SALES LOG Col M stores separate bill Net Payable');
+    assert.strictEqual(slRows[3][7], 137.25);
     assert.strictEqual(slRows[3][8], 0);
+    assert.strictEqual(slRows[3][12], 0);
     assert.strictEqual(shopsSheet._rows[1][4], 131.75);
 
     // QA-09 + R2-05: Sale when remaining daily return=0 reconciles warehouse stock & keeps Sales <= Taken; empty bill id auto-generates BILL-*
@@ -1651,6 +1655,67 @@ async function testAsync(id, description, fn) {
     ctx.triggerQueuedDueReminder('SHP-1');
     assert.ok(String(ctx._getLastOpenedUrl()).startsWith('https://wa.me/919876543210?text='));
     assert.ok(ctx._elements.get('modal-container').innerHTML.includes('Sent ✓ (Resend)'));
+  });
+
+  testSync('UI-06', 'Same-day multi-purchase with previous due: zero sales over-counting + separate Net Payable column across Sheet, UI & CSV', () => {
+    const sheets = {
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '200GM BOOST(B)', 100, 'Health Drink', 50]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '200GM BOOST(B)', 100, 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'SIVA TEA', 'Tollgate', '9876543210', 100, 'Bus Stand', 'SIVA-TEA__TOLLGATE__BUS-STAND']])
+    };
+    const { ctx: gas } = makeGasContext(sheets);
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+
+    // Purchase 1 same day: ₹200 products + ₹100 prev due = ₹300 Net Payable, ₹150 paid -> ₹150 due left
+    st.currentShopId = 'SHP-1';
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 2);
+    ctx._elements.get('pos-amount-paid').value = '150';
+    ctx.completeSale('save');
+
+    // Purchase 2 same day for SAME shop: ₹300 products + ₹150 prev due = ₹450 Net Payable, ₹200 paid -> ₹250 due left
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 3);
+    ctx._elements.get('pos-amount-paid').value = '200';
+    ctx.completeSale('save');
+
+    const ovHtml = ctx.renderOverviewView();
+    assert.ok(ovHtml.includes('₹500.00'), 'TODAY SALES & Route Dispatched must equal pure product total ₹500 (not ₹750)');
+    assert.ok(!ovHtml.includes('₹750.00'), 'Must never over-count carried-over dues in Total Sales');
+    assert.ok(ovHtml.includes('Net Payable (₹)') && ovHtml.includes('₹300.00') && ovHtml.includes('₹450.00'), 'Home Bills separates Product Total from Net Payable column');
+    assert.ok(ovHtml.includes('₹350.00'), 'Cash Collected reflects actual payments ₹150 + ₹200 = ₹350');
+
+    const slHtml = ctx.renderSalesLogView();
+    assert.ok(slHtml.includes('₹500.00 / ₹350.00'), 'Sales Log Total Sales / Paid card sums product sales ₹500 without over-counting dues');
+    assert.ok(slHtml.includes('Net Payable (₹)') && slHtml.includes('₹300.00') && slHtml.includes('₹450.00'), 'Sales Log displays separate Net Payable column');
+
+    ctx.exportSalesCSV();
+    const csv = ctx._getLastBlobParts().join('');
+    assert.ok(csv.includes('Shop ID,Net Payable'), 'CSV includes separate Net Payable column header');
+
+    // Verify backend Sheet & GET_ALL reconstruction preserve exact separation across reload
+    for (const q of st.pendingSyncQueue) {
+      callGasPost(gas, q.payload);
+    }
+    const slRows = sheets['SALES LOG']._rows;
+    assert.strictEqual(slRows[1][7], 200, 'Sheet Row 1 Col H Total = pure ₹200 product sale');
+    assert.strictEqual(slRows[1][12], 300, 'Sheet Row 1 Col M Net Payable = ₹300');
+    assert.strictEqual(slRows[2][7], 300, 'Sheet Row 2 Col H Total = pure ₹300 product sale');
+    assert.strictEqual(slRows[2][12], 450, 'Sheet Row 2 Col M Net Payable = ₹450');
+
+    const remoteAll = callGasGet(gas, { action: 'GET_ALL' });
+    st.sales = [];
+    st.salesLog = remoteAll.salesLog;
+    const syncedOverview = ctx.renderOverviewView();
+    assert.ok(syncedOverview.includes('₹500.00') && !syncedOverview.includes('₹750.00'), 'Cross-device synced Overview retains exact ₹500 product sales total');
   });
 
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);

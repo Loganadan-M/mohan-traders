@@ -223,16 +223,18 @@ function extractCardVal(text, label) {
     assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[5][6], 285.75);
     passLog('E2E-04', 'POS taken-only filter & multi-item UPI bill with zero double deduction');
 
-    // E2E-05: 11-Col Sales Log UI + 12-Col Sheet Migration
+    // E2E-05: 12-Col Sales Log UI + 13-Col Sheet Migration (separate Total vs Net Payable)
     await cdp.eval(`document.querySelector('[data-nav-tab="sales-log"]').click()`);
     const slHeaders = await cdp.eval(`Array.from(document.querySelectorAll('#sales-log-table thead th')).map(th => th.innerText.trim())`);
-    assert.strictEqual(slHeaders.length, 11);
+    assert.strictEqual(slHeaders.length, 12);
+    assert.ok(slHeaders.includes('Total (₹)') && slHeaders.includes('Net Payable (₹)'));
     const slSheet = sheetsMap['SALES LOG']._rows;
-    assert.strictEqual(slSheet[0].length, 12);
+    assert.strictEqual(slSheet[0].length, 13);
+    assert.strictEqual(slSheet[0][12], 'Net Payable');
     assert.strictEqual(slSheet.length, 4);
     assert.strictEqual(slSheet[2][6], 3);
     assert.strictEqual(slSheet[3][6], 8);
-    passLog('E2E-05', '11-col Sales Log UI + 12-col Sheet migration');
+    passLog('E2E-05', '12-col Sales Log UI + 13-col Sheet migration (separate Net Payable)');
 
     // E2E-06: Return Unsold Item + Clear & Make Fresh Cancel/Confirm + Save & Sync
     await cdp.eval(`document.querySelector('[data-nav-tab="daily-goods"]').click()`);
@@ -870,6 +872,65 @@ function extractCardVal(text, label) {
     assert.strictEqual(posUiCheck.cartPreservedShopNode, true, 'Cart qty updates in-place without rebuilding shop selector');
     assert.strictEqual(posUiCheck.filterPreservedInputNode, true, 'POS shop filter updates dropdown in-place without resetting input');
     passLog('E2E-21', 'Familiar Shops Table + Hidden Shop IDs + Instant In-Place Filtering & Cart Updates');
+
+    // E2E-22: Two same-day purchases on one shop with previous due never over-count Dashboard TODAY'S SALES or Sales Log Total
+    await cdp.eval(`(() => {
+      state.activeRoute = 'All';
+      const boost = state.products.find(x => x.name === '200GM BOOST(B)');
+      if (boost) {
+        addProductToDailyGoods(boost.id, 10);
+      }
+    })()`);
+    await waitOnline();
+    // Set SHP-002 starting balance to 100 in both local state and mock SHOPS sheet for exact deterministic accounting check
+    sheetsMap['SHOPS']._rows[2][4] = 100;
+    const e22Info = await cdp.eval(`(() => {
+      const shop = state.shops.find(x => x.id === 'SHP-002');
+      if (shop) shop.previousBalance = 100;
+      const boost = state.products.find(x => x.name === '200GM BOOST(B)');
+      const rate = boost ? Number(boost.rate) : 100;
+      const prevSalesBefore = getMergedBills().filter(s => isSameCalendarDay(s.date, getSyncedNow())).reduce((a, s) => a + getBillProductSales(s), 0);
+      switchTab('pos');
+      onSelectPOSShop('SHP-002');
+      clearCart();
+      addToCart(boost.id);
+      updateCartQty(boost.id, 2); // Bill 1 products = 2 * rate, net = 2*rate + 100
+      document.getElementById('pos-amount-paid').value = '150';
+      completeSale('save');
+      return { rate, prevSalesBefore };
+    })()`);
+    await waitOnline();
+    await cdp.eval(`(() => {
+      const boost = state.products.find(x => x.name === '200GM BOOST(B)');
+      clearCart();
+      addToCart(boost.id);
+      updateCartQty(boost.id, 3); // Bill 2 products = 3 * rate, net = 3*rate + rem1
+      document.getElementById('pos-amount-paid').value = '200';
+      completeSale('save');
+      switchTab('overview');
+    })()`);
+    await waitOnline();
+    const afterTwoBills = await cdp.eval(`(() => {
+      const ov = document.getElementById('main-content').innerText;
+      const bills = getMergedBills().filter(s => isSameCalendarDay(s.date, getSyncedNow()));
+      const prodSum = bills.reduce((a, s) => a + getBillProductSales(s), 0);
+      const bHeaders = Array.from(document.querySelectorAll('#home-bills-table thead th')).map(th => th.innerText.trim());
+      return { ov, prodSum, bHeaders };
+    })()`);
+    const expectedAddedSales = roundMoneyDiff(e22Info.rate * 5);
+    const expectedNet1 = roundMoneyDiff(e22Info.rate * 2 + 100);
+    const expectedNet2 = roundMoneyDiff(e22Info.rate * 3 + Math.max(0, expectedNet1 - 150));
+    assert.strictEqual(roundMoneyDiff(afterTwoBills.prodSum - e22Info.prevSalesBefore), expectedAddedSales, 'Two same-day purchases add pure product total without carried-due over-counting');
+    assert.ok(afterTwoBills.bHeaders.includes('Total (₹)') && afterTwoBills.bHeaders.includes('Net Payable (₹)'), 'Home Bills displays separate Total vs Net Payable columns');
+    await cdp.eval(`switchTab('sales-log')`);
+    const slE22Text = await cdp.eval(`document.getElementById('main-content').innerText`);
+    const fmt = v => v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    assert.ok(slE22Text.includes(fmt(expectedNet1)) && slE22Text.includes(fmt(expectedNet2)), 'Sales Log preserves per-bill Net Payable alongside pure product Total');
+    assert.strictEqual(sheetsMap['SALES LOG']._rows[sheetsMap['SALES LOG']._rows.length - 1][12], expectedNet2, 'Sheet Col M stores exact Bill 2 Net Payable');
+    assert.strictEqual(sheetsMap['SALES LOG']._rows[sheetsMap['SALES LOG']._rows.length - 1][7], roundMoneyDiff(e22Info.rate * 3), 'Sheet Col H Total stores only pure Bill 2 product amount');
+    passLog('E2E-22', 'Zero multi-bill previous-due over-counting + separate Net Payable columns verified in Chromium');
+
+    function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));
     assert.strictEqual(cdp.consoleErrors.length, 0, 'Zero browser console errors: ' + cdp.consoleErrors.join('; '));

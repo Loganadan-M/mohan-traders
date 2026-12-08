@@ -39,7 +39,8 @@ var SALES_LOG_HEADERS = [
   'Amount Paid',
   'Balance',
   'Cash Type',
-  'Shop ID'
+  'Shop ID',
+  'Net Payable'
 ];
 
 function getSyncVersion_() {
@@ -108,7 +109,7 @@ function readAllSheetMatrices_(ss, ensureHeaders) {
   h = hashMatrix_(h, prodData, 5);
   h = hashMatrix_(h, shopsData, 7);
   h = hashMatrix_(h, dtData, 7);
-  h = hashMatrix_(h, logData, 12);
+  h = hashMatrix_(h, logData, 13);
   h = hashMatrix_(h, payData, 7);
   h = hashMatrix_(h, supData, 7);
   if (tgData) h = hashMatrix_(h, tgData, 8);
@@ -1543,25 +1544,26 @@ function ensureSalesLogSheet_(ss) {
   if (!logSheet) {
     logSheet = ss.insertSheet('SALES LOG');
     logSheet.appendRow(SALES_LOG_HEADERS);
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
     return logSheet;
   }
 
   var lastRow = logSheet.getLastRow();
   if (lastRow === 0) {
     logSheet.appendRow(SALES_LOG_HEADERS);
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
     return logSheet;
   }
 
   var lastCol = logSheet.getLastColumn();
-  var headerRow = logSheet.getRange(1, 1, 1, Math.max(lastCol, 12)).getValues()[0];
+  var headerRow = logSheet.getRange(1, 1, 1, Math.max(lastCol, 13)).getValues()[0];
   var col4 = String(headerRow[4] || '').trim().toLowerCase();
   var col10 = String(headerRow[10] || '').trim().toLowerCase();
   var col11 = String(headerRow[11] || '').trim().toLowerCase();
+  var col12 = String(headerRow[12] || '').trim().toLowerCase();
   var isLegacyHeader = col4 !== 'product name' && (col4 === 'items count' || col4 === 'items summary' || col4 === '' || col10 === '');
   if (isLegacyHeader) {
-    // Upgrade legacy 9-column header/rows to 12-column schema in place
+    // Upgrade legacy 9-column header/rows to 13-column schema in place
     if (lastRow > 1) {
       var existingRows = logSheet.getRange(2, 1, lastRow - 1, Math.max(lastCol, 9)).getValues();
       var migrated = [];
@@ -1582,21 +1584,27 @@ function ensureSalesLogSheet_(ss) {
           Number(row[6]) || 0,
           Number(row[7]) || 0,
           row[8] || 'Cash',
-          ''
+          '',
+          Number(row[5]) || 0
         ]);
       }
       logSheet.clearContents();
-      logSheet.getRange(1, 1, 1, 12).setValues([SALES_LOG_HEADERS]);
-      styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
-      logSheet.getRange(2, 1, migrated.length, 12).setValues(migrated);
+      logSheet.getRange(1, 1, 1, 13).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
+      logSheet.getRange(2, 1, migrated.length, 13).setValues(migrated);
     } else {
-      logSheet.getRange(1, 1, 1, 12).setValues([SALES_LOG_HEADERS]);
-      styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+      logSheet.getRange(1, 1, 1, 13).setValues([SALES_LOG_HEADERS]);
+      styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
     }
-  } else if (col11 !== 'shop id') {
-    // Non-destructive upgrade from 11 columns to 12 columns: append Shop ID header in Col L
-    logSheet.getRange(1, 12).setValue('Shop ID');
-    styleHeaderRange_(logSheet.getRange(1, 1, 1, 12));
+  } else if (col11 !== 'shop id' || col12 !== 'net payable') {
+    // Non-destructive upgrade from 11/12 columns to 13 columns: append Shop ID (Col L) & Net Payable (Col M)
+    if (col11 !== 'shop id') {
+      logSheet.getRange(1, 12).setValue('Shop ID');
+    }
+    if (col12 !== 'net payable') {
+      logSheet.getRange(1, 13).setValue('Net Payable');
+    }
+    styleHeaderRange_(logSheet.getRange(1, 1, 1, 13));
   }
   return logSheet;
 }
@@ -1626,7 +1634,8 @@ function getSalesLogFromData_(data) {
         total: Number(row[5]) || 0,
         amountPaid: Number(row[6]) || 0,
         balance: Number(row[7]) || 0,
-        cashType: row[8] ? String(row[8]) : 'Cash'
+        cashType: row[8] ? String(row[8]) : 'Cash',
+        netPayable: Number(row[5]) || 0
       });
     } else {
       logs.push({
@@ -1641,7 +1650,8 @@ function getSalesLogFromData_(data) {
         total: Number(row[7]) || 0,
         amountPaid: Number(row[8]) || 0,
         balance: Number(row[9]) || 0,
-        cashType: row[10] ? String(row[10]) : 'Cash'
+        cashType: row[10] ? String(row[10]) : 'Cash',
+        netPayable: (row.length > 12 && row[12] !== '' && row[12] !== null && row[12] !== undefined) ? (Number(row[12]) || 0) : ''
       });
     }
   }
@@ -1824,6 +1834,15 @@ function recordSale(ss, sale) {
     sale.landmark
   ) || normalizeShopKey_(sale.shopKey);
 
+  var billItemsSubtotal = 0;
+  for (var isb = 0; isb < items.length; isb++) {
+    billItemsSubtotal += (Math.max(0, Number(items[isb].qty) || 0) * Math.max(0, Number(items[isb].rate) || 0));
+  }
+  billItemsSubtotal = Number(billItemsSubtotal.toFixed(2));
+  var billNetPayable = (sale.totalAmount !== undefined && sale.totalAmount !== '' && !isNaN(Number(sale.totalAmount)))
+    ? Number(Number(sale.totalAmount).toFixed(2))
+    : Number((billItemsSubtotal + prevBal).toFixed(2));
+
   var logRowsToAppend = [];
   if (items.length === 0) {
     logRowsToAppend.push([
@@ -1834,11 +1853,12 @@ function recordSale(ss, sale) {
       '',
       0,
       0,
-      Number(sale.totalAmount) || 0,
+      Number((Number(sale.subtotal) || 0).toFixed(2)),
       amountPaid,
       remainingBalance,
       sanitizeSheetCell_(cashType),
-      sanitizeSheetCell_(resolvedShopKey)
+      sanitizeSheetCell_(resolvedShopKey),
+      billNetPayable
     ]);
   } else {
     var dtDirtyRows = [];
@@ -1893,7 +1913,7 @@ function recordSale(ss, sale) {
         remainingInStock = pInfo ? pInfo.stock : 0;
       }
 
-      var lineTotal = Number((qty * itemRate).toFixed(2)) + (i === 0 ? prevBal : 0);
+      var lineTotal = Number((qty * itemRate).toFixed(2));
       logRowsToAppend.push([
         dateStr,
         sanitizeSheetCell_(billId),
@@ -1906,7 +1926,8 @@ function recordSale(ss, sale) {
         i === 0 ? amountPaid : 0,
         i === 0 ? remainingBalance : 0,
         sanitizeSheetCell_(cashType),
-        sanitizeSheetCell_(resolvedShopKey)
+        sanitizeSheetCell_(resolvedShopKey),
+        i === 0 ? billNetPayable : 0
       ]);
     }
 
@@ -1922,7 +1943,7 @@ function recordSale(ss, sale) {
 
   if (logRowsToAppend.length > 0) {
     var logNextRow = logSheet.getLastRow() + 1;
-    logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 12).setValues(logRowsToAppend);
+    logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 13).setValues(logRowsToAppend);
   }
 
   if (dtSheet) {
@@ -2830,6 +2851,15 @@ function applyOpToSessionData_(snap, data) {
       snap.shops[shopIdx].previousBalance = roundSession2_(remainingBalance);
       resolvedKey = normalizeShopKey_(snap.shops[shopIdx].shopKey) || resolvedKey;
     }
+    var sessItemsSub = 0;
+    for (var ssub = 0; ssub < items.length; ssub++) {
+      sessItemsSub += (Math.max(0, Number(items[ssub].qty) || 0) * Math.max(0, Number(items[ssub].rate) || 0));
+    }
+    sessItemsSub = roundSession2_(sessItemsSub);
+    var sessNetPayable = (sale.totalAmount !== undefined && sale.totalAmount !== '' && !isNaN(Number(sale.totalAmount)))
+      ? roundSession2_(sale.totalAmount)
+      : roundSession2_(sessItemsSub + prevBal);
+
     if (items.length === 0) {
       snap.salesLog.push({
         date: dateIso,
@@ -2839,11 +2869,12 @@ function applyOpToSessionData_(snap, data) {
         productName: '',
         qty: 0,
         remainingStock: 0,
-        total: Number(sale.totalAmount) || 0,
+        total: roundSession2_(sale.subtotal || 0),
         amountPaid: amountPaid,
         balance: remainingBalance,
         cashType: cashType,
-        shopKey: resolvedKey
+        shopKey: resolvedKey,
+        netPayable: sessNetPayable
       });
     } else {
       for (var si = 0; si < items.length; si++) {
@@ -2860,7 +2891,7 @@ function applyOpToSessionData_(snap, data) {
         if (sDt.sales > sDt.taken) sDt.taken = sDt.sales;
         sDt.return = Math.max(0, sDt.taken - sDt.sales);
         sDt.salesPrice = roundSession4_(effRate * sDt.sales);
-        var lineTot = roundSession2_(sQty * sRate) + (si === 0 ? prevBal : 0);
+        var lineTot = roundSession2_(sQty * sRate);
         snap.salesLog.push({
           date: dateIso,
           id: billId,
@@ -2873,7 +2904,8 @@ function applyOpToSessionData_(snap, data) {
           amountPaid: si === 0 ? amountPaid : 0,
           balance: si === 0 ? remainingBalance : 0,
           cashType: cashType,
-          shopKey: resolvedKey
+          shopKey: resolvedKey,
+          netPayable: si === 0 ? sessNetPayable : 0
         });
       }
     }
