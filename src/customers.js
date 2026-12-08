@@ -83,15 +83,13 @@ function renderShopsView() {
         <div class="relative w-full md:w-80">
           <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
           <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name, landmark or phone..." class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
-          ${state.shopSearchQuery ? `
-            <button type="button" onclick="filterShopsDirectory('')" aria-label="Clear shop search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
-          ` : ''}
+          <button type="button" id="shops-search-clear" onclick="filterShopsDirectory('')" aria-label="Clear shop search" class="${state.shopSearchQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
       </div>
 
       <!-- Shops Table -->
       <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-        <div class="table-wrapper shops-table-wrapper" tabindex="0" role="region" aria-label="Customer Shops Table">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Customer Shops Table">
           <table id="shops-directory-table">
             <thead>
               <tr>
@@ -103,61 +101,84 @@ function renderShopsView() {
                 <th>Actions</th>
               </tr>
             </thead>
-            <tbody>
-              ${list.length === 0 ? `
-                <tr>
-                  <td colspan="6" class="text-center py-8 text-slate-400 text-xs">No matching shops found.</td>
-                </tr>
-              ` : list.map((s, idx) => {
-                const due = roundMoney(s.previousBalance);
-                const sMeta = formatShopDisplayMeta(s, dupShopNames);
-                const waDuePhone = due > 0 ? formatWhatsAppPhone(s.phone) : '';
-                return `
-                  <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}" data-shop-key="${escapeHtml(s.shopKey || '')}">
-                    <td class="text-slate-500 text-xs">${escapeHtml(s.slNo || idx + 1)}</td>
-                    <th scope="row" class="font-bold text-slate-900">
-                      <div>${escapeHtml(s.name)}</div>
-                      ${sMeta.subLabel ? `<div class="text-[11px] font-medium text-slate-500 mt-0.5">${escapeHtml(sMeta.subLabel)}</div>` : ''}
-                    </th>
-                    <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(sMeta.area)}</span></td>
-                    <td class="text-slate-600 text-xs">
-                      ${s.phone ? `<a href="tel:${escapeHtml(s.phone)}" class="hover:text-blue-600 font-medium underline decoration-slate-300">${escapeHtml(s.phone)}</a>` : '—'}
-                    </td>
-                    <td>
-                      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${due > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700'}">
-                        ${due > 0 ? `Due: ₹${formatCurrency(due)}` : '₹0.00 Cleared'}
-                      </span>
-                    </td>
-                    <td>
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <button type="button" onclick="startSaleForShop('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
-                          Bill
-                        </button>
-                        <button type="button" onclick="openCollectPaymentModal('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
-                          Pay Dues
-                        </button>
-                        ${waDuePhone ? `
-                          <button type="button" onclick="sendShopDueWhatsApp('${safeJsArg(s.id)}')" title="Send Free WhatsApp Due Reminder" aria-label="Send WhatsApp reminder to ${escapeHtml(s.name)}" class="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg">
-                            <i data-lucide="message-circle" class="w-4 h-4"></i>
-                          </button>
-                        ` : ''}
-                        <button type="button" onclick="openEditShopModal('${safeJsArg(s.id)}')" class="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg" title="Edit Shop / Landmark" aria-label="Edit Shop">
-                          <i data-lucide="pencil" class="w-4 h-4"></i>
-                        </button>
-                        <button type="button" onclick="openShopLedger('${safeJsArg(s.id)}')" class="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History" aria-label="Ledger History">
-                          <i data-lucide="eye" class="w-4 h-4"></i>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                `;
-              }).join('')}
+            <tbody id="shops-table-body">
+              ${renderShopRowsHtml(list, dupShopNames)}
             </tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+}
+
+function getFilteredShopsList() {
+  const currentRoute = state.activeRoute;
+  const routeFiltered = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
+  const query = (state.shopSearchQuery || '').toLowerCase().trim();
+  return routeFiltered.filter(s => {
+    const matchDue = !state.shopsDueOnly || (Number(s.previousBalance) || 0) > 0;
+    const matchQuery = !query ||
+      String(s.name || '').toLowerCase().includes(query) ||
+      String(s.landmark || '').toLowerCase().includes(query) ||
+      String(s.area || '').toLowerCase().includes(query) ||
+      String(s.phone || '').toLowerCase().includes(query);
+    return matchDue && matchQuery;
+  });
+}
+
+function renderShopRowsHtml(list, dupShopNames) {
+  if (!list || list.length === 0) {
+    return `
+      <tr>
+        <td colspan="6" class="text-center py-8 text-slate-400 text-xs">No matching shops found.</td>
+      </tr>
+    `;
+  }
+  const icons = typeof UI_ICONS !== 'undefined' ? UI_ICONS : { message: 'WA', pencil: 'Edit', eye: 'View' };
+  return list.map((s, idx) => {
+    const due = roundMoney(s.previousBalance);
+    const sMeta = formatShopDisplayMeta(s, dupShopNames);
+    const waDuePhone = due > 0 ? formatWhatsAppPhone(s.phone) : '';
+    return `
+      <tr data-shop-name="${escapeHtml(s.name.toLowerCase())}" data-shop-key="${escapeHtml(s.shopKey || '')}">
+        <td class="text-slate-500 text-xs">${escapeHtml(s.slNo || idx + 1)}</td>
+        <th scope="row" class="font-bold text-slate-900">
+          <div>${escapeHtml(s.name)}</div>
+          ${sMeta.subLabel ? `<div class="text-[11px] font-medium text-slate-500 mt-0.5">${escapeHtml(sMeta.subLabel)}</div>` : ''}
+        </th>
+        <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(sMeta.area)}</span></td>
+        <td class="text-slate-600 text-xs">
+          ${s.phone ? `<a href="tel:${escapeHtml(s.phone)}" class="hover:text-blue-600 font-medium">${escapeHtml(s.phone)}</a>` : '—'}
+        </td>
+        <td>
+          <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${due > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700'}">
+            ${due > 0 ? `Due: ₹${formatCurrency(due)}` : '₹0.00 Cleared'}
+          </span>
+        </td>
+        <td>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="startSaleForShop('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded-lg text-xs transition">
+              Bill
+            </button>
+            <button type="button" onclick="openCollectPaymentModal('${safeJsArg(s.id)}')" class="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-xs transition">
+              Pay Dues
+            </button>
+            ${waDuePhone ? `
+              <button type="button" onclick="sendShopDueWhatsApp('${safeJsArg(s.id)}')" title="Send Free WhatsApp Due Reminder" aria-label="Send WhatsApp reminder to ${escapeHtml(s.name)}" class="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg">
+                ${icons.message}
+              </button>
+            ` : ''}
+            <button type="button" onclick="openEditShopModal('${safeJsArg(s.id)}')" class="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg" title="Edit Shop / Landmark" aria-label="Edit Shop">
+              ${icons.pencil}
+            </button>
+            <button type="button" onclick="openShopLedger('${safeJsArg(s.id)}')" class="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg" title="Ledger History" aria-label="Ledger History">
+              ${icons.eye}
+            </button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
 function setShopTabRoute(route) {
@@ -175,11 +196,24 @@ function toggleShopsDueFilter() {
 
 function filterShopsDirectory(val) {
   state.shopSearchQuery = val || '';
-  renderCurrentTab();
+  const tbody = document.getElementById('shops-table-body');
+  const clearBtn = document.getElementById('shops-search-clear');
   const input = document.getElementById('shops-search-input');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+  if (input && input.value !== state.shopSearchQuery) {
+    input.value = state.shopSearchQuery;
+  }
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.shopSearchQuery);
+  }
+  if (tbody) {
+    tbody.innerHTML = renderShopRowsHtml(getFilteredShopsList(), getShopDuplicateNameSet(state.shops));
+    return;
+  }
+  renderCurrentTab();
+  const refocused = document.getElementById('shops-search-input');
+  if (refocused) {
+    refocused.focus();
+    refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
   if (window.lucide) window.lucide.createIcons();
 }

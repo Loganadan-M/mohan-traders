@@ -782,21 +782,31 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`state.settings.sharedSessionEnabled`), false);
     passLog('E2E-20', 'Atomic Session Flush to Google Sheets + Clean Return to Direct Mode');
 
-    // E2E-21: Clean UI (Hidden technical Shop IDs), Mobile Responsive Card Table, POS Shop Filter & Inline Cart Qty
+    // E2E-21: Familiar Shops Table, Hidden Shop IDs, Instant In-Place Filtering & Inline Cart Reflection
     await cdp.eval(`state.activeRoute = 'All'; switchTab('shops');`);
     await new Promise(r => setTimeout(r, 150));
     const shopsMobileCheck = await cdp.eval(`(() => {
       const text = document.getElementById('main-content').innerText;
       const thead = document.querySelector('#shops-directory-table thead');
+      const inputEl = document.getElementById('shops-search-input');
+      inputEl.focus();
+      filterShopsDirectory('SIVA');
+      const sameInput = document.getElementById('shops-search-input') === inputEl;
+      const tbodyRows = document.querySelectorAll('#shops-table-body tr').length;
+      filterShopsDirectory('');
       return {
         hasRawKey: text.includes('SIVA-TEA__'),
         theadDisplay: thead ? getComputedStyle(thead).display : 'missing',
-        overflow: document.documentElement.scrollWidth > window.innerWidth + 2
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 2,
+        sameInput,
+        filteredCount: tbodyRows
       };
     })()`);
-    assert.strictEqual(shopsMobileCheck.hasRawKey, false, 'Shops Directory hides raw SIVA-TEA__ key in mobile cards');
-    assert.strictEqual(shopsMobileCheck.theadDisplay, 'none', 'Shops table header collapses into stacked mobile cards at 360px');
-    assert.strictEqual(shopsMobileCheck.overflow, false, 'Shops directory has zero horizontal overflow at 360px');
+    assert.strictEqual(shopsMobileCheck.hasRawKey, false, 'Shops Directory hides raw SIVA-TEA__ key');
+    assert.strictEqual(shopsMobileCheck.theadDisplay, 'table-header-group', 'Shops Directory preserves familiar compact table layout on mobile');
+    assert.strictEqual(shopsMobileCheck.overflow, false, 'Shops directory has zero page horizontal overflow at 360px');
+    assert.strictEqual(shopsMobileCheck.sameInput, true, 'Typing in Shops search updates rows in-place without recreating search input');
+    assert.ok(shopsMobileCheck.filteredCount >= 1 && shopsMobileCheck.filteredCount <= 10, 'Shops in-place filter narrows matching rows');
 
     await cdp.eval(`openDueRemindersModal()`);
     await new Promise(r => setTimeout(r, 120));
@@ -824,6 +834,8 @@ function extractCardVal(text, label) {
     const posUiCheck = await cdp.eval(`(() => {
       const samShop = state.shops.find(s => s.name === 'SIVA TEA' && s.area === 'Samayapuram') || state.shops.find(s => s.name === 'SIVA TEA');
       if (samShop) onSelectPOSShop(samShop.id);
+      const shopSearchBefore = document.getElementById('pos-shop-search');
+      const shopSelectBefore = document.getElementById('pos-shop-select');
       const buyable = getBuyableDailyProducts().find(p => p.remainingBeforeCart >= 3) || getBuyableDailyProducts()[0];
       if (buyable) {
         addToCart(buyable.id);
@@ -833,8 +845,10 @@ function extractCardVal(text, label) {
           qtyInput.dispatchEvent(new Event('change'));
         }
       }
+      const cartPreservedShopNode = document.getElementById('pos-shop-select') === shopSelectBefore;
       const q = (samShop && samShop.landmark) ? samShop.landmark : 'SIVA TEA';
       filterPOSShops(q);
+      const filterPreservedInputNode = document.getElementById('pos-shop-search') === shopSearchBefore;
       const posText = document.getElementById('main-content').innerText;
       const sel = document.getElementById('pos-shop-select');
       const optTexts = sel ? Array.from(sel.options).map(o => o.text) : [];
@@ -843,15 +857,19 @@ function extractCardVal(text, label) {
         anyOptHasRawKey: optTexts.some(t => t.includes('SIVA-TEA__')),
         hasSamOption: samShop ? optTexts.some(t => t.includes(samShop.name) && (!samShop.landmark || t.includes(samShop.landmark))) : true,
         hasMobileBar: !!document.getElementById('pos-mobile-bar'),
-        cartQty: state.cart[0] ? state.cart[0].qty : 0
+        cartQty: state.cart[0] ? state.cart[0].qty : 0,
+        cartPreservedShopNode,
+        filterPreservedInputNode
       };
     })()`);
     assert.strictEqual(posUiCheck.hasRawKey, false, 'POS view hides raw SIVA-TEA__ key');
     assert.strictEqual(posUiCheck.anyOptHasRawKey, false, 'POS shop dropdown options hide raw SIVA-TEA__ key');
     assert.strictEqual(posUiCheck.hasSamOption, true, 'POS quick shop filter locates SIVA TEA branch');
-    assert.strictEqual(posUiCheck.hasMobileBar, true, 'Sticky mobile bottom summary bar renders on POS');
+    assert.strictEqual(posUiCheck.hasMobileBar, false, 'Familiar POS layout avoids unplanned floating bottom bar');
     assert.strictEqual(posUiCheck.cartQty, 3, 'Inline numeric cart quantity input updates cart accurately');
-    passLog('E2E-21', 'Hidden Shop IDs across UI + 360px Shops Cards + POS Quick-Filter, Sticky Bar & Due Reminders Modal');
+    assert.strictEqual(posUiCheck.cartPreservedShopNode, true, 'Cart qty updates in-place without rebuilding shop selector');
+    assert.strictEqual(posUiCheck.filterPreservedInputNode, true, 'POS shop filter updates dropdown in-place without resetting input');
+    passLog('E2E-21', 'Familiar Shops Table + Hidden Shop IDs + Instant In-Place Filtering & Cart Updates');
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));
     assert.strictEqual(cdp.consoleErrors.length, 0, 'Zero browser console errors: ' + cdp.consoleErrors.join('; '));

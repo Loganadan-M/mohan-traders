@@ -39,12 +39,13 @@ function switchTab(tabName, options = {}) {
     }
   });
 
-  saveToStorage();
   renderCurrentTab();
 
   if (window.lucide) {
     window.lucide.createIcons();
   }
+
+  saveToStorage();
 }
 
 function renderCurrentTab() {
@@ -84,13 +85,13 @@ function renderCurrentTab() {
 }
 
 /**
- * Adaptive polling: 30s on active visible tabs, backing off cleanly up to 120s on offline/errors
- * to save mobile battery and cellular bandwidth.
+ * Adaptive polling: 8s (Direct) / 3s (Shared Session) on visible tabs for fast reflection,
+ * backing off up to 120s on offline/errors to save mobile battery and bandwidth.
  */
 function scheduleAdaptivePoll() {
   if (adaptivePollTimer) clearTimeout(adaptivePollTimer);
   const sharedFastMode = typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled();
-  const baseInterval = sharedFastMode ? 5000 : 30000;
+  const baseInterval = sharedFastMode ? 3000 : 8000;
   const backoffMultiplier = Math.min(4, Math.pow(2, Math.max(0, consecutiveSyncFailures - 1)));
   const delayMs = consecutiveSyncFailures > 0 ? 30000 * backoffMultiplier : baseInterval;
   adaptivePollTimer = setTimeout(async () => {
@@ -152,7 +153,8 @@ function initApp() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       consecutiveSyncFailures = 0;
-      autoSyncFromSheet(true, { forceFresh: true });
+      const hasSyncedOnce = Boolean(state.settings && state.settings.lastSync);
+      autoSyncFromSheet(true, hasSyncedOnce ? {} : { forceFresh: true });
       scheduleAdaptivePoll();
     } else if (document.visibilityState === 'hidden') {
       saveToStorage();
@@ -162,14 +164,14 @@ function initApp() {
 
   window.addEventListener('online', () => {
     consecutiveSyncFailures = 0;
-    autoSyncFromSheet(true, { forceFresh: true });
+    autoSyncFromSheet(true);
     scheduleAdaptivePoll();
   });
 
   window.addEventListener('focus', () => {
     const lastMs = state.settings && state.settings.lastSync ? Date.parse(state.settings.lastSync) : 0;
-    if (!lastMs || (Date.now() - lastMs) > 2000) {
-      autoSyncFromSheet(true, { forceFresh: true });
+    if (!lastMs || (Date.now() - lastMs) > 1500) {
+      autoSyncFromSheet(true, lastMs ? {} : { forceFresh: true });
     }
   });
 }

@@ -611,9 +611,7 @@ function renderProductsView() {
         <div class="relative w-full md:w-80">
           <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
           <input type="text" id="product-search-input" value="${escapeHtml(state.prodQuery || '')}" oninput="filterProductCatalog(this.value)" placeholder="Search product name or category..." class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
-          ${state.prodQuery ? `
-            <button type="button" onclick="filterProductCatalog('')" aria-label="Clear product catalog search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
-          ` : ''}
+          <button type="button" id="product-search-clear" onclick="filterProductCatalog('')" aria-label="Clear product catalog search" class="${state.prodQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
         <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
           ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(c => `
@@ -637,32 +635,53 @@ function renderProductsView() {
                 <th>Action</th>
               </tr>
             </thead>
-            <tbody>
-              ${visibleProducts.map((p, idx) => `
-                <tr data-prod-name="${escapeHtml(p.name.toLowerCase())}" data-prod-cat="${escapeHtml(p.category)}">
-                  <td class="text-slate-400 text-xs">${escapeHtml(p.slNo || idx + 1)}</td>
-                  <td class="font-bold text-slate-900">${escapeHtml(p.name)}</td>
-                  <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
-                  <td class="font-extrabold text-blue-600 text-sm">₹${p.rate}</td>
-                  <td class="text-slate-500 text-xs">${escapeHtml(p.unit || 'pkt')}</td>
-                  <td>
-                    <span class="font-semibold ${(Number(p.stock) || 0) < 15 ? 'text-amber-600' : 'text-slate-700'}">
-                      ${p.stock !== undefined ? p.stock : 50}
-                    </span>
-                  </td>
-                  <td>
-                    <button type="button" onclick="openEditPriceModal('${safeJsArg(p.id)}')" class="px-2.5 py-1 text-xs font-semibold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg transition">
-                      Edit Rate / Stock
-                    </button>
-                  </td>
-                </tr>
-              `).join('')}
+            <tbody id="products-table-body">
+              ${renderProductRowsHtml(visibleProducts)}
             </tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+}
+
+function getFilteredCatalogProducts() {
+  const prodCat = state.prodCategory || 'All';
+  const prodQuery = (state.prodQuery || '').toLowerCase().trim();
+  return state.products.filter(p => {
+    const matchCat = prodCat === 'All' || p.category === prodCat;
+    const matchQ = !prodQuery || p.name.toLowerCase().includes(prodQuery) || (p.category && p.category.toLowerCase().includes(prodQuery));
+    return matchCat && matchQ;
+  });
+}
+
+function renderProductRowsHtml(visibleProducts) {
+  if (!visibleProducts || visibleProducts.length === 0) {
+    return `
+      <tr>
+        <td colspan="7" class="text-center py-8 text-slate-400 text-xs">No matching products found.</td>
+      </tr>
+    `;
+  }
+  return visibleProducts.map((p, idx) => `
+    <tr data-prod-name="${escapeHtml(p.name.toLowerCase())}" data-prod-cat="${escapeHtml(p.category)}">
+      <td class="text-slate-400 text-xs">${escapeHtml(p.slNo || idx + 1)}</td>
+      <td class="font-bold text-slate-900">${escapeHtml(p.name)}</td>
+      <td><span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
+      <td class="font-extrabold text-blue-600 text-sm">₹${p.rate}</td>
+      <td class="text-slate-500 text-xs">${escapeHtml(p.unit || 'pkt')}</td>
+      <td>
+        <span class="font-semibold ${(Number(p.stock) || 0) < 15 ? 'text-amber-600' : 'text-slate-700'}">
+          ${p.stock !== undefined ? p.stock : 50}
+        </span>
+      </td>
+      <td>
+        <button type="button" onclick="openEditPriceModal('${safeJsArg(p.id)}')" class="px-2.5 py-1 text-xs font-semibold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg transition">
+          Edit Rate / Stock
+        </button>
+      </td>
+    </tr>
+  `).join('');
 }
 
 function applyProductCatalogDOMFilter() {
@@ -680,17 +699,40 @@ function applyProductCatalogDOMFilter() {
 
 function filterProductCatalog(query) {
   state.prodQuery = query || '';
-  renderCurrentTab();
   const input = document.getElementById('product-search-input');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+  if (input && input.value !== state.prodQuery) {
+    input.value = state.prodQuery;
+  }
+  const clearBtn = document.getElementById('product-search-clear');
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.prodQuery);
+  }
+  const tbody = document.getElementById('products-table-body');
+  if (tbody) {
+    tbody.innerHTML = renderProductRowsHtml(getFilteredCatalogProducts());
+    return;
+  }
+  renderCurrentTab();
+  const refocused = document.getElementById('product-search-input');
+  if (refocused) {
+    refocused.focus();
+    refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
   if (window.lucide) window.lucide.createIcons();
 }
 
 function filterProductCatPill(cat) {
   state.prodCategory = cat || 'All';
+  const pills = document.querySelectorAll('[data-prod-pill]');
+  const tbody = document.getElementById('products-table-body');
+  if (tbody && pills && pills.length > 0) {
+    pills.forEach(btn => {
+      const active = btn.getAttribute('data-prod-pill') === state.prodCategory;
+      btn.className = `px-3 py-1.5 rounded-lg font-medium ${active ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`;
+    });
+    tbody.innerHTML = renderProductRowsHtml(getFilteredCatalogProducts());
+    return;
+  }
   renderCurrentTab();
   if (window.lucide) window.lucide.createIcons();
 }

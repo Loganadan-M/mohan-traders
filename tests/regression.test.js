@@ -636,8 +636,10 @@ async function testAsync(id, description, fn) {
 
     await ctx.autoSyncFromSheet(true);
     assert.ok(calls[1].url.includes('action=GET_IF_CHANGED&since=42'));
+    await ctx.autoSyncFromSheet(true);
+    assert.ok(calls[2].url.includes('action=GET_IF_CHANGED&since=42'), 'Consecutive silent polls always use lightweight GET_IF_CHANGED');
     await ctx.autoSyncFromSheet(false);
-    assert.ok(calls[2].url.includes('action=GET_ALL&force=1'));
+    assert.ok(calls[3].url.includes('action=GET_ALL&force=1'));
 
     simulateOldBackend = true;
     calls.length = 0;
@@ -1548,7 +1550,7 @@ async function testAsync(id, description, fn) {
     ctx.addToCart('PRD-001');
     const posHtml = ctx.renderPOSView();
     assert.ok(posHtml.includes('id="pos-shop-search"'), 'POS renders shop quick-filter input');
-    assert.ok(posHtml.includes('id="pos-mobile-bar"'), 'POS renders sticky mobile checkout summary bar');
+    assert.ok(!posHtml.includes('id="pos-mobile-bar"'), 'Familiar POS layout avoids unplanned floating bottom bar overlay');
     assert.ok(posHtml.includes("updateCartQty('PRD-001', this.value)"), 'Cart renders inline numeric qty input');
     assert.ok(posHtml.includes('setFullPayment(100)'), 'Balance-aware Today Bill preset rendered when previous balance > 0');
 
@@ -1559,6 +1561,43 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(ctx.__stateRef.posShopQuery, 'annapoorna');
     const filteredHtml = ctx.renderPOSView();
     assert.ok(filteredHtml.includes('ANNAPOORNA BAKERY') && filteredHtml.includes('SHP-015'), 'Filter matches ANNAPOORNA while keeping active selected shop');
+  });
+
+  testSync('UI-05', 'Familiar Shops table & fast in-place DOM filtering without full-page rebuilds', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-015', slNo: 15, name: 'SIVA TEA', area: 'Tollgate', landmark: 'Bus Stand', phone: '9876543210', previousBalance: 250, shopKey: 'SIVA-TEA__TOLLGATE__BUS-STAND' },
+          { id: 'SHP-099', slNo: 99, name: 'ANNAPOORNA BAKERY', area: 'Samayapuram', landmark: '', phone: '', previousBalance: 0, shopKey: 'ANNAPOORNA-BAKERY__SAMAYAPURAM' }
+        ],
+        products: [{ id: 'PRD-001', slNo: 1, name: '200GM BOOST(B)', rate: 100, category: 'Health Drink', stock: 50 }],
+        dailyTaken: [{ productName: '200GM BOOST(B)', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [], salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+
+    const shopsHtml = ctx.renderShopsView();
+    assert.ok(!shopsHtml.includes('shops-table-wrapper'), 'Shops Directory preserves familiar compact .table-wrapper table layout');
+    assert.ok(shopsHtml.includes('id="shops-table-body"'), 'Shops table renders targeted tbody container for instant filtering');
+
+    // In-place Shop filter updates #shops-table-body directly without calling renderCurrentTab()
+    const tbodyEl = ctx._makeEl('shops-table-body');
+    const clearEl = ctx._makeEl('shops-search-clear');
+    const mainEl = ctx._elements.get('main-content');
+    mainEl.innerHTML = 'SENTINEL_UNTOUCHED';
+    ctx._elements.set('shops-table-body', tbodyEl);
+    ctx._elements.set('shops-search-clear', clearEl);
+
+    ctx.filterShopsDirectory('annapoorna');
+    assert.strictEqual(mainEl.innerHTML, 'SENTINEL_UNTOUCHED', 'In-place filterShopsDirectory does not rebuild main-content');
+    assert.ok(tbodyEl.innerHTML.includes('ANNAPOORNA BAKERY') && !tbodyEl.innerHTML.includes('SIVA TEA'));
+
+    // In-place POS shop filter updates #pos-shop-select directly without wiping #main-content
+    const posSel = ctx._makeEl('pos-shop-select');
+    ctx._elements.set('pos-shop-select', posSel);
+    ctx.filterPOSShops('tollgate');
+    assert.strictEqual(mainEl.innerHTML, 'SENTINEL_UNTOUCHED', 'In-place filterPOSShops does not rebuild main-content');
+    assert.ok(posSel.innerHTML.includes('SIVA TEA') && !posSel.innerHTML.includes('ANNAPOORNA BAKERY'));
   });
 
   testSync('UI-03', 'Free Rs.0 WhatsApp URL targeting: normalizes 10-digit Indian numbers to wa.me/91... without raw Shop ID', () => {

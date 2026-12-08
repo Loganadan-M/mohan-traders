@@ -673,7 +673,16 @@ function flushSyncQueue(options = {}) {
         saveToStorage();
         updateNavCounts();
         updateSyncStatusBadge();
-        if (lastSuccessRes && !lastFlushNeedsFullPull && !isInputFocusedInMain()) {
+        const hasRemoteStateArrays = Boolean(
+          lastSuccessRes && (
+            Array.isArray(lastSuccessRes.products) ||
+            Array.isArray(lastSuccessRes.shops) ||
+            Array.isArray(lastSuccessRes.dailyTaken) ||
+            Array.isArray(lastSuccessRes.salesLog) ||
+            Array.isArray(lastSuccessRes.payments)
+          )
+        );
+        if (lastSuccessRes && !lastFlushNeedsFullPull && !isInputFocusedInMain() && (hasRemoteStateArrays || state.currentTab === 'settings')) {
           renderCurrentTab();
           if (window.lucide) window.lucide.createIcons();
         }
@@ -868,7 +877,7 @@ async function autoSyncFromSheet(silent = false, options = {}) {
           state.products && state.products.length > 0 &&
           state.shops && state.shops.length > 0;
         if (hasDeltaBase) backgroundPollCounter++;
-        canDeltaCheck = hasDeltaBase && (backgroundPollCounter % 2 !== 0);
+        canDeltaCheck = hasDeltaBase;
 
         const sep = activeUrl.includes('?') ? '&' : '?';
         let fetchUrl = canDeltaCheck

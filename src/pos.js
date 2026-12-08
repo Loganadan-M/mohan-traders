@@ -66,13 +66,7 @@ function renderPOSView() {
   const buyableAll = getBuyableDailyProducts();
   const filteredBuyable = getFilteredPOSProducts();
 
-  const cartSubtotal = roundMoney(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0));
   const shopPrevBalance = currentShop ? roundMoney(currentShop.previousBalance) : 0;
-  const netTotalPayable = roundMoney(cartSubtotal + shopPrevBalance);
-  const activeMode = ['Cash', 'UPI', 'Credit'].includes(state.posPaymentMode) ? state.posPaymentMode : 'Cash';
-  const defaultPaid = activeMode === 'Credit' ? 0 : (cartSubtotal > 0 ? cartSubtotal : '');
-  const numericDefaultPaid = defaultPaid === '' ? 0 : Number(defaultPaid);
-  const initialRem = roundMoney(Math.max(0, netTotalPayable - numericDefaultPaid));
 
   return `
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -96,33 +90,15 @@ function renderPOSView() {
 
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
-              <label for="pos-shop-search" class="text-xs font-semibold text-slate-500">Quick Search or Choose from ${filteredShops.length} Shops</label>
-              ${currentShop ? `
-                <button type="button" onclick="onSelectPOSShop('')" class="text-[11px] font-semibold text-slate-500 hover:text-rose-600 underline">Clear Shop</button>
-              ` : ''}
+              <label for="pos-shop-search" id="pos-shop-count-label" class="text-xs font-semibold text-slate-500">Quick Search or Choose from ${filteredShops.length} Shops</label>
             </div>
             <div class="relative">
               <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none" aria-hidden="true"></i>
-              <input type="text" id="pos-shop-search" value="${escapeHtml(state.posShopQuery || '')}" oninput="filterPOSShops(this.value)" placeholder="Type shop name, landmark or phone..." aria-label="Filter customer shops" class="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
-              ${state.posShopQuery ? `
-                <button type="button" onclick="filterPOSShops('')" aria-label="Clear shop search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
-              ` : ''}
+              <input type="text" id="pos-shop-search" value="${escapeHtml(state.posShopQuery || '')}" oninput="filterPOSShops(this.value)" placeholder="Filter shop name, landmark or phone..." aria-label="Filter customer shops" class="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <button type="button" id="pos-shop-search-clear" onclick="filterPOSShops('')" aria-label="Clear shop search" class="${state.posShopQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
             </div>
             <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" aria-label="Select Customer Shop" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
-              <option value="">-- Choose a Shop --</option>
-              ${(currentShop && !filteredShops.some(s => s.id === currentShop.id)) ? `
-                <option value="${escapeHtml(currentShop.id)}" selected>
-                  ${escapeHtml(currentShopMeta.optionLabel)}${Number(currentShop.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(currentShop.previousBalance) : ''}
-                </option>
-              ` : ''}
-              ${filteredShops.map(s => {
-                const sMeta = formatShopDisplayMeta(s, dupShopNames);
-                return `
-                  <option value="${escapeHtml(s.id)}" ${s.id === state.currentShopId ? 'selected' : ''}>
-                    ${escapeHtml(sMeta.optionLabel)}${Number(s.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(s.previousBalance) : ''}
-                  </option>
-                `;
-              }).join('')}
+              ${renderPOSShopSelectOptionsHtml(filteredShops, currentShop, dupShopNames, currentShopMeta)}
             </select>
           </div>
 
@@ -134,8 +110,8 @@ function renderPOSView() {
                   <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-white/90 border border-slate-200 text-slate-700">${escapeHtml(currentShopMeta.area)}</span>
                   ${currentShopMeta.subLabel ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100/80 text-blue-800">${escapeHtml(currentShopMeta.subLabel)}</span>` : ''}
                 </div>
-                <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                  ${currentShop.phone ? `
+                ${currentShop.phone ? `
+                  <div class="flex flex-wrap items-center gap-2 text-[11px]">
                     <a href="tel:${escapeHtml(currentShop.phone)}" class="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium">
                       <i data-lucide="phone" class="w-3 h-3" aria-hidden="true"></i>
                       <span>${escapeHtml(currentShop.phone)}</span>
@@ -146,8 +122,8 @@ function renderPOSView() {
                         <span>Remind Due</span>
                       </a>
                     ` : ''}
-                  ` : `<span class="text-slate-500">No phone saved</span>`}
-                </div>
+                  </div>
+                ` : ''}
                 ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-800">Pending Due will be added to today's bill</span>` : ''}
               </div>
               <div class="text-left sm:text-right shrink-0">
@@ -173,9 +149,7 @@ function renderPOSView() {
             <div class="flex items-center gap-2 w-full sm:w-auto">
               <div class="relative flex-1 sm:flex-initial">
                 <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg pl-3 pr-8 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
-                ${state.posSearchQuery ? `
-                  <button type="button" onclick="filterPOSProducts('')" aria-label="Clear product search" class="absolute right-1 top-1 px-1.5 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
-                ` : ''}
+                <button type="button" id="pos-product-search-clear" onclick="filterPOSProducts('')" aria-label="Clear product search" class="${state.posSearchQuery ? '' : 'hidden '}absolute right-1 top-1 px-1.5 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
               </div>
               <button type="button" onclick="switchTab('daily-goods')" class="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs whitespace-nowrap">
                 Manage
@@ -197,10 +171,27 @@ function renderPOSView() {
 
       <!-- Right Column: Cart & Billing Screen -->
       <div class="lg:col-span-5 space-y-5" id="pos-checkout-card">
+        ${renderPOSCheckoutInnerHtml(currentShop)}
+      </div>
+    </div>
+  `;
+}
+
+function renderPOSCheckoutInnerHtml(currentShop) {
+  const cartSubtotal = roundMoney(state.cart.reduce((acc, item) => acc + (item.qty * item.rate), 0));
+  const shopPrevBalance = currentShop ? roundMoney(currentShop.previousBalance) : 0;
+  const netTotalPayable = roundMoney(cartSubtotal + shopPrevBalance);
+  const activeMode = ['Cash', 'UPI', 'Credit'].includes(state.posPaymentMode) ? state.posPaymentMode : 'Cash';
+  const defaultPaid = activeMode === 'Credit' ? 0 : (cartSubtotal > 0 ? cartSubtotal : '');
+  const numericDefaultPaid = defaultPaid === '' ? 0 : Number(defaultPaid);
+  const initialRem = roundMoney(Math.max(0, netTotalPayable - numericDefaultPaid));
+  const icons = typeof UI_ICONS !== 'undefined' ? UI_ICONS : { printer: '', message: '' };
+
+  return `
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4 sticky top-4">
           <div class="flex items-center justify-between border-b border-slate-100 pb-3">
             <h2 class="font-bold text-slate-900 flex items-center gap-2">
-              <i data-lucide="shopping-cart" class="w-5 h-5 text-blue-600"></i>
+              <svg class="w-5 h-5 text-blue-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/></svg>
               <span>Current Order Bill</span>
             </h2>
             ${state.cart.length > 0 ? `
@@ -212,7 +203,6 @@ function renderPOSView() {
           <div class="space-y-2 min-h-[160px] max-h-[260px] overflow-y-auto pr-1">
             ${state.cart.length === 0 ? `
               <div class="text-center py-10 text-slate-400">
-                <i data-lucide="shopping-bag" class="w-8 h-8 mx-auto mb-2 opacity-40"></i>
                 <p class="text-xs">No items added yet. Tap any Daily Good to add.</p>
               </div>
             ` : state.cart.map(item => `
@@ -288,50 +278,84 @@ function renderPOSView() {
           <!-- Action Buttons -->
           <div class="space-y-2 pt-1">
             <button type="button" onclick="completeSale('print')" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2 active:scale-98">
-              <i data-lucide="printer" class="w-5 h-5"></i>
+              ${icons.printer}
               <span>Save &amp; Print Bill</span>
             </button>
             <button type="button" onclick="completeSale('whatsapp')" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm">
-              <i data-lucide="message-circle" class="w-5 h-5"></i>
+              ${icons.message}
               <span>Save &amp; Share PDF via WhatsApp</span>
             </button>
           </div>
         </div>
-      </div>
-    </div>
-
-    ${(state.cart.length > 0 || currentShop) ? `
-      <div id="pos-mobile-bar" class="lg:hidden fixed inset-x-0 bottom-[62px] z-30 px-3 pointer-events-none no-print">
-        <div class="max-w-md mx-auto bg-slate-900 text-white rounded-2xl px-4 py-2.5 shadow-xl flex items-center justify-between gap-3 pointer-events-auto border border-slate-700">
-          <div class="text-xs leading-tight">
-            <span class="font-bold block">${state.cart.length} item(s) • Total ₹${formatCurrency(netTotalPayable)}</span>
-            <span class="text-[11px] text-slate-300 truncate block max-w-[190px]">${currentShop ? escapeHtml(currentShop.name) : 'Select a shop to bill'}</span>
-          </div>
-          <button type="button" onclick="scrollToPOSCheckout()" class="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-bold rounded-xl text-xs whitespace-nowrap shadow">
-            Review &amp; Bill &darr;
-          </button>
-        </div>
-      </div>
-    ` : ''}
   `;
+}
+
+function refreshPOSCartAndGridDOM() {
+  const grid = document.getElementById('pos-product-grid');
+  const checkoutCard = document.getElementById('pos-checkout-card');
+  if (grid && checkoutCard) {
+    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
+    const currentShop = state.shops.find(s => s.id === state.currentShopId);
+    checkoutCard.innerHTML = renderPOSCheckoutInnerHtml(currentShop);
+    return;
+  }
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function getFilteredPOSShopsList() {
+  const routeFilteredShops = state.activeRoute === 'All'
+    ? state.shops
+    : state.shops.filter(s => s.area === state.activeRoute);
+  const shopFilterQuery = (state.posShopQuery || '').toLowerCase().trim();
+  return routeFilteredShops.filter(s => {
+    if (!shopFilterQuery) return true;
+    return String(s.name || '').toLowerCase().includes(shopFilterQuery) ||
+      String(s.landmark || '').toLowerCase().includes(shopFilterQuery) ||
+      String(s.area || '').toLowerCase().includes(shopFilterQuery) ||
+      String(s.phone || '').toLowerCase().includes(shopFilterQuery);
+  });
+}
+
+function renderPOSShopSelectOptionsHtml(filteredShops, currentShop, dupShopNames, currentShopMeta) {
+  const extraSelected = (currentShop && !filteredShops.some(s => s.id === currentShop.id))
+    ? `<option value="${escapeHtml(currentShop.id)}" selected>${escapeHtml(currentShopMeta.optionLabel)}${Number(currentShop.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(currentShop.previousBalance) : ''}</option>`
+    : '';
+  const opts = filteredShops.map(s => {
+    const sMeta = formatShopDisplayMeta(s, dupShopNames);
+    return `<option value="${escapeHtml(s.id)}" ${s.id === state.currentShopId ? 'selected' : ''}>${escapeHtml(sMeta.optionLabel)}${Number(s.previousBalance) > 0 ? ' • Due: ₹' + roundMoney(s.previousBalance) : ''}</option>`;
+  }).join('');
+  return `<option value="">-- Choose a Shop --</option>${extraSelected}${opts}`;
 }
 
 function filterPOSShops(val) {
   state.posShopQuery = val || '';
-  renderCurrentTab();
+  const selEl = document.getElementById('pos-shop-select');
+  const countLabel = document.getElementById('pos-shop-count-label');
+  const clearBtn = document.getElementById('pos-shop-search-clear');
   const input = document.getElementById('pos-shop-search');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+  if (input && input.value !== state.posShopQuery) {
+    input.value = state.posShopQuery;
+  }
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.posShopQuery);
+  }
+  if (selEl) {
+    const filtered = getFilteredPOSShopsList();
+    const dupShopNames = getShopDuplicateNameSet(state.shops);
+    const currentShop = state.shops.find(s => s.id === state.currentShopId);
+    const currentShopMeta = currentShop ? formatShopDisplayMeta(currentShop, dupShopNames) : null;
+    selEl.innerHTML = renderPOSShopSelectOptionsHtml(filtered, currentShop, dupShopNames, currentShopMeta);
+    if (countLabel) countLabel.textContent = `Quick Search or Choose from ${filtered.length} Shops`;
+    return;
+  }
+  renderCurrentTab();
+  const refocused = document.getElementById('pos-shop-search');
+  if (refocused) {
+    refocused.focus();
+    refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
   if (window.lucide) window.lucide.createIcons();
-}
-
-function scrollToPOSCheckout() {
-  const el = document.getElementById('pos-checkout-card');
-  if (el && typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
 }
 
 function renderPOSProductCards(productsList, totalBuyableCount) {
@@ -454,8 +478,7 @@ function addToCart(productId) {
     });
   }
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshPOSCartAndGridDOM();
 }
 
 function updateCartQty(productId, qty) {
@@ -476,15 +499,13 @@ function updateCartQty(productId, qty) {
     item.qty = cleanQty;
   }
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshPOSCartAndGridDOM();
 }
 
 function clearCart() {
   state.cart = [];
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshPOSCartAndGridDOM();
 }
 
 function setFullPayment(amount) {
@@ -541,17 +562,27 @@ function filterPOSCategory(cat) {
 
   const grid = document.getElementById('pos-product-grid');
   if (grid) {
-    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
-    if (window.lucide) window.lucide.createIcons();
+    const cards = getFilteredPOSProducts();
+    grid.innerHTML = renderPOSProductCards(cards);
+    if (cards.length === 0 && window.lucide) window.lucide.createIcons();
   }
 }
 
 function filterPOSProducts(searchStr) {
   state.posSearchQuery = searchStr || '';
+  const input = document.getElementById('pos-product-search');
+  if (input && input.value !== state.posSearchQuery) {
+    input.value = state.posSearchQuery;
+  }
+  const clearBtn = document.getElementById('pos-product-search-clear');
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.posSearchQuery);
+  }
   const grid = document.getElementById('pos-product-grid');
   if (grid) {
-    grid.innerHTML = renderPOSProductCards(getFilteredPOSProducts());
-    if (window.lucide) window.lucide.createIcons();
+    const cards = getFilteredPOSProducts();
+    grid.innerHTML = renderPOSProductCards(cards);
+    if (cards.length === 0 && window.lucide) window.lucide.createIcons();
   }
 }
 

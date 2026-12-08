@@ -674,10 +674,10 @@ function renderOverviewView() {
                       <td>
                         <div class="flex items-center gap-1.5">
                           <button type="button" onclick="viewReceipt('${safeJsArg(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
-                            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
+                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.printer : '<i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>')}
                           </button>
                           <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
-                            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
+                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : '<i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>')}
                           </button>
                         </div>
                       </td>
@@ -790,19 +790,19 @@ function renderSalesLogView() {
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Log Entries</div>
-          <div class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
+          <div id="sales-log-stat-count" class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Qty Purchased</div>
-          <div class="text-xl font-bold text-blue-600 mt-1">${totalQty} Units</div>
+          <div id="sales-log-stat-qty" class="text-xl font-bold text-blue-600 mt-1">${totalQty} Units</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Total / Paid</div>
-          <div class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
+          <div id="sales-log-stat-amt" class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Total Balance</div>
-          <div class="text-xl font-bold text-amber-600 mt-1">₹${formatCurrency(totalBalance)}</div>
+          <div id="sales-log-stat-bal" class="text-xl font-bold text-amber-600 mt-1">₹${formatCurrency(totalBalance)}</div>
         </div>
       </div>
 
@@ -817,65 +817,86 @@ function renderSalesLogView() {
         <div class="relative w-full md:w-80">
           <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
           <input type="text" id="sales-log-search" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, landmark, bill #, item..." aria-label="Search sales log" class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
-          ${state.salesLogQuery ? `
-            <button type="button" onclick="filterSalesLog('')" aria-label="Clear sales log search" class="absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
-          ` : ''}
+          <button type="button" id="sales-log-search-clear" onclick="filterSalesLog('')" aria-label="Clear sales log search" class="${state.salesLogQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
       </div>
 
-      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-        ${filteredRows.length === 0 ? `
-          <div class="text-center py-10 px-4 text-slate-500 text-xs">
-            <p class="font-semibold text-slate-700 text-sm">No matching Sales Log entries yet.</p>
-            <p class="mt-1">Complete a delivery bill in Route POS to record detailed product sales.</p>
-          </div>
-        ` : `
-          <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
-            <table id="sales-log-table">
-              <caption class="visually-hidden">Detailed 11-column Sales Log</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Date</th>
-                  <th scope="col">ID</th>
-                  <th scope="col">Shop</th>
-                  <th scope="col">Area</th>
-                  <th scope="col">Product Name</th>
-                  <th scope="col">Quantity Purchased</th>
-                  <th scope="col">Remaining in Stock</th>
-                  <th scope="col">Total (₹)</th>
-                  <th scope="col">Amount Paid (₹)</th>
-                  <th scope="col">Balance (₹)</th>
-                  <th scope="col">Cash Type</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${filteredRows.map(r => {
-                  const rShop = resolveMatchingShop(r.shopName, r.area, r.shopKey);
-                  const rLandmark = (rShop && rShop.landmark) || '';
-                  return `
-                  <tr>
-                    <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
-                    <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
-                    <th scope="row" class="font-bold text-slate-900">
-                      <div>${escapeHtml(r.shopName)}</div>
-                      ${rLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(rLandmark)}</div>` : ''}
-                    </th>
-                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
-                    <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
-                    <td class="font-bold text-blue-600">${r.qty}</td>
-                    <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
-                    <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
-                    <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
-                    <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
-                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
-                  </tr>
-                  `;
-                }).join('')}
-              </tbody>
-            </table>
-          </div>
-        `}
+      <div id="sales-log-table-wrap" class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        ${renderSalesLogTableHtml(filteredRows)}
       </div>
+    </div>
+  `;
+}
+
+function getFilteredSalesLogRows() {
+  const allRows = getConsolidatedSalesLogRows();
+  const route = state.salesLogRoute || 'All';
+  const query = (state.salesLogQuery || '').toLowerCase().trim();
+  return allRows.filter(r => {
+    const matchRoute = route === 'All' || r.area === route;
+    const matchQuery = !query ||
+      String(r.shopName || '').toLowerCase().includes(query) ||
+      String(r.shopKey || '').toLowerCase().includes(query) ||
+      String(r.id || '').toLowerCase().includes(query) ||
+      String(r.productName || '').toLowerCase().includes(query) ||
+      String(r.cashType || '').toLowerCase().includes(query);
+    return matchRoute && matchQuery;
+  });
+}
+
+function renderSalesLogTableHtml(filteredRows) {
+  if (!filteredRows || filteredRows.length === 0) {
+    return `
+      <div class="text-center py-10 px-4 text-slate-500 text-xs">
+        <p class="font-semibold text-slate-700 text-sm">No matching Sales Log entries yet.</p>
+        <p class="mt-1">Complete a delivery bill in Route POS to record detailed product sales.</p>
+      </div>
+    `;
+  }
+  return `
+    <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
+      <table id="sales-log-table">
+        <caption class="visually-hidden">Detailed 11-column Sales Log</caption>
+        <thead>
+          <tr>
+            <th scope="col">Date</th>
+            <th scope="col">ID</th>
+            <th scope="col">Shop</th>
+            <th scope="col">Area</th>
+            <th scope="col">Product Name</th>
+            <th scope="col">Quantity Purchased</th>
+            <th scope="col">Remaining in Stock</th>
+            <th scope="col">Total (₹)</th>
+            <th scope="col">Amount Paid (₹)</th>
+            <th scope="col">Balance (₹)</th>
+            <th scope="col">Cash Type</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filteredRows.map(r => {
+            const rShop = resolveMatchingShop(r.shopName, r.area, r.shopKey);
+            const rLandmark = (rShop && rShop.landmark) || '';
+            return `
+            <tr>
+              <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(r.date)}</td>
+              <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
+              <th scope="row" class="font-bold text-slate-900">
+                <div>${escapeHtml(r.shopName)}</div>
+                ${rLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(rLandmark)}</div>` : ''}
+              </th>
+              <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
+              <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
+              <td class="font-bold text-blue-600">${r.qty}</td>
+              <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
+              <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
+              <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
+              <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
+              <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
+            </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
     </div>
   `;
 }
@@ -888,11 +909,37 @@ function setSalesLogRoute(route) {
 
 function filterSalesLog(val) {
   state.salesLogQuery = val || '';
+  const input = document.getElementById('sales-log-search');
+  if (input && input.value !== state.salesLogQuery) {
+    input.value = state.salesLogQuery;
+  }
+  const clearBtn = document.getElementById('sales-log-search-clear');
+  if (clearBtn && clearBtn.classList) {
+    clearBtn.classList.toggle('hidden', !state.salesLogQuery);
+  }
+  const wrap = document.getElementById('sales-log-table-wrap');
+  if (wrap) {
+    const filteredRows = getFilteredSalesLogRows();
+    const totalQty = filteredRows.reduce((a, r) => a + (Number(r.qty) || 0), 0);
+    const totalAmount = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.total) || 0), 0));
+    const totalPaid = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.amountPaid) || 0), 0));
+    const totalBalance = roundMoney(filteredRows.reduce((a, r) => a + (Number(r.balance) || 0), 0));
+    const cEl = document.getElementById('sales-log-stat-count');
+    const qEl = document.getElementById('sales-log-stat-qty');
+    const aEl = document.getElementById('sales-log-stat-amt');
+    const bEl = document.getElementById('sales-log-stat-bal');
+    if (cEl) cEl.textContent = String(filteredRows.length);
+    if (qEl) qEl.textContent = `${totalQty} Units`;
+    if (aEl) aEl.textContent = `₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}`;
+    if (bEl) bEl.textContent = `₹${formatCurrency(totalBalance)}`;
+    wrap.innerHTML = renderSalesLogTableHtml(filteredRows);
+    return;
+  }
   renderCurrentTab();
-  const input = document.querySelector('#main-content input[aria-label="Search sales log"]');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+  const refocused = document.querySelector('#main-content input[aria-label="Search sales log"]');
+  if (refocused) {
+    refocused.focus();
+    refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
   if (window.lucide) window.lucide.createIcons();
 }
