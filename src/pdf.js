@@ -1,7 +1,8 @@
 /**
- * MOHANA TRADERS — PRINT-MATCHED VECTOR PDF INVOICE & WHATSAPP SHARE ENGINE
+ * MOHANA TRADERS — PRINT-MATCHED VECTOR + CANVAS PDF INVOICE & WHATSAPP SHARE ENGINE
  * Single source of truth (`buildReceiptViewModel`) shared between Screen/Print receipt
- * and pure-JS offline %PDF-1.4 thermal invoice generation + Web Share Level 2 PDF sharing.
+ * and offline %PDF-1.4 generation (HD Canvas visual replica + searchable vector layer)
+ * plus WhatsApp sharing without unwanted local file downloads.
  */
 
 let lastGeneratedPdfRecord = null;
@@ -68,8 +69,8 @@ function buildReceiptViewModel(sale) {
 
 function toPdfAscii(str) {
   return String(str || '')
-    .replace(/₹/g, 'Rs.')
-    .replace(/[•·]/g, '-')
+    .replace(/₹/g, '')
+    .replace(/[•·]/g, ' ')
     .replace(/[—–]/g, '-')
     .replace(/[“”]/g, '"')
     .replace(/[‘’]/g, "'")
@@ -116,8 +117,8 @@ function wrapPdfText(text, maxChars) {
   return lines;
 }
 
-function formatPdfMoney(val) {
-  return `Rs.${formatCurrency(roundMoney(val))}`;
+function formatPdfMoneyAmount(val) {
+  return formatCurrency(roundMoney(val));
 }
 
 function formatPdfQty(val) {
@@ -125,25 +126,415 @@ function formatPdfQty(val) {
   return Number.isInteger(num) ? String(num) : String(roundMoney(num));
 }
 
+function base64ToUint8Array(b64) {
+  const clean = String(b64 || '').replace(/[^A-Za-z0-9+/=]/g, '');
+  if (!clean) return new Uint8Array(0);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const lookup = new Uint8Array(128);
+  for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
+  let pad = 0;
+  if (clean.endsWith('==')) pad = 2;
+  else if (clean.endsWith('=')) pad = 1;
+  const outLen = Math.max(0, (clean.length * 3) / 4 - pad);
+  const bytes = new Uint8Array(outLen);
+  let p = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = lookup[clean.charCodeAt(i)];
+    const b = lookup[clean.charCodeAt(i + 1)];
+    const c = clean[i + 2] === '=' ? 0 : lookup[clean.charCodeAt(i + 2)];
+    const d = clean[i + 3] === '=' ? 0 : lookup[clean.charCodeAt(i + 3)];
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    if (p < outLen) bytes[p++] = (triple >> 16) & 0xff;
+    if (p < outLen) bytes[p++] = (triple >> 8) & 0xff;
+    if (p < outLen) bytes[p++] = triple & 0xff;
+  }
+  return bytes;
+}
+
+function encodeAsciiBytes(str) {
+  const out = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+  return out;
+}
+
+function joinByteChunks(chunks) {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    merged.set(chunks[i], offset);
+    offset += chunks[i].length;
+  }
+  return merged;
+}
+
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.arcTo(x + w, y, x + w, y + radius, radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.arcTo(x + w, y + h, x + w - radius, y + h, radius);
+  ctx.lineTo(x + radius, y + h);
+  ctx.arcTo(x, y + h, x, y + h - radius, radius);
+  ctx.lineTo(x, y + radius);
+  ctx.arcTo(x, y, x + radius, y, radius);
+  ctx.closePath();
+}
+
+function wrapCanvasText(ctx, text, maxWidth) {
+  const clean = String(text || '').trim().replace(/\s+/g, ' ');
+  if (!clean) return [''];
+  if (ctx.measureText(clean).width <= maxWidth) return [clean];
+  const words = clean.split(' ');
+  const lines = [];
+  let line = '';
+  for (let i = 0; i < words.length; i++) {
+    let w = words[i];
+    if (ctx.measureText(w).width > maxWidth) {
+      if (line) {
+        lines.push(line);
+        line = '';
+      }
+      let chunk = '';
+      for (let ch = 0; ch < w.length; ch++) {
+        const next = chunk + w[ch];
+        if (ctx.measureText(next).width <= maxWidth || !chunk) chunk = next;
+        else {
+          lines.push(chunk);
+          chunk = w[ch];
+        }
+      }
+      line = chunk;
+      continue;
+    }
+    const candidate = line ? `${line} ${w}` : w;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      line = candidate;
+    } else {
+      lines.push(line);
+      line = w;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
 /**
- * Generate a print-matched thermal 80mm vector PDF (%PDF-1.4) offline with exact WinAnsi monospace layout.
+ * Renders the exact print-sheet visual layout (#printable-receipt) onto an offscreen Hi-DPI Canvas
+ * using native browser ₹ (Rupee) & • glyph rendering.
+ */
+function renderReceiptCanvas(vm) {
+  if (!vm || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return null;
+  }
+  const canvas = document.createElement('canvas');
+  if (!canvas || typeof canvas.getContext !== 'function') return null;
+  const probeCtx = canvas.getContext('2d');
+  if (!probeCtx) return null;
+
+  const scale = 2.5;
+  const logicalWidth = 440;
+  const cardPad = 14;
+  const cardX = cardPad;
+  const cardY = cardPad;
+  const cardW = logicalWidth - cardPad * 2;
+  const innerPad = 18;
+  const leftX = cardX + innerPad;
+  const rightX = cardX + cardW - innerPad;
+  const contentW = rightX - leftX;
+  const fontStack = '"Courier New", Courier, "Segoe UI", "Noto Sans", monospace';
+
+  const colItemMaxW = 178;
+  const colQtyCenterX = leftX + 210;
+  const colRateRightX = leftX + 286;
+  const colTotalRightX = rightX;
+
+  const paintReceipt = (ctx, draw) => {
+    let y = cardY + 28;
+
+    const dashRule = (padAfter = 14) => {
+      if (draw) {
+        ctx.save();
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(leftX, y);
+        ctx.lineTo(rightX, y);
+        ctx.stroke();
+        ctx.restore();
+      }
+      y += padAfter;
+    };
+
+    const solidRule = (color = '#cbd5e1', width = 1, padAfter = 12) => {
+      if (draw) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(leftX, y);
+        ctx.lineTo(rightX, y);
+        ctx.stroke();
+        ctx.restore();
+      }
+      y += padAfter;
+    };
+
+    const drawCentered = (text, px, weight, color, gap) => {
+      ctx.font = `${weight} ${px}px ${fontStack}`;
+      if (draw) {
+        ctx.fillStyle = color;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(String(text || ''), logicalWidth / 2, y);
+      }
+      y += gap;
+    };
+
+    // Business Header matching #printable-receipt
+    drawCentered(vm.businessName, 17, '800', '#0f172a', 17);
+    drawCentered(vm.businessSubtitle, 10.5, '500', '#475569', 14);
+    drawCentered(vm.businessAddressPhone, 10.5, '500', '#64748b', 12);
+    dashRule(15);
+
+    // Split Customer & Bill Info
+    ctx.font = `700 11.5px ${fontStack}`;
+    const leftShopLines = wrapCanvasText(ctx, `To: ${vm.shopName}`, 206);
+    const locSuffix = vm.landmark || vm.branchTag || '';
+    ctx.font = `500 11px ${fontStack}`;
+    const routeLines = wrapCanvasText(ctx, `Route: ${vm.area}${locSuffix ? ` • ${locSuffix}` : ''}`, 206);
+    const leftMeta = leftShopLines.map(t => ({ text: t, bold: true, color: '#0f172a' }))
+      .concat(routeLines.map(t => ({ text: t, bold: false, color: '#64748b' })));
+    const rightMeta = [
+      { text: `Bill #: ${vm.billId}`, bold: false, color: '#1e293b' },
+      { text: vm.dateLabel, bold: false, color: '#64748b' }
+    ];
+    const metaRows = Math.max(leftMeta.length, rightMeta.length);
+    for (let i = 0; i < metaRows; i++) {
+      const l = leftMeta[i];
+      const r = rightMeta[i];
+      if (l && draw) {
+        ctx.font = `${l.bold ? '700' : '500'} 11.5px ${fontStack}`;
+        ctx.fillStyle = l.color;
+        ctx.textAlign = 'left';
+        ctx.fillText(l.text, leftX, y);
+      }
+      if (r && draw) {
+        ctx.font = `500 11.5px ${fontStack}`;
+        ctx.fillStyle = r.color;
+        ctx.textAlign = 'right';
+        ctx.fillText(r.text, rightX, y);
+      }
+      y += 15;
+    }
+    y += 1;
+    dashRule(15);
+
+    // Table Header
+    ctx.font = `700 11.5px ${fontStack}`;
+    if (draw) {
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'left';
+      ctx.fillText('Item', leftX, y);
+      ctx.textAlign = 'center';
+      ctx.fillText('Qty', colQtyCenterX, y);
+      ctx.textAlign = 'right';
+      ctx.fillText('Rate', colRateRightX, y);
+      ctx.fillText('Total', colTotalRightX, y);
+    }
+    y += 6;
+    solidRule('#cbd5e1', 1, 14);
+
+    // Item Rows
+    if (vm.items.length === 0) {
+      drawCentered('(Balance Adjustment / Payment Bill)', 11, '500', '#64748b', 16);
+    } else {
+      vm.items.forEach(it => {
+        ctx.font = `500 11.5px ${fontStack}`;
+        const nameLines = wrapCanvasText(ctx, it.name, colItemMaxW);
+        if (draw) {
+          ctx.fillStyle = '#1e293b';
+          ctx.textAlign = 'left';
+          ctx.fillText(nameLines[0], leftX, y);
+
+          ctx.font = `700 11.5px ${fontStack}`;
+          ctx.fillStyle = '#0f172a';
+          ctx.textAlign = 'center';
+          ctx.fillText(formatPdfQty(it.qty), colQtyCenterX, y);
+
+          ctx.font = `500 11.5px ${fontStack}`;
+          ctx.fillStyle = '#334155';
+          ctx.textAlign = 'right';
+          ctx.fillText(`₹${it.displayRate}`, colRateRightX, y);
+
+          ctx.font = `700 11.5px ${fontStack}`;
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(`₹${formatCurrency(it.lineTotal)}`, colTotalRightX, y);
+        }
+        y += 15;
+        for (let li = 1; li < nameLines.length; li++) {
+          if (draw) {
+            ctx.font = `500 11px ${fontStack}`;
+            ctx.fillStyle = '#475569';
+            ctx.textAlign = 'left';
+            ctx.fillText(nameLines[li], leftX, y);
+          }
+          y += 13;
+        }
+        y -= 8;
+        solidRule('#f1f5f9', 1, 13);
+      });
+    }
+
+    y -= 2;
+    dashRule(15);
+
+    const drawSummaryPair = (label, valText, size, weight, color, gap = 16) => {
+      if (draw) {
+        ctx.font = `${weight} ${size}px ${fontStack}`;
+        ctx.fillStyle = color;
+        ctx.textAlign = 'left';
+        ctx.fillText(label, leftX, y);
+        ctx.textAlign = 'right';
+        ctx.fillText(valText, rightX, y);
+      }
+      y += gap;
+    };
+
+    if (vm.hasSeparateSubtotal) {
+      drawSummaryPair('Items Total:', `₹${formatCurrency(vm.subtotal)}`, 11.5, '700', '#1e293b', 16);
+      if (vm.previousBalance > 0) {
+        drawSummaryPair('Previous Balance:', `₹${formatCurrency(vm.previousBalance)}`, 11.5, '600', '#b45309', 16);
+      }
+    }
+    y -= 6;
+    solidRule('#e2e8f0', 1, 16);
+
+    drawSummaryPair('Net Payable:', `₹${formatCurrency(vm.totalAmount)}`, 14, '800', '#0f172a', 17);
+    drawSummaryPair(`Amount Paid (${vm.paymentMode}):`, `₹${formatCurrency(vm.amountPaid)}`, 12, '700', '#047857', 16);
+    if (vm.changeReturned > 0) {
+      drawSummaryPair('Change Returned:', `₹${formatCurrency(vm.changeReturned)}`, 11.5, '600', '#475569', 16);
+    }
+
+    y -= 4;
+    dashRule(16);
+    drawSummaryPair('Balance Remaining:', `₹${formatCurrency(vm.remainingBalance)}`, 12.5, '700', '#0f172a', 17);
+    y -= 2;
+    dashRule(15);
+
+    drawCentered(vm.footerLines[0], 10.5, '500', '#64748b', 13);
+    drawCentered(vm.footerLines[1], 10.5, '500', '#64748b', 16);
+
+    return Math.ceil(y + cardPad);
+  };
+
+  const logicalHeight = paintReceipt(probeCtx, false);
+  canvas.width = Math.round(logicalWidth * scale);
+  canvas.height = Math.round(logicalHeight * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+
+  // Outer crisp white sheet + dashed #cbd5e1 receipt-paper card border
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, logicalWidth, logicalHeight);
+  ctx.save();
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.25;
+  ctx.setLineDash([5, 3]);
+  drawRoundedRectPath(ctx, cardX, cardY, cardW, logicalHeight - cardPad * 2, 10);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  paintReceipt(ctx, true);
+
+  return {
+    canvas,
+    logicalWidth,
+    logicalHeight,
+    pixelWidth: canvas.width,
+    pixelHeight: canvas.height,
+    getJpegBytes() {
+      if (typeof canvas.toDataURL !== 'function') return null;
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      if (!dataUrl || !dataUrl.startsWith('data:image/jpeg;base64,')) return null;
+      const b64 = dataUrl.slice('data:image/jpeg;base64,'.length);
+      const bytes = base64ToUint8Array(b64);
+      return bytes.length > 0 ? bytes : null;
+    },
+    getPngBlob() {
+      if (typeof canvas.toDataURL !== 'function' || typeof Blob === 'undefined') return null;
+      const dataUrl = canvas.toDataURL('image/png');
+      if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,')) return null;
+      const b64 = dataUrl.slice('data:image/png;base64,'.length);
+      const bytes = base64ToUint8Array(b64);
+      return bytes.length > 0 ? new Blob([bytes], { type: 'image/png' }) : null;
+    }
+  };
+}
+
+/**
+ * Draws a crisp vector Indian Rupee glyph (₹) in PDF stream operators (no "Rs." fallback needed).
+ */
+function appendVectorRupeeOps(streamLines, x, baselineY, size, color) {
+  const h = size * 0.68;
+  const w = size * 0.54;
+  const strokeW = Math.max(0.45, size * 0.082);
+  const topY = baselineY + h;
+  const midY = baselineY + h * 0.67;
+  const bellyY = baselineY + h * 0.36;
+  const x0 = x;
+  const xRight = x + w;
+  const xMid = x + w * 0.88;
+  const xStart = x + w * 0.14;
+  const xBowl = x + w * 0.72;
+  const xLeg = x + w * 0.74;
+
+  streamLines.push(
+    `q ${color} RG ${strokeW.toFixed(2)} w 1 J 1 j [] 0 d ` +
+    `${x0.toFixed(2)} ${topY.toFixed(2)} m ${xRight.toFixed(2)} ${topY.toFixed(2)} l S ` +
+    `${x0.toFixed(2)} ${midY.toFixed(2)} m ${xMid.toFixed(2)} ${midY.toFixed(2)} l S ` +
+    `${xStart.toFixed(2)} ${topY.toFixed(2)} m ` +
+    `${xBowl.toFixed(2)} ${topY.toFixed(2)} ${xBowl.toFixed(2)} ${bellyY.toFixed(2)} ${xStart.toFixed(2)} ${bellyY.toFixed(2)} c ` +
+    `${xLeg.toFixed(2)} ${baselineY.toFixed(2)} l S Q`
+  );
+}
+
+/**
+ * Generate a print-matched thermal vector + Hi-DPI Canvas %PDF-1.4 invoice.
+ * Renders identical #printable-receipt aesthetics with real ₹ symbols and zero "Rs." clutter.
  */
 function generateReceiptPdfBytes(sale) {
   const vm = buildReceiptViewModel(sale);
   if (!vm) return new Uint8Array(0);
 
-  const pageWidth = 240; // ~84.6mm thermal bill width matching #printable-receipt (80mm + padding)
-  const leftMargin = 16;
-  const rightMargin = pageWidth - 16;
-  const colQtyRight = 136;
-  const colRateRight = 178;
+  let canvasRec = null;
+  let jpegBytes = null;
+  try {
+    canvasRec = renderReceiptCanvas(vm);
+    if (canvasRec) jpegBytes = canvasRec.getJpegBytes();
+  } catch (_) {
+    jpegBytes = null;
+  }
+
+  const pageWidth = 360;
+  const leftMargin = 24;
+  const rightMargin = pageWidth - 24;
+  const colQtyRight = 210;
+  const colRateRight = 272;
   const colTotalRight = rightMargin;
 
-  // Build ordered logical draw commands top-down relative to Y offset cursor (converted to PDF bottom-up Y)
   const drawOps = [];
-  let cursor = 22;
+  let cursor = 28;
+  const rupeeGap = (size) => size * 0.64;
 
-  const pushCentered = (text, size, bold = false, color = '0.12 0.16 0.23', gap = 11) => {
+  const pushCentered = (text, size, bold = false, color = '0.12 0.16 0.23', gap = 13) => {
     const ascii = toPdfAscii(text);
     const charW = size * 0.6;
     const x = Math.max(leftMargin, (pageWidth - ascii.length * charW) / 2);
@@ -151,7 +542,22 @@ function generateReceiptPdfBytes(sale) {
     cursor += gap;
   };
 
-  const pushPair = (leftText, rightText, size, bold = false, color = '0.12 0.16 0.23', gap = 11) => {
+  const pushMoneyPair = (leftText, amountStr, size, bold = false, color = '0.12 0.16 0.23', gap = 13) => {
+    const lAscii = toPdfAscii(leftText);
+    const rAscii = toPdfAscii(amountStr);
+    const charW = size * 0.6;
+    const rW = rAscii.length * charW;
+    const rx = rightMargin - rW;
+    const rupeeX = rx - rupeeGap(size);
+    if (lAscii) {
+      drawOps.push({ type: 'text', x: leftMargin, top: cursor, text: lAscii, size, bold, color });
+    }
+    drawOps.push({ type: 'rupee', x: rupeeX, top: cursor, size, color });
+    drawOps.push({ type: 'text', x: rx, top: cursor, text: rAscii, size, bold, color });
+    cursor += gap;
+  };
+
+  const pushPair = (leftText, rightText, size, bold = false, color = '0.12 0.16 0.23', gap = 13) => {
     const lAscii = toPdfAscii(leftText);
     const rAscii = toPdfAscii(rightText);
     const charW = size * 0.6;
@@ -165,162 +571,191 @@ function generateReceiptPdfBytes(sale) {
     cursor += gap;
   };
 
-  const pushDashedRule = (padAfter = 9) => {
+  const pushDashedRule = (padAfter = 11) => {
     drawOps.push({ type: 'dashRule', top: cursor });
     cursor += padAfter;
   };
 
-  // Header matching #printable-receipt
-  pushCentered(vm.businessName, 11, true, '0.06 0.09 0.16', 12);
-  pushCentered(vm.businessSubtitle, 7, false, '0.39 0.45 0.55', 9);
-  pushCentered(vm.businessAddressPhone, 6.8, false, '0.39 0.45 0.55', 11);
-  pushDashedRule(10);
+  pushCentered(vm.businessName, 14, true, '0.06 0.09 0.16', 15);
+  pushCentered(vm.businessSubtitle, 9, false, '0.28 0.33 0.41', 12);
+  pushCentered(vm.businessAddressPhone, 8.8, false, '0.39 0.45 0.55', 14);
+  pushDashedRule(13);
 
-  // Customer & Bill Header matching split columns (no internal shopKey token exposed)
-  const shopHeaderLines = wrapPdfText(`To: ${vm.shopName}`, 24);
+  const shopHeaderLines = wrapPdfText(`To: ${vm.shopName}`, 32);
   const locSuffix = vm.landmark || vm.branchTag || '';
   const routeLine = `Route: ${vm.area}${locSuffix ? ' - ' + locSuffix : ''}`;
-  const routeWrapped = wrapPdfText(routeLine, 26);
-  const billIdStr = `Bill #: ${vm.billId}`;
-  const dateStr = vm.dateLabel;
-
+  const routeWrapped = wrapPdfText(routeLine, 32);
   const metaLeft = [...shopHeaderLines, ...routeWrapped];
-  const metaRight = [billIdStr, dateStr];
+  const metaRight = [`Bill #: ${vm.billId}`, vm.dateLabel];
   const metaRows = Math.max(metaLeft.length, metaRight.length);
   for (let i = 0; i < metaRows; i++) {
-    const l = metaLeft[i] || '';
-    const r = metaRight[i] || '';
     const isTitleRow = i < shopHeaderLines.length;
-    pushPair(l, r, 7.3, isTitleRow, isTitleRow ? '0.06 0.09 0.16' : '0.35 0.41 0.51', 9.5);
+    pushPair(metaLeft[i] || '', metaRight[i] || '', 9.2, isTitleRow, isTitleRow ? '0.06 0.09 0.16' : '0.35 0.41 0.51', 12);
   }
-  cursor += 1;
-  pushDashedRule(10);
+  cursor += 2;
+  pushDashedRule(13);
 
-  // Itemized Table Header
-  drawOps.push({ type: 'text', x: leftMargin, top: cursor, text: 'Item', size: 7.5, bold: true, color: '0.12 0.16 0.23' });
-  const drawRightCol = (txt, rightX, size, bold, color, topY) => {
+  drawOps.push({ type: 'text', x: leftMargin, top: cursor, text: 'Item', size: 9.5, bold: true, color: '0.06 0.09 0.16' });
+  const drawRightText = (txt, rightX, size, bold, color, topY) => {
     const a = toPdfAscii(txt);
     drawOps.push({ type: 'text', x: rightX - a.length * size * 0.6, top: topY, text: a, size, bold, color });
   };
-  drawRightCol('Qty', colQtyRight, 7.5, true, '0.12 0.16 0.23', cursor);
-  drawRightCol('Rate', colRateRight, 7.5, true, '0.12 0.16 0.23', cursor);
-  drawRightCol('Total', colTotalRight, 7.5, true, '0.12 0.16 0.23', cursor);
-  cursor += 4;
+  const drawRightMoney = (amountStr, rightX, size, bold, color, topY) => {
+    const a = toPdfAscii(amountStr);
+    const numX = rightX - a.length * size * 0.6;
+    drawOps.push({ type: 'rupee', x: numX - rupeeGap(size), top: topY, size, color });
+    drawOps.push({ type: 'text', x: numX, top: topY, text: a, size, bold, color });
+  };
+  drawRightText('Qty', colQtyRight, 9.5, true, '0.06 0.09 0.16', cursor);
+  drawRightText('Rate', colRateRight, 9.5, true, '0.06 0.09 0.16', cursor);
+  drawRightText('Total', colTotalRight, 9.5, true, '0.06 0.09 0.16', cursor);
+  cursor += 6;
   drawOps.push({ type: 'solidRule', top: cursor, color: '0.78 0.82 0.88' });
-  cursor += 10;
+  cursor += 12;
 
-  // Item Rows (matching Qty, Rate, Line Total with wrapped names)
   vm.items.forEach(it => {
-    const nameLines = wrapPdfText(it.name, 19);
-    const rateTxt = `Rs.${it.displayRate}`;
-    const totTxt = formatPdfMoney(it.lineTotal);
+    const nameLines = wrapPdfText(it.name, 25);
+    const rateTxt = String(it.displayRate);
+    const totTxt = formatPdfMoneyAmount(it.lineTotal);
     const qtyTxt = formatPdfQty(it.qty);
 
-    drawOps.push({ type: 'text', x: leftMargin, top: cursor, text: nameLines[0], size: 7.3, bold: false, color: '0.12 0.16 0.23' });
-    drawRightCol(qtyTxt, colQtyRight, 7.3, true, '0.06 0.09 0.16', cursor);
-    drawRightCol(rateTxt, colRateRight, 7.3, false, '0.20 0.25 0.33', cursor);
-    drawRightCol(totTxt, colTotalRight, 7.3, true, '0.06 0.09 0.16', cursor);
-    cursor += 9;
+    drawOps.push({ type: 'text', x: leftMargin, top: cursor, text: nameLines[0], size: 9.2, bold: false, color: '0.12 0.16 0.23' });
+    drawRightText(qtyTxt, colQtyRight, 9.2, true, '0.06 0.09 0.16', cursor);
+    drawRightMoney(rateTxt, colRateRight, 9.2, false, '0.20 0.25 0.33', cursor);
+    drawRightMoney(totTxt, colTotalRight, 9.2, true, '0.06 0.09 0.16', cursor);
+    cursor += 12;
 
     for (let li = 1; li < nameLines.length; li++) {
-      drawOps.push({ type: 'text', x: leftMargin + 2, top: cursor, text: nameLines[li], size: 7.1, bold: false, color: '0.28 0.33 0.41' });
-      cursor += 8.5;
+      drawOps.push({ type: 'text', x: leftMargin + 2, top: cursor, text: nameLines[li], size: 8.8, bold: false, color: '0.28 0.33 0.41' });
+      cursor += 10.5;
     }
-    drawOps.push({ type: 'solidRule', top: cursor - 3, color: '0.93 0.95 0.97' });
-    cursor += 4;
+    drawOps.push({ type: 'solidRule', top: cursor - 4, color: '0.94 0.96 0.98' });
+    cursor += 6;
   });
 
   if (vm.items.length === 0) {
-    pushCentered('(Balance Adjustment / Payment Bill)', 7.2, false, '0.45 0.50 0.58', 11);
+    pushCentered('(Balance Adjustment / Payment Bill)', 9, false, '0.45 0.50 0.58', 14);
   }
 
   cursor += 2;
-  pushDashedRule(10);
+  pushDashedRule(13);
 
-  // Totals & Payment Breakdown matching #printable-receipt
   if (vm.hasSeparateSubtotal) {
-    pushPair('Items Total:', formatPdfMoney(vm.subtotal), 7.5, true, '0.12 0.16 0.23', 10);
+    pushMoneyPair('Items Total:', formatPdfMoneyAmount(vm.subtotal), 9.4, true, '0.12 0.16 0.23', 13);
     if (vm.previousBalance > 0) {
-      pushPair('Previous Balance:', formatPdfMoney(vm.previousBalance), 7.5, false, '0.70 0.33 0.04', 10);
+      pushMoneyPair('Previous Balance:', formatPdfMoneyAmount(vm.previousBalance), 9.4, false, '0.71 0.33 0.04', 13);
     }
   }
-  drawOps.push({ type: 'solidRule', top: cursor - 4, color: '0.86 0.89 0.94' });
-  pushPair('Net Payable:', formatPdfMoney(vm.totalAmount), 9.0, true, '0.06 0.09 0.16', 12);
-  pushPair(`Amount Paid (${vm.paymentMode}):`, formatPdfMoney(vm.amountPaid), 7.8, true, '0.02 0.47 0.34', 10);
+  drawOps.push({ type: 'solidRule', top: cursor - 5, color: '0.88 0.91 0.94' });
+  cursor += 2;
+  pushMoneyPair('Net Payable:', formatPdfMoneyAmount(vm.totalAmount), 11.2, true, '0.06 0.09 0.16', 15);
+  pushMoneyPair(`Amount Paid (${vm.paymentMode}):`, formatPdfMoneyAmount(vm.amountPaid), 9.8, true, '0.02 0.47 0.34', 13);
   if (vm.changeReturned > 0) {
-    pushPair('Change Returned:', formatPdfMoney(vm.changeReturned), 7.5, false, '0.28 0.33 0.41', 10);
+    pushMoneyPair('Change Returned:', formatPdfMoneyAmount(vm.changeReturned), 9.4, false, '0.28 0.33 0.41', 13);
   }
-  cursor += 1;
-  pushDashedRule(10);
-  pushPair('Balance Remaining:', formatPdfMoney(vm.remainingBalance), 8.2, true, '0.06 0.09 0.16', 13);
-  pushDashedRule(11);
+  cursor += 2;
+  pushDashedRule(13);
+  pushMoneyPair('Balance Remaining:', formatPdfMoneyAmount(vm.remainingBalance), 10.2, true, '0.06 0.09 0.16', 15);
+  pushDashedRule(13);
 
-  // Footer matching #printable-receipt
-  pushCentered(vm.footerLines[0], 7.0, false, '0.39 0.45 0.55', 9);
-  pushCentered(vm.footerLines[1], 6.8, false, '0.39 0.45 0.55', 14);
+  pushCentered(vm.footerLines[0], 8.8, false, '0.39 0.45 0.55', 11);
+  pushCentered(vm.footerLines[1], 8.6, false, '0.39 0.45 0.55', 14);
 
-  const pageHeight = Math.max(220, Math.ceil(cursor + 8));
+  const hasCanvasImage = Boolean(jpegBytes && jpegBytes.length > 0 && canvasRec);
+  const pageHeight = hasCanvasImage
+    ? Math.max(240, Math.round((canvasRec.logicalHeight / canvasRec.logicalWidth) * pageWidth))
+    : Math.max(240, Math.ceil(cursor + 12));
 
-  // Translate top-down commands into valid PDF Content Stream operators
-  const streamLines = [
-    '1 1 1 rg',
-    `0 0 ${pageWidth} ${pageHeight} re f`,
-    'q',
-    '0.78 0.82 0.88 RG',
-    '0.8 w',
-    '[3 2] 0 d',
-    `8 8 ${pageWidth - 16} ${pageHeight - 16} re S`,
-    'Q'
-  ];
+  const streamLines = [];
+  if (hasCanvasImage) {
+    // Invisible text rendering mode (/Tr 3) retains full PDF text searchability beneath the Hi-DPI Canvas print image
+    streamLines.push('BT 3 Tr ET');
+  } else {
+    streamLines.push(
+      '1 1 1 rg',
+      `0 0 ${pageWidth} ${pageHeight} re f`,
+      'q',
+      '0.80 0.84 0.89 RG',
+      '0.9 w',
+      '[4 3] 0 d',
+      `12 12 ${pageWidth - 24} ${pageHeight - 24} re S`,
+      'Q'
+    );
+  }
 
   drawOps.forEach(op => {
     const pdfY = Number((pageHeight - op.top).toFixed(2));
     if (op.type === 'text') {
       const fontName = op.bold ? '/F2' : '/F1';
+      const trMode = hasCanvasImage ? '3 Tr ' : '0 Tr ';
       streamLines.push(
-        `BT ${fontName} ${op.size} Tf ${op.color} rg 1 0 0 1 ${op.x.toFixed(2)} ${pdfY} Tm (${escapePdfLiteral(op.text)}) Tj ET`
+        `BT ${trMode}${fontName} ${op.size} Tf ${op.color} rg 1 0 0 1 ${op.x.toFixed(2)} ${pdfY} Tm (${escapePdfLiteral(op.text)}) Tj ET`
       );
-    } else if (op.type === 'dashRule') {
+    } else if (!hasCanvasImage && op.type === 'rupee') {
+      appendVectorRupeeOps(streamLines, op.x, pdfY, op.size, op.color);
+    } else if (!hasCanvasImage && op.type === 'dashRule') {
       streamLines.push(
-        `q 0.78 0.82 0.88 RG 0.6 w [3 2] 0 d ${leftMargin} ${pdfY} m ${rightMargin} ${pdfY} l S Q`
+        `q 0.80 0.84 0.89 RG 0.7 w [4 3] 0 d ${leftMargin} ${pdfY} m ${rightMargin} ${pdfY} l S Q`
       );
-    } else if (op.type === 'solidRule') {
+    } else if (!hasCanvasImage && op.type === 'solidRule') {
       streamLines.push(
-        `q ${op.color} RG 0.5 w [] 0 d ${leftMargin} ${pdfY} m ${rightMargin} ${pdfY} l S Q`
+        `q ${op.color} RG 0.6 w [] 0 d ${leftMargin} ${pdfY} m ${rightMargin} ${pdfY} l S Q`
       );
     }
   });
 
-  const streamContent = streamLines.join('\n') + '\n';
-  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-  const byteLen = (str) => (encoder ? encoder.encode(str).length : str.length);
+  if (hasCanvasImage) {
+    streamLines.push('0 Tr', `q ${pageWidth} 0 0 ${pageHeight} 0 0 cm /Im1 Do Q`);
+  }
 
-  const objects = [
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>\nendobj\n`,
-    `4 0 obj\n<< /Length ${byteLen(streamContent)} >>\nstream\n${streamContent}endstream\nendobj\n`,
-    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n',
-    '6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>\nendobj\n'
+  const streamContent = streamLines.join('\n') + '\n';
+  const streamBytes = encodeAsciiBytes(streamContent);
+
+  const objectChunksList = [
+    [encodeAsciiBytes('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n')],
+    [encodeAsciiBytes('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n')],
+    [encodeAsciiBytes(
+      hasCanvasImage
+        ? `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Im1 7 0 R >> >> >>\nendobj\n`
+        : `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>\nendobj\n`
+    )],
+    [encodeAsciiBytes(`4 0 obj\n<< /Length ${streamBytes.length} >>\nstream\n`), streamBytes, encodeAsciiBytes('endstream\nendobj\n')],
+    [encodeAsciiBytes('5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n')],
+    [encodeAsciiBytes('6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>\nendobj\n')]
   ];
 
-  let pdfStr = '%PDF-1.4\n';
-  const offsets = [0];
-  for (let i = 0; i < objects.length; i++) {
-    offsets.push(byteLen(pdfStr));
-    pdfStr += objects[i];
+  if (hasCanvasImage) {
+    objectChunksList.push([
+      encodeAsciiBytes(
+        `7 0 obj\n<< /Type /XObject /Subtype /Image /Width ${canvasRec.pixelWidth} /Height ${canvasRec.pixelHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`
+      ),
+      jpegBytes,
+      encodeAsciiBytes('\nendstream\nendobj\n')
+    ]);
   }
-  const xrefStart = byteLen(pdfStr);
-  let xrefStr = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let j = 1; j <= objects.length; j++) {
-    xrefStr += String(offsets[j]).padStart(10, '0') + ' 00000 n \n';
-  }
-  pdfStr += `${xrefStr}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
 
-  if (encoder) return encoder.encode(pdfStr);
-  const arr = new Uint8Array(pdfStr.length);
-  for (let c = 0; c < pdfStr.length; c++) arr[c] = pdfStr.charCodeAt(c) & 0xff;
-  return arr;
+  const outChunks = [encodeAsciiBytes('%PDF-1.4\n')];
+  let byteCursor = outChunks[0].length;
+  const offsets = [0];
+
+  for (let i = 0; i < objectChunksList.length; i++) {
+    offsets.push(byteCursor);
+    const parts = objectChunksList[i];
+    for (let j = 0; j < parts.length; j++) {
+      outChunks.push(parts[j]);
+      byteCursor += parts[j].length;
+    }
+  }
+
+  const xrefStart = byteCursor;
+  let xrefStr = `xref\n0 ${objectChunksList.length + 1}\n0000000000 65535 f \n`;
+  for (let k = 1; k <= objectChunksList.length; k++) {
+    xrefStr += String(offsets[k]).padStart(10, '0') + ' 00000 n \n';
+  }
+  xrefStr += `trailer\n<< /Size ${objectChunksList.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+  outChunks.push(encodeAsciiBytes(xrefStr));
+
+  return joinByteChunks(outChunks);
 }
 
 function getReceiptPdfFilename(sale) {
@@ -387,19 +822,48 @@ function downloadReceiptPdf(saleId) {
 function buildReceiptShareSummaryText(vm) {
   const locSuffix = vm.landmark || vm.branchTag || '';
   const lines = [
-    `*${vm.businessName}* - Delivery Bill (${vm.billId})`,
-    `Shop: *${vm.shopName}* (${vm.area}${locSuffix ? ' - ' + locSuffix : ''})`
+    `*${vm.businessName}* • Delivery Bill (${vm.billId})`,
+    `Shop: *${vm.shopName}* (${vm.area}${locSuffix ? ' • ' + locSuffix : ''})`,
+    `Date: ${vm.dateLabel} | Items: ${vm.items.length}`
   ];
-  lines.push(`Date: ${vm.dateLabel} | Items: ${vm.items.length}`);
-  if (vm.hasSeparateSubtotal) {
-    lines.push(`Items Total: Rs.${formatCurrency(vm.subtotal)}`);
-    if (vm.previousBalance > 0) lines.push(`Previous Balance: Rs.${formatCurrency(vm.previousBalance)}`);
+  if (vm.items && vm.items.length > 0) {
+    const maxListed = 12;
+    vm.items.slice(0, maxListed).forEach(it => {
+      lines.push(`• ${it.name} x ${formatPdfQty(it.qty)} = ₹${formatCurrency(it.lineTotal)}`);
+    });
+    if (vm.items.length > maxListed) {
+      lines.push(`• ... +${vm.items.length - maxListed} more item(s)`);
+    }
   }
-  lines.push(`*Net Payable:* Rs.${formatCurrency(vm.totalAmount)}`);
-  lines.push(`Paid (${vm.paymentMode}): Rs.${formatCurrency(vm.amountPaid)}`);
-  lines.push(`*Remaining Balance:* Rs.${formatCurrency(vm.remainingBalance)}`);
+  if (vm.hasSeparateSubtotal) {
+    lines.push(`Items Total: ₹${formatCurrency(vm.subtotal)}`);
+    if (vm.previousBalance > 0) lines.push(`Previous Balance: ₹${formatCurrency(vm.previousBalance)}`);
+  }
+  lines.push(`*Net Payable:* ₹${formatCurrency(vm.totalAmount)}`);
+  lines.push(`Paid (${vm.paymentMode}): ₹${formatCurrency(vm.amountPaid)}`);
+  lines.push(`*Remaining Balance:* ₹${formatCurrency(vm.remainingBalance)}`);
   lines.push(`Ph: ${vm.businessPhone}`);
   return lines.join('\n');
+}
+
+function copyReceiptImageToClipboard(vm) {
+  try {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.write !== 'function' ||
+      typeof ClipboardItem === 'undefined'
+    ) {
+      return false;
+    }
+    const canvasRec = renderReceiptCanvas(vm);
+    const pngBlob = canvasRec ? canvasRec.getPngBlob() : null;
+    if (!pngBlob) return false;
+    navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]).catch(() => {});
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function shareReceiptAsPdf(saleId) {
@@ -414,7 +878,21 @@ function shareReceiptAsPdf(saleId) {
     ? buildWhatsAppChatUrl(pdf.model.shopPhone, summaryText)
     : `https://api.whatsapp.com/send?text=${encodeURIComponent(summaryText)}`;
 
-  // Mobile Android / iOS Web Share Level 2 attaches real PDF file cleanly inside user gesture
+  const openCleanWhatsAppChat = () => {
+    const copiedImage = copyReceiptImageToClipboard(pdf.model);
+    if (typeof showToast === 'function') {
+      showToast(
+        copiedImage
+          ? `Bill image copied & ${pdf.model.shopName}'s WhatsApp opened — press Paste to attach!`
+          : `Opened ${pdf.model.shopName}'s WhatsApp chat! (Use "PDF Bill" if you want a PDF download.)`
+      );
+    }
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(waDirectUrl, '_blank');
+    }
+  };
+
+  // Web Share Level 2 attaches the PDF File straight into WhatsApp with ZERO local file download
   const canShareFiles = Boolean(
     typeof navigator !== 'undefined' &&
     typeof navigator.share === 'function' &&
@@ -432,26 +910,15 @@ function shareReceiptAsPdf(saleId) {
         })
       ).catch(err => {
         if (err && err.name === 'AbortError') return;
-        triggerBlobDownload(pdf.blob, pdf.fileName);
-        if (typeof window !== 'undefined' && typeof window.open === 'function') {
-          window.open(waDirectUrl, '_blank');
-        }
+        openCleanWhatsAppChat();
       });
       return pdf;
     } catch (_) {
-      // Fall through cleanly if synchronous validation fails
+      // Fall through cleanly without downloading
     }
   }
 
-  // Desktop / Fallback: download PDF immediately + open customer's direct WhatsApp chat composer
-  triggerBlobDownload(pdf.blob, pdf.fileName);
-  if (typeof showToast === 'function') {
-    showToast(pdf.model.shopPhone
-      ? `Saved PDF (${pdf.fileName}) — attach directly in ${pdf.model.shopName}'s WhatsApp chat!`
-      : `Saved PDF (${pdf.fileName}) — attach it in WhatsApp!`);
-  }
-  if (typeof window !== 'undefined' && typeof window.open === 'function') {
-    window.open(waDirectUrl, '_blank');
-  }
+  // Fallback (Desktop / non-HTTPS LAN): NO automatic PDF download — copy print image to clipboard + open WhatsApp composer
+  openCleanWhatsAppChat();
   return pdf;
 }

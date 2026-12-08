@@ -742,7 +742,7 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`state.shops.find(s => s.id === 'SHP-002').previousBalance`), expectedSharedShopBal, 'Mobile sees Laptop Shared Session due immediately without Sheet write');
     assert.ok(await cdp.eval(`state.salesLog.some(r => r.id === ${JSON.stringify(latestSharedBillId)})`), 'Mobile receives real-time uncommitted bill via Shared Session');
 
-    // Verify 360px Mobile Receipt + Vector PDF Generation + WhatsApp PDF Web Share!
+    // Verify 360px Mobile Receipt + HD Print-Sheet Canvas PDF Generation (₹, zero Rs.) + Non-Downloading WhatsApp Share!
     await cdp.eval(`viewReceipt(${JSON.stringify(latestSharedBillId)})`);
     const mobileReceiptOverflow = await cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth + 2`);
     assert.strictEqual(mobileReceiptOverflow, true, 'Receipt modal + PDF/WhatsApp buttons fit 360px cleanly');
@@ -750,26 +750,59 @@ function extractCardVal(text, label) {
       const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === ${JSON.stringify(latestSharedBillId)});
       const pdf = createReceiptPdfFile(sale);
       const text = new TextDecoder('latin1').decode(pdf.bytes);
+      const sxMatch = text.match(/startxref\\n(\\d+)\\n%%EOF$/);
+      const xrefOffset = sxMatch ? Number(sxMatch[1]) : -1;
+      const xrefValid = xrefOffset > 0 && text.slice(xrefOffset, xrefOffset + 4) === 'xref';
+      let downloadCount = 0;
       let sharedFileType = '';
       let sharedFileName = '';
+      let openedUrl = '';
+      const origCreateObj = URL.createObjectURL;
+      const origOpen = window.open;
+      URL.createObjectURL = () => { downloadCount++; return 'blob:test'; };
+      window.open = (u) => { openedUrl = u || ''; };
       navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
       navigator.share = async (d) => { sharedFileType = d.files[0].type; sharedFileName = d.files[0].name; };
       shareViaWhatsApp(sale.id);
+      const dlAfterShare = downloadCount;
+      // Now simulate desktop without Web Share API -> MUST still NOT auto-download PDF!
+      navigator.canShare = () => false;
+      shareViaWhatsApp(sale.id);
+      const dlAfterDesktopWa = downloadCount;
+      // Explicit downloadReceiptPdf DOES download!
+      downloadReceiptPdf(sale.id);
+      const dlAfterExplicit = downloadCount;
+      URL.createObjectURL = origCreateObj;
+      window.open = origOpen;
       return {
         startsWithPdf: text.startsWith('%PDF-1.4'),
         endsWithEof: text.endsWith('%%EOF'),
+        xrefValid,
+        hasCanvasJpeg: text.includes('/Subtype /Image') && text.includes('/Filter /DCTDecode'),
+        hasRsPlaceholder: text.includes('Rs.'),
         hasBillId: text.includes(sale.id),
         hasShop: text.includes('ANNAPOORNA TEA'),
         sharedFileType,
-        sharedFileName
+        sharedFileName,
+        openedUrl,
+        dlAfterShare,
+        dlAfterDesktopWa,
+        dlAfterExplicit
       };
     })()`);
     assert.strictEqual(pdfCheck.startsWithPdf, true, 'Generated real %PDF-1.4 file in browser');
     assert.strictEqual(pdfCheck.endsWithEof, true);
+    assert.strictEqual(pdfCheck.xrefValid, true, 'Byte-exact xref offset holds cleanly with binary JPEG XObject');
+    assert.strictEqual(pdfCheck.hasCanvasJpeg, true, 'Browser PDF embeds high-DPI print-sheet Canvas JPEG matching #printable-receipt');
+    assert.strictEqual(pdfCheck.hasRsPlaceholder, false, 'PDF uses crisp ₹ symbols and zero "Rs." placeholders');
     assert.strictEqual(pdfCheck.hasBillId, true);
     assert.strictEqual(pdfCheck.hasShop, true);
     assert.strictEqual(pdfCheck.sharedFileType, 'application/pdf');
     assert.ok(pdfCheck.sharedFileName.endsWith('.pdf'));
+    assert.strictEqual(pdfCheck.dlAfterShare, 0, 'WhatsApp Web Share does NOT trigger local PDF download');
+    assert.strictEqual(pdfCheck.dlAfterDesktopWa, 0, 'Desktop WA fallback opens WhatsApp WITHOUT auto-downloading PDF');
+    assert.ok(/(?:wa\.me\/|whatsapp\.com\/send)/.test(pdfCheck.openedUrl) && !decodeURIComponent(pdfCheck.openedUrl).includes('Rs.'), 'Desktop WA link uses ₹ summary');
+    assert.strictEqual(pdfCheck.dlAfterExplicit, 1, 'Explicit PDF Bill button downloads cleanly');
     await cdp.eval(`closeModal()`);
     passLog('E2E-18/19', 'Real-Time Shared Session cross-device sync (0 instant Sheet writes) + Print-matched %PDF-1.4 & WhatsApp File Share');
 

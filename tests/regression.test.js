@@ -1400,12 +1400,16 @@ async function testAsync(id, description, fn) {
     assert.ok(pdfText.includes('SIVA TEA'));
     assert.ok(pdfText.includes('Samayapuram') && pdfText.includes('Temple Road'));
     assert.ok(!pdfText.includes('SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD'), 'Generated PDF must hide raw technical shopKey from customers');
-    assert.ok(pdfText.includes('Items Total:') && pdfText.includes('Rs.750.00'));
-    assert.ok(pdfText.includes('Previous Balance:') && pdfText.includes('Rs.250.00'));
-    assert.ok(pdfText.includes('Net Payable:') && pdfText.includes('Rs.1,000.00'));
-    assert.ok(pdfText.includes('Amount Paid \\(UPI\\):') && pdfText.includes('Rs.500.00'));
+    assert.ok(!pdfText.includes('Rs.'), 'PDF must NOT use "Rs." placeholder text; uses ₹ vector/canvas rendering');
+    assert.ok(pdfText.includes('Items Total:') && pdfText.includes('750.00'));
+    assert.ok(pdfText.includes('Previous Balance:') && pdfText.includes('250.00'));
+    assert.ok(pdfText.includes('Net Payable:') && pdfText.includes('1,000.00'));
+    assert.ok(pdfText.includes('Amount Paid \\(UPI\\):') && pdfText.includes('500.00'));
     assert.ok(pdfText.includes('Balance Remaining:'));
     assert.ok(pdfText.includes('9092941154'));
+    assert.ok(pdfText.includes(' c ') && pdfText.includes(' l S Q'), 'Draws crisp vector Indian Rupee (₹) glyph curves');
+    const summaryText = ctx.buildReceiptShareSummaryText(ctx.buildReceiptViewModel(ctx.__stateRef.sales[0]));
+    assert.ok(!summaryText.includes('Rs.') && summaryText.includes('₹1,000.00'), 'WhatsApp summary text uses ₹ and not Rs.');
   });
 
   testSync('PDF-02', 'Structural %PDF-1.4 Validation: Valid header, Courier fonts, exact byte-offset xref & %%EOF', () => {
@@ -1437,7 +1441,7 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(Buffer.from(bytes).slice(xrefByteOffset, xrefByteOffset + 4).toString('latin1'), 'xref', 'startxref must point to exact byte offset of xref table');
   });
 
-  testSync('PDF-03', 'WhatsApp PDF Sharing (Mobile Web Share API): Passes valid %PDF-1.4 File to navigator.share({ files })', () => {
+  testSync('PDF-03', 'WhatsApp PDF Sharing (Mobile Web Share API): Passes valid %PDF-1.4 File to navigator.share({ files }) without downloading', () => {
     const ctx = makeAppContext({
       initialStorage: {
         shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE' }],
@@ -1446,11 +1450,14 @@ async function testAsync(id, description, fn) {
         salesLog: [], payments: [], settings: { googleSheetUrl: '' }
       }
     });
+    let downloadTriggerCount = 0;
+    ctx.URL.createObjectURL = () => { downloadTriggerCount++; return 'blob:unexpected'; };
     let sharedPayload = null;
     ctx.navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
     ctx.navigator.share = async (data) => { sharedPayload = data; };
 
     ctx.shareViaWhatsApp('BILL-MOB-PDF');
+    assert.strictEqual(downloadTriggerCount, 0, 'WhatsApp Web Share does NOT trigger local PDF download');
     assert.ok(sharedPayload && Array.isArray(sharedPayload.files), 'Mobile Web Share API called with files array');
     assert.strictEqual(sharedPayload.files[0].type, 'application/pdf');
     assert.ok(sharedPayload.files[0].name.endsWith('.pdf'));
@@ -1458,7 +1465,7 @@ async function testAsync(id, description, fn) {
     assert.ok(Buffer.from(bytes).toString('latin1').startsWith('%PDF-1.4\n'), 'Attached File contains valid PDF header');
   });
 
-  testSync('PDF-04', 'WhatsApp PDF Fallback (Desktop): Downloads .pdf file cleanly and opens WhatsApp share composer', () => {
+  testSync('PDF-04', 'WhatsApp Share Fallback (Desktop/HTTP): Opens WhatsApp composer WITHOUT unwanted PDF file download; PDF Bill downloads explicitly', () => {
     const ctx = makeAppContext({
       initialStorage: {
         shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE' }],
@@ -1469,10 +1476,18 @@ async function testAsync(id, description, fn) {
     });
     delete ctx.navigator.share;
     delete ctx.navigator.canShare;
+    let downloadTriggerCount = 0;
+    ctx.URL.createObjectURL = () => { downloadTriggerCount++; return 'blob:qa-download'; };
 
     ctx.shareViaWhatsApp('BILL-DESK-PDF');
-    assert.ok(ctx._getLastBlobParts() && Buffer.from(ctx._getLastBlobParts()[0]).toString('latin1').startsWith('%PDF-1.4\n'), 'Desktop fallback triggers PDF Blob download');
-    assert.ok(String(ctx._getLastOpenedUrl()).includes('api.whatsapp.com/send?text='), 'Opens WhatsApp summary composer alongside downloaded PDF');
+    assert.strictEqual(downloadTriggerCount, 0, 'WA Send must NOT auto-download a PDF file onto the user device');
+    assert.ok(String(ctx._getLastOpenedUrl()).includes('api.whatsapp.com/send?text='), 'Opens WhatsApp summary composer cleanly');
+    assert.ok(!decodeURIComponent(String(ctx._getLastOpenedUrl())).includes('Rs.'), 'WhatsApp share URL uses ₹ instead of Rs.');
+
+    // Explicit "PDF Bill" button still downloads cleanly
+    ctx.downloadReceiptPdf('BILL-DESK-PDF');
+    assert.strictEqual(downloadTriggerCount, 1, 'Explicit downloadReceiptPdf triggers PDF download');
+    assert.ok(ctx._getLastBlobParts() && Buffer.from(ctx._getLastBlobParts()[0]).toString('latin1').startsWith('%PDF-1.4\n'), 'Downloaded file is valid %PDF-1.4');
   });
 
   console.log('\n=== Suite E: Clean UI (Hidden Shop IDs), Mobile POS Ergonomics & Free WhatsApp Automation ===');
