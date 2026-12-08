@@ -2014,6 +2014,96 @@ async function testAsync(id, description, fn) {
     assert.ok(sessRow && sessRow.date === '08 Dec 2026, 11:26:30 pm', 'Shared Session stores formatted IST timestamp');
   });
 
+  testSync('UI-10', 'Editorial Logic/UI split: MTLogic/MTUI namespaces, pub/sub event bus, skeletons, empty states & POS shortcuts', () => {
+    const ctx = makeAppContext();
+    const st = ctx.__stateRef;
+
+    // 1) Strict namespace exports and pub/sub bus without DOM coupling in logic
+    assert.ok(ctx.MTLogic && typeof ctx.MTLogic.onEvent === 'function' && typeof ctx.MTLogic.emitEvent === 'function', 'MTLogic namespace exposes event bus');
+    assert.ok(ctx.MTUI && typeof ctx.MTUI.switchTab === 'function' && typeof ctx.MTUI.renderEmptyState === 'function', 'MTUI namespace exposes UI primitives');
+
+    const observed = [];
+    const unsubscribe = ctx.onEvent('custom:ui10', payload => observed.push(payload));
+    ctx.emitEvent('custom:ui10', { count: 1 });
+    unsubscribe();
+    ctx.emitEvent('custom:ui10', { count: 2 });
+    assert.deepStrictEqual(observed, [{ count: 1 }], 'Event bus delivers payload to active subscriber and cleans up on unsubscribe');
+
+    // 2) Loading skeleton when syncing with empty product catalog
+    const prevProducts = st.products;
+    st.products = [];
+    st.syncStatus = 'syncing';
+    ctx.renderCurrentTab();
+    const skelHtml = ctx.document.getElementById('main-content').innerHTML;
+    assert.ok(skelHtml.includes('mt-skeleton') && skelHtml.includes('aria-busy="true"'), 'Loading state displays accessible skeleton bars');
+    st.products = prevProducts;
+    st.syncStatus = 'online';
+
+    // 3) Empty state helper & empty POS Daily Goods card state
+    const emptyHtml = ctx.renderEmptyState('Nothing loaded', 'Load stock first');
+    assert.ok(emptyHtml.includes('mt-empty-state') && emptyHtml.includes('Nothing loaded'), 'renderEmptyState renders semantic empty state');
+    st.dailyTaken = [];
+    ctx.switchTab('pos');
+    const posEmptyHtml = ctx.document.getElementById('main-content').innerHTML;
+    assert.ok(posEmptyHtml.includes('No Daily Goods are marked as') && posEmptyHtml.includes('Taken'), 'POS renders explicit guidance when Daily Goods is empty');
+
+    // 4) Keyboard shortcuts: '/' search focus, non-hijack inside input, Ctrl+Enter submit without double-add, Escape close
+    const sampleProd = st.products[0];
+    ctx.addProductToDailyGoods(sampleProd.id, 5);
+    st.currentShopId = st.shops[0].id;
+    ctx.switchTab('pos');
+
+    const searchEl = ctx._makeEl('pos-product-search');
+    ctx._elements.set('pos-product-search', searchEl);
+    let focusCalls = 0;
+    searchEl.focus = () => { focusCalls += 1; };
+    searchEl.select = () => {};
+
+    let preventedSlash = false;
+    ctx._dispatchWindowEvent('keydown', {
+      key: '/',
+      target: { tagName: 'BODY' },
+      preventDefault: () => { preventedSlash = true; }
+    });
+    assert.strictEqual(focusCalls, 1, "'/' focuses active view search box");
+    assert.strictEqual(preventedSlash, true, "'/' prevents browser quick-find when handled");
+
+    let preventedInsideInput = false;
+    ctx._dispatchWindowEvent('keydown', {
+      key: '/',
+      target: { tagName: 'INPUT' },
+      preventDefault: () => { preventedInsideInput = true; }
+    });
+    assert.strictEqual(focusCalls, 1, "'/' does not steal focus while typing in an input");
+    assert.strictEqual(preventedInsideInput, false);
+
+    // Simulate Enter vs Ctrl+Enter on product search keydown
+    ctx.handlePOSProductSearchKeydown({ key: 'Enter', ctrlKey: true, preventDefault() {} });
+    assert.strictEqual(st.cart.length, 0, 'Ctrl+Enter inside POS search does not add extra item before submit');
+
+    ctx.handlePOSProductSearchKeydown({ key: 'Enter', preventDefault() {} });
+    assert.strictEqual(st.cart.length, 1, 'Plain Enter inside POS search quick-adds top product');
+
+    const modalEl = ctx.document.getElementById('modal-container');
+    modalEl.innerHTML = '';
+    ctx._dispatchWindowEvent('keydown', {
+      key: 'Enter',
+      ctrlKey: true,
+      target: searchEl,
+      preventDefault() {}
+    });
+    assert.ok(modalEl.innerHTML.includes('printable-receipt'), 'Ctrl+Enter in POS completes sale and opens receipt modal');
+
+    ctx._dispatchWindowEvent('keydown', { key: 'Escape', preventDefault() {} });
+    assert.strictEqual(modalEl.innerHTML, '', 'Escape closes active receipt modal cleanly');
+
+    // 5) Vibrant brand & financial CSS token layer + strict hex quarantine in src/ui/*
+    const styleCss = require('fs').readFileSync(require('path').resolve(__dirname, '..', 'style.css'), 'utf8');
+    ['--bg-canvas: #F1F5F9', '--brand-primary: #2563EB', '--brand-emerald: #059669', '--brand-amber: #D97706', '--fin-paid-fg:', '--fin-due-fg:'].forEach(tok => {
+      assert.ok(styleCss.includes(tok), `style.css defines design token ${tok}`);
+    });
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);

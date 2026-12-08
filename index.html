@@ -38,79 +38,79 @@
   <!-- Custom Styles -->
   <link rel="stylesheet" href="style.css">
 </head>
-<body class="min-h-screen bg-slate-100/70 text-slate-900 flex flex-col antialiased pb-24 md:pb-6">
+<body class="min-h-screen flex flex-col antialiased pb-24 md:pb-6">
 
-  <!-- TOP APP HEADER -->
-  <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+  <!-- TOP APP HEADER (Editorial Monochrome Frosted Bar) -->
+  <header class="mt-topbar">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 sm:gap-3">
       
       <!-- Brand & Shop Info -->
-      <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-slate-900 flex items-center justify-center text-white font-extrabold shadow-sm">
-          <i data-lucide="store" class="w-5 h-5 text-blue-400"></i>
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-blue-600 flex items-center justify-center text-white font-bold shadow-sm shrink-0">
+          <i data-lucide="store" class="w-4 h-4"></i>
         </div>
-        <div>
-          <div class="flex items-center gap-2">
-            <span class="font-extrabold text-slate-900 text-base sm:text-lg tracking-tight">MOHANA TRADERS</span>
-            <span class="hidden sm:inline-flex px-2 py-0.5 text-[10px] font-bold rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <span class="font-bold text-slate-900 text-[13px] sm:text-[15px] tracking-tight whitespace-nowrap">MOHANA TRADERS</span>
+            <span class="hidden 2xl:inline-flex mt-pill mt-pill-blue">
               Wholesale FMCG
             </span>
           </div>
-          <p class="text-[11px] text-slate-500 font-medium">Tollgate • Samayapuram • Manachanallur</p>
+          <p class="text-[10px] sm:text-[11px] mt-text-muted font-medium truncate max-w-[130px] sm:max-w-[165px] 2xl:max-w-none">Tollgate • Samayapuram • Manachanallur</p>
         </div>
       </div>
 
       <!-- Center Desktop Navigation Tabs -->
-      <nav class="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200/80" aria-label="Main Navigation">
-        <button onclick="switchTab('overview')" data-nav-tab="overview" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm">
+      <nav class="hidden md:flex items-center gap-0.5 mt-nav-pill min-w-0 max-w-full overflow-x-auto" aria-label="Main Navigation">
+        <button type="button" onclick="switchTab('overview')" data-nav-tab="overview" data-active="true" class="mt-nav-btn">
           <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
           <span>Dashboard</span>
         </button>
-        <button onclick="switchTab('daily-goods')" data-nav-tab="daily-goods" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('daily-goods')" data-nav-tab="daily-goods" data-active="false" class="mt-nav-btn">
           <i data-lucide="truck" class="w-4 h-4"></i>
           <span>Daily Goods</span>
         </button>
-        <button onclick="switchTab('pos')" data-nav-tab="pos" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('pos')" data-nav-tab="pos" data-active="false" class="mt-nav-btn">
           <i data-lucide="shopping-cart" class="w-4 h-4"></i>
           <span>Route POS</span>
         </button>
-        <button onclick="switchTab('sales-log')" data-nav-tab="sales-log" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('sales-log')" data-nav-tab="sales-log" data-active="false" class="mt-nav-btn">
           <i data-lucide="clipboard-list" class="w-4 h-4"></i>
           <span>Sales Log</span>
         </button>
-        <button onclick="switchTab('products')" data-nav-tab="products" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('products')" data-nav-tab="products" data-active="false" class="mt-nav-btn">
           <i data-lucide="package" class="w-4 h-4"></i>
           <span>Products</span>
         </button>
-        <button onclick="switchTab('shops')" data-nav-tab="shops" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('shops')" data-nav-tab="shops" data-active="false" class="mt-nav-btn">
           <i data-lucide="store" class="w-4 h-4"></i>
           <span id="nav-shops-label">Shops (212)</span>
         </button>
-        <button onclick="switchTab('suppliers')" data-nav-tab="suppliers" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('suppliers')" data-nav-tab="suppliers" data-active="false" class="mt-nav-btn">
           <i data-lucide="building" class="w-4 h-4"></i>
           <span>Suppliers</span>
         </button>
-        <button onclick="switchTab('settings')" data-nav-tab="settings" class="flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition">
+        <button type="button" onclick="switchTab('settings')" data-nav-tab="settings" data-active="false" class="mt-nav-btn">
           <i data-lucide="sheet" class="w-4 h-4"></i>
           <span>Google Sheet</span>
         </button>
       </nav>
 
       <!-- Right Header Actions (Sync Status, Refresh & Quick Bill Button) -->
-      <div class="flex items-center gap-2">
-        <div class="flex items-center gap-1 bg-slate-50 border border-slate-200/80 rounded-full px-1.5 py-0.5">
-          <div id="live-sync-pill" class="cursor-pointer" onclick="switchTab('settings')" title="Click to view Google Sheet sync settings">
-            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-              <span class="w-2 h-2 rounded-full bg-amber-500"></span>
-              <span class="hidden sm:inline">Offline (Local)</span>
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="flex items-center gap-1 mt-subtle-box rounded-full px-1.5 py-0.5">
+          <div id="live-sync-pill" aria-live="polite" class="cursor-pointer" onclick="switchTab('settings')" title="Click to view Google Sheet sync settings">
+            <span class="mt-pill mt-pill-partial">
+              <span class="mt-pill-dot" aria-hidden="true"></span>
+              <span class="hidden sm:inline">Local</span>
             </span>
           </div>
-          <button type="button" onclick="manualRefresh()" title="Refresh live data from Google Sheet" aria-label="Refresh live data from Google Sheet" class="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-slate-200/60 rounded-full transition active:scale-90">
+          <button type="button" onclick="manualRefresh()" title="Refresh live data from Google Sheet" aria-label="Refresh live data from Google Sheet" class="p-1.5 mt-text-secondary hover:text-slate-900 rounded-full transition active:scale-90">
             <i data-lucide="refresh-cw" id="manual-refresh-icon" class="w-4 h-4" aria-hidden="true"></i>
           </button>
         </div>
 
-        <button type="button" onclick="openQuickSale()" aria-label="New Delivery Bill" class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm transition active:scale-95">
+        <button type="button" onclick="openQuickSale()" aria-label="New Delivery Bill" class="mt-btn-emerald px-3 py-2 text-xs sm:text-sm">
           <i data-lucide="plus-circle" class="w-4 h-4" aria-hidden="true"></i>
           <span class="hidden sm:inline">New Bill</span>
         </button>
@@ -122,37 +122,37 @@
   <!-- MAIN APP CONTAINER -->
   <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
     <div id="main-content">
-      <!-- Dynamically rendered by app.js -->
+      <!-- Dynamically rendered by src/ui/navigation.ui.js -->
     </div>
   </main>
 
   <!-- MOBILE BOTTOM NAVIGATION BAR -->
-  <nav class="mobile-bottom-nav md:hidden fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur-sm border-t border-slate-200 z-40 px-1 py-1 flex items-center justify-between gap-0.5 overflow-x-auto shadow-lg" aria-label="Mobile Navigation">
-    <button type="button" onclick="switchTab('overview')" data-mobile-tab="overview" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[10px] leading-tight py-1 px-0.5 rounded-lg">
+  <nav class="mobile-bottom-nav md:hidden fixed bottom-0 inset-x-0 z-40 px-1 py-1.5 flex items-center justify-between gap-0.5 overflow-x-auto" aria-label="Mobile Navigation">
+    <button type="button" onclick="switchTab('overview')" data-mobile-tab="overview" data-active="true" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="layout-dashboard" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Overview</span>
     </button>
-    <button type="button" onclick="switchTab('daily-goods')" data-mobile-tab="daily-goods" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+    <button type="button" onclick="switchTab('daily-goods')" data-mobile-tab="daily-goods" data-active="false" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="truck" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Daily</span>
     </button>
-    <button type="button" onclick="switchTab('pos')" data-mobile-tab="pos" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+    <button type="button" onclick="switchTab('pos')" data-mobile-tab="pos" data-active="false" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="shopping-cart" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>POS</span>
     </button>
-    <button type="button" onclick="switchTab('sales-log')" data-mobile-tab="sales-log" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+    <button type="button" onclick="switchTab('sales-log')" data-mobile-tab="sales-log" data-active="false" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="clipboard-list" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Log</span>
     </button>
-    <button type="button" onclick="switchTab('products')" data-mobile-tab="products" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+    <button type="button" onclick="switchTab('products')" data-mobile-tab="products" data-active="false" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="package" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Items</span>
     </button>
-    <button type="button" onclick="switchTab('shops')" data-mobile-tab="shops" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+    <button type="button" onclick="switchTab('shops')" data-mobile-tab="shops" data-active="false" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="store" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Shops</span>
     </button>
-    <button type="button" onclick="switchTab('settings')" data-mobile-tab="settings" class="flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900">
+    <button type="button" onclick="switchTab('settings')" data-mobile-tab="settings" data-active="false" class="mt-mobile-tab flex-1 min-w-[44px] min-h-[44px] flex flex-col items-center justify-center text-[10px] leading-tight py-1 px-0.5">
       <i data-lucide="sheet" class="w-5 h-5 mb-0.5" aria-hidden="true"></i>
       <span>Sheet</span>
     </button>
@@ -162,17 +162,25 @@
   <div id="modal-container"></div>
   <dialog id="fresh-list-dialog" closedby="any" aria-labelledby="fresh-dialog-title"></dialog>
 
-  <!-- EMBEDDED SEED DATA & MODULAR APPLICATION ARCHITECTURE -->
+  <!-- EMBEDDED SEED DATA & MODULAR ARCHITECTURE (STRICT LOGIC vs UI SEPARATION) -->
   <script src="seedData.js"></script>
-  <script src="src/core.js"></script>
-  <script src="src/pdf.js"></script>
-  <script src="src/sync.js"></script>
-  <script src="src/session.js"></script>
-  <script src="src/overview.js"></script>
-  <script src="src/inventory.js"></script>
-  <script src="src/pos.js"></script>
-  <script src="src/customers.js"></script>
-  <script src="src/settings.js"></script>
+  <script src="src/logic/core.js"></script>
+  <script src="src/logic/pdf.js"></script>
+  <script src="src/logic/session.js"></script>
+  <script src="src/logic/sync.js"></script>
+  <script src="src/logic/ledger.js"></script>
+  <script src="src/logic/inventory.js"></script>
+  <script src="src/logic/pos.js"></script>
+  <script src="src/logic/customers.js"></script>
+  <script src="src/ui/components.js"></script>
+  <script src="src/ui/receiptCanvas.js"></script>
+  <script src="src/ui/navigation.ui.js"></script>
+  <script src="src/ui/overview.ui.js"></script>
+  <script src="src/ui/saleslog.ui.js"></script>
+  <script src="src/ui/inventory.ui.js"></script>
+  <script src="src/ui/pos.ui.js"></script>
+  <script src="src/ui/customers.ui.js"></script>
+  <script src="src/ui/settings.ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

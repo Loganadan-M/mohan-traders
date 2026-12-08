@@ -1,9 +1,7 @@
 /**
- * MOHANA TRADERS — SHARED REAL-TIME CROSS-DEVICE SESSION MODULE
- * Lightweight client coordinator for thread-locked Apps Script shared session:
- * - Zero instant Google Sheet writes while Shared Session mode is enabled
- * - Idempotent atomic operation IDs (opId) + baseSeq conflict-aware replay
- * - Fast CacheService delta polling across Mobile & Desktop + batch Sheet commit
+ * MOHANA TRADERS — SHARED LIVE SESSION ENGINE LOGIC
+ * Client coordinator for thread-locked Apps Script shared session.
+ * Emits domain events rather than invoking UI renderers directly.
  */
 
 let sharedSessionDeltaPollInFlight = false;
@@ -65,7 +63,8 @@ async function pullSharedSessionDelta(options = {}) {
   if (!url || sharedSessionDeltaPollInFlight) return null;
   sharedSessionDeltaPollInFlight = true;
   try {
-    const u = new URL(url, typeof window !== 'undefined' && window.location ? window.location.origin : 'https://localhost');
+    const origin = (typeof location !== 'undefined' && location.origin) ? location.origin : 'https://localhost';
+    const u = new URL(url, origin);
     u.searchParams.set('action', 'GET_SESSION_DELTA');
     if (options.force) {
       u.searchParams.set('force', '1');
@@ -97,52 +96,48 @@ async function toggleSharedSessionMode(enabled) {
   if (wantEnabled) {
     state.settings.sharedSessionEnabled = true;
     saveToStorage();
-    updateSyncStatusBadge();
-    if (typeof scheduleAdaptivePoll === 'function') scheduleAdaptivePoll();
+    emitEvent('sync:status');
+    emitEvent('sync:schedule');
     if (state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL) {
-      showToast('Enabling Real-Time Shared Session (instant Sheet writes paused)...');
+      emitEvent('toast', { message: 'Enabling Real-Time Shared Session (instant Sheet writes paused)...' });
       await autoSyncFromSheet(false, { forceFresh: true });
     }
-    renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
-    return;
+    emitEvent('session:changed', { enabled: true });
+    return true;
   }
 
-  // Before disabling Shared Session mode, flush uncommitted shared changes to Sheet so nothing is lost
   const pendingOnServer = Number(state.settings.sharedSessionDirtyCount) || 0;
   if (pendingOnServer > 0 && (state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL)) {
     const flushed = await flushSharedSessionToSheet({ interactive: true });
     if (!flushed) {
-      showToast('Resolve pending Sheet commit before switching off Shared Session.', true);
-      renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
-      return;
+      emitEvent('toast', { message: 'Resolve pending Sheet commit before switching off Shared Session.', isError: true });
+      emitEvent('session:changed', { enabled: true });
+      return false;
     }
   }
   state.settings.sharedSessionEnabled = false;
   saveToStorage();
-  updateSyncStatusBadge();
-  if (typeof scheduleAdaptivePoll === 'function') scheduleAdaptivePoll();
-  showToast('Switched to Direct Google Sheet Sync mode.');
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  emitEvent('sync:status');
+  emitEvent('sync:schedule');
+  emitEvent('toast', { message: 'Switched to Direct Google Sheet Sync mode.' });
+  emitEvent('session:changed', { enabled: false });
+  return true;
 }
 
 async function flushSharedSessionToSheet(options = {}) {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) {
-    showToast('Configure a Google Sheet Web App URL first.', true);
+    emitEvent('toast', { message: 'Configure a Google Sheet Web App URL first.', isError: true });
     return false;
   }
 
-  // Push any offline client-side queued ops into the shared session first
   if (Array.isArray(state.pendingSyncQueue) && state.pendingSyncQueue.some(q => q && !q._unsupportedOnBackendVersion)) {
     const pushedOffline = await flushSyncQueue({ interactive: Boolean(options.interactive) });
     if (!pushedOffline) return false;
   }
 
   state.syncStatus = 'syncing';
-  updateSyncStatusBadge();
+  emitEvent('sync:status');
   try {
     const res = await postToGoogleSheet({ action: 'FLUSH_SESSION_TO_SHEET' });
     syncSharedSessionMetaFromResponse(res);
@@ -153,28 +148,26 @@ async function flushSharedSessionToSheet(options = {}) {
     state.syncStatus = 'online';
     state.lastSyncError = null;
     saveToStorage();
-    updateNavCounts();
-    updateSyncStatusBadge();
+    emitEvent('nav:counts');
+    emitEvent('sync:status');
     if (options.interactive !== false) {
       const count = Number(res.flushedCount) || 0;
-      showToast(count > 0 ? `Committed ${count} Shared Session update(s) to Google Sheet!` : 'Google Sheet is already up to date.');
+      emitEvent('toast', {
+        message: count > 0 ? `Committed ${count} Shared Session update(s) to Google Sheet!` : 'Google Sheet is already up to date.'
+      });
     }
-    if (!isInputFocusedInMain()) {
-      renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
-    }
+    emitEvent('sync:data', { forceRenderIfIdle: true });
     return true;
   } catch (err) {
-    console.warn('FLUSH_SESSION_TO_SHEET failed:', err);
+    if (typeof console !== 'undefined' && console.warn) console.warn('FLUSH_SESSION_TO_SHEET failed:', err);
     state.syncStatus = 'error';
     state.lastSyncError = err.message || 'Shared session flush failed';
     saveToStorage();
-    updateSyncStatusBadge();
+    emitEvent('sync:status');
     if (options.interactive !== false) {
-      showToast(`Commit to Sheet failed: ${state.lastSyncError}`, true);
+      emitEvent('toast', { message: `Commit to Sheet failed: ${state.lastSyncError}`, isError: true });
     }
-    renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
+    emitEvent('sync:data', { forceRenderIfSettings: true });
     return false;
   }
 }
@@ -182,11 +175,11 @@ async function flushSharedSessionToSheet(options = {}) {
 async function refreshSharedSessionFromSheet() {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) {
-    showToast('Configure a Google Sheet Web App URL first.', true);
+    emitEvent('toast', { message: 'Configure a Google Sheet Web App URL first.', isError: true });
     return false;
   }
   state.syncStatus = 'syncing';
-  updateSyncStatusBadge();
+  emitEvent('sync:status');
   try {
     const res = await postToGoogleSheet({ action: 'REFRESH_SHARED_SESSION' });
     syncSharedSessionMetaFromResponse(res);
@@ -195,20 +188,29 @@ async function refreshSharedSessionFromSheet() {
     state.lastSyncError = null;
     state.settings.lastSync = new Date().toISOString();
     saveToStorage();
-    updateNavCounts();
-    updateSyncStatusBadge();
-    showToast('Refreshed Shared Session from live Google Sheet (pending ops replayed).');
-    if (!isInputFocusedInMain()) {
-      renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
-    }
+    emitEvent('nav:counts');
+    emitEvent('sync:status');
+    emitEvent('toast', { message: 'Refreshed Shared Session from live Google Sheet (pending ops replayed).' });
+    emitEvent('sync:data', { forceRenderIfIdle: true });
     return true;
   } catch (err) {
     state.syncStatus = 'error';
     state.lastSyncError = err.message || 'Refresh failed';
     saveToStorage();
-    updateSyncStatusBadge();
-    showToast(`Failed refreshing session: ${state.lastSyncError}`, true);
+    emitEvent('sync:status');
+    emitEvent('toast', { message: `Failed refreshing session: ${state.lastSyncError}`, isError: true });
     return false;
   }
 }
+
+Object.assign(MTLogic, {
+  isSharedSessionEnabled,
+  getSharedSessionClientId,
+  generateSessionOpId,
+  buildSharedSessionWirePayload,
+  syncSharedSessionMetaFromResponse,
+  pullSharedSessionDelta,
+  toggleSharedSessionMode,
+  flushSharedSessionToSheet,
+  refreshSharedSessionFromSheet
+});

@@ -11,7 +11,11 @@ const STRICT_BACKEND_V8 = process.argv.includes('--strict');
     assert.strictEqual(r.status, 200, `Expected HTTP 200 from ${LIVE_PAGES_URL}, got ${r.status}`);
     return r.text();
   });
-  assert.ok(html.includes('src/core.js') && html.includes('src/sync.js'), 'GitHub Pages serves modular architecture');
+  assert.ok(
+    (html.includes('src/core.js') && html.includes('src/sync.js')) ||
+    (html.includes('src/logic/core.js') && html.includes('src/ui/components.js')),
+    'GitHub Pages serves modular architecture'
+  );
   console.log('[PASS] LIVE-PAGES: GitHub Pages returns 200 OK with modular script layout.');
 
   const ping = await fetch(`${LIVE_GAS_URL}?action=PING&_t=${Date.now()}`, { cache: 'no-store' }).then(r => r.json());

@@ -6,15 +6,23 @@ const ROOT = path.resolve(__dirname, '..', '..');
 
 const FRONTEND_FILES = [
   'seedData.js',
-  path.join('src', 'core.js'),
-  path.join('src', 'pdf.js'),
-  path.join('src', 'sync.js'),
-  path.join('src', 'session.js'),
-  path.join('src', 'overview.js'),
-  path.join('src', 'inventory.js'),
-  path.join('src', 'pos.js'),
-  path.join('src', 'customers.js'),
-  path.join('src', 'settings.js'),
+  path.join('src', 'logic', 'core.js'),
+  path.join('src', 'logic', 'pdf.js'),
+  path.join('src', 'logic', 'session.js'),
+  path.join('src', 'logic', 'sync.js'),
+  path.join('src', 'logic', 'ledger.js'),
+  path.join('src', 'logic', 'inventory.js'),
+  path.join('src', 'logic', 'pos.js'),
+  path.join('src', 'logic', 'customers.js'),
+  path.join('src', 'ui', 'components.js'),
+  path.join('src', 'ui', 'receiptCanvas.js'),
+  path.join('src', 'ui', 'navigation.ui.js'),
+  path.join('src', 'ui', 'overview.ui.js'),
+  path.join('src', 'ui', 'saleslog.ui.js'),
+  path.join('src', 'ui', 'inventory.ui.js'),
+  path.join('src', 'ui', 'pos.ui.js'),
+  path.join('src', 'ui', 'customers.ui.js'),
+  path.join('src', 'ui', 'settings.ui.js'),
   'app.js'
 ];
 

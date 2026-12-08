@@ -1,113 +1,49 @@
 /**
- * MOHANA TRADERS — APPLICATION ROUTER, ADAPTIVE SESSION POLLING & LIFECYCLE ORCHESTRATOR
- * Entry module: Tab routing, view switching, mobile background flush, cross-tab storage sync,
- * and adaptive foreground sync scheduling.
+ * MOHANA TRADERS — APPLICATION BOOTSTRAP & GLOBAL LIFECYCLE ORCHESTRATOR
+ * Wires DOM/window events, keyboard shortcuts, and reactive UI subscriptions.
+ * Routing & view rendering live in src/ui/navigation.ui.js.
  */
 
-let adaptivePollTimer = null;
-
-function switchTab(tabName, options = {}) {
-  const normalizedTab = normalizeTabName(tabName);
-  state.currentTab = normalizedTab;
-
-  if (!options.skipHashUpdate && typeof window !== 'undefined' && window.location) {
-    const targetHash = '#' + normalizedTab;
-    if (window.location.hash !== targetHash) {
-      try {
-        window.location.hash = targetHash;
-      } catch (e) {
-        // Ignore hash errors in restricted test contexts
-      }
-    }
-  }
-
-  document.querySelectorAll('[data-nav-tab]').forEach(el => {
-    const tab = el.getAttribute('data-nav-tab');
-    if (tab === normalizedTab) {
-      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm';
-    } else {
-      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition';
-    }
-  });
-
-  document.querySelectorAll('[data-mobile-tab]').forEach(el => {
-    const tab = el.getAttribute('data-mobile-tab');
-    if (tab === normalizedTab) {
-      el.className = 'flex-1 min-w-[44px] flex flex-col items-center justify-center text-blue-600 font-semibold text-[10px] leading-tight py-1 px-0.5 rounded-lg';
-    } else {
-      el.className = 'flex-1 min-w-[44px] flex flex-col items-center justify-center text-slate-500 font-medium text-[10px] leading-tight py-1 px-0.5 rounded-lg hover:text-slate-900';
-    }
-  });
-
-  renderCurrentTab();
-
-  if (window.lucide) {
-    window.lucide.createIcons();
-  }
-
-  saveToStorage();
+function isEditableKeyboardTarget(target) {
+  if (!target) return false;
+  const tag = (target.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return Boolean(target.isContentEditable);
 }
 
-function renderCurrentTab() {
-  const container = document.getElementById('main-content');
-  if (!container) return;
+function handleGlobalKeydown(e) {
+  if (!e) return;
 
-  switch (state.currentTab) {
-    case 'overview':
-      container.innerHTML = renderOverviewView();
-      break;
-    case 'pos':
-      container.innerHTML = renderPOSView();
-      setupPOSEvents();
-      break;
-    case 'daily-goods':
-    case 'daily-load':
-      container.innerHTML = renderDailyGoodsView();
-      break;
-    case 'sales-log':
-      container.innerHTML = renderSalesLogView();
-      break;
-    case 'products':
-      container.innerHTML = renderProductsView();
-      break;
-    case 'shops':
-      container.innerHTML = renderShopsView();
-      break;
-    case 'suppliers':
-      container.innerHTML = renderSuppliersView();
-      break;
-    case 'settings':
-      container.innerHTML = renderSettingsView();
-      break;
-    default:
-      container.innerHTML = renderOverviewView();
+  if (e.key === 'Escape') {
+    closeAllDialogsAndModals();
+    return;
   }
-}
 
-/**
- * Adaptive polling: 8s (Direct) / 3s (Shared Session) on visible tabs for fast reflection,
- * backing off up to 120s on offline/errors to save mobile battery and bandwidth.
- */
-function scheduleAdaptivePoll() {
-  if (adaptivePollTimer) clearTimeout(adaptivePollTimer);
-  const sharedFastMode = typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled();
-  const baseInterval = sharedFastMode ? 3000 : 8000;
-  const backoffMultiplier = Math.min(4, Math.pow(2, Math.max(0, consecutiveSyncFailures - 1)));
-  const delayMs = consecutiveSyncFailures > 0 ? 30000 * backoffMultiplier : baseInterval;
-  adaptivePollTimer = setTimeout(async () => {
-    if (document.visibilityState === 'visible' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      await autoSyncFromSheet(true);
+  // '/' focuses the active view's primary search box when not already typing
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (isEditableKeyboardTarget(e.target || (typeof document !== 'undefined' ? document.activeElement : null))) {
+      return;
     }
-    scheduleAdaptivePoll();
-  }, delayMs);
+    if (typeof focusActiveTabSearch === 'function' && focusActiveTabSearch()) {
+      e.preventDefault();
+    }
+    return;
+  }
+
+  // Ctrl+Enter / Cmd+Enter submits the active Route POS checkout when no dialog is open
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (state.currentTab !== 'pos') return;
+    const modalContainer = typeof document !== 'undefined' ? document.getElementById('modal-container') : null;
+    if (modalContainer && modalContainer.innerHTML && modalContainer.innerHTML.trim()) return;
+    e.preventDefault();
+    if (typeof completeSale === 'function') {
+      completeSale('print');
+    }
+  }
 }
 
 function setupEventListeners() {
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeAllDialogsAndModals();
-    }
-  });
+  window.addEventListener('keydown', handleGlobalKeydown);
 
   window.addEventListener('hashchange', () => {
     const targetTab = getTabFromHash();
@@ -137,9 +73,12 @@ function setupEventListeners() {
 }
 
 function initApp() {
+  if (typeof setupUIEventSubscriptions === 'function') {
+    setupUIEventSubscriptions();
+  }
   loadFromStorage();
   const initialHashTab = getTabFromHash();
-  if (window.location && window.location.hash) {
+  if (window.location && window.location.hash && initialHashTab) {
     state.currentTab = initialHashTab;
   }
   setupEventListeners();

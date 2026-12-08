@@ -1,10 +1,15 @@
 /**
- * MOHANA TRADERS — GOOGLE SHEETS SYNC ENGINE & OFFLINE QUEUE
- * Domain module: Offline write coalescing, queue flushing, backward-compatible fallbacks,
- * remote payload reconciliation, payments/suppliers sync, and adaptive mobile background polling.
+ * MOHANA TRADERS — PURE GOOGLE SHEETS SYNC & OFFLINE QUEUE ENGINE
+ * Zero DOM/UI dependencies: communicates state & notifications via MTLogic event bus.
  */
 
 let consecutiveSyncFailures = 0;
+let isPullingFromSheet = false;
+let activePullPromise = null;
+let activeFlushPromise = null;
+let currentAttemptedSyncIds = new Set();
+let lastFlushNeedsFullPull = false;
+let backgroundPollCounter = 0;
 
 function applyFetchTimeout(fetchOpts, timeoutMs = 20000) {
   if (typeof AbortController === 'undefined' || !fetchOpts || fetchOpts.signal) {
@@ -49,9 +54,6 @@ async function postToGoogleSheet(payload, options = {}) {
   return result;
 }
 
-/**
- * Coalesce redundant offline writes cleanly and propagate Shop ID changes across queued sales/payments.
- */
 function enqueueSyncPayload(payload, options = {}) {
   if (!Array.isArray(state.pendingSyncQueue)) {
     state.pendingSyncQueue = [];
@@ -70,6 +72,7 @@ function enqueueSyncPayload(payload, options = {}) {
       if (payload.stock !== undefined) queuedAdd.payload.product.stock = payload.stock;
       queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
       saveToStorage();
+      emitEvent('sync:status');
       return;
     }
     state.pendingSyncQueue = state.pendingSyncQueue.filter(
@@ -87,6 +90,7 @@ function enqueueSyncPayload(payload, options = {}) {
       queuedAdd.payload.product.stock = payload.stock;
       queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
       saveToStorage();
+      emitEvent('sync:status');
       return;
     }
     const queuedPrice = state.pendingSyncQueue.find(
@@ -98,6 +102,7 @@ function enqueueSyncPayload(payload, options = {}) {
       queuedPrice.payload.stock = payload.stock;
       queuedPrice.successMessage = options.successMessage || queuedPrice.successMessage;
       saveToStorage();
+      emitEvent('sync:status');
       return;
     }
     state.pendingSyncQueue = state.pendingSyncQueue.filter(
@@ -132,6 +137,7 @@ function enqueueSyncPayload(payload, options = {}) {
         existing.successMessage = options.successMessage || existing.successMessage;
       }
       saveToStorage();
+      emitEvent('sync:status');
       return;
     }
   } else if (payload.action === 'RESET_DAILY_GOODS') {
@@ -143,7 +149,6 @@ function enqueueSyncPayload(payload, options = {}) {
     const oldKey = normalizeShopKey(payload.oldShopKey || payload.shop.oldShopKey || payload.shop.shopKey);
     const newKey = normalizeShopKey(payload.newShopKey || payload.shop.newShopKey || payload.shop.shopKey);
 
-    // Keep any unattempted offline sales/payments in queue aligned with updated Shop ID & details
     state.pendingSyncQueue.forEach(q => {
       if (!q || currentAttemptedSyncIds.has(q.id) || !q.payload) return;
       if (q.payload.action === 'RECORD_SALE' && q.payload.sale) {
@@ -176,6 +181,7 @@ function enqueueSyncPayload(payload, options = {}) {
       queuedAdd.payload.shop = { ...queuedAdd.payload.shop, ...payload.shop };
       queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
       saveToStorage();
+      emitEvent('sync:status');
       return;
     }
 
@@ -194,6 +200,7 @@ function enqueueSyncPayload(payload, options = {}) {
       delete existingUpdate._unsupportedOnBackendVersion;
       existingUpdate.successMessage = options.successMessage || existingUpdate.successMessage;
       saveToStorage();
+      emitEvent('sync:status');
       return;
     }
   } else if (payload.action === 'SYNC_ALL') {
@@ -209,6 +216,7 @@ function enqueueSyncPayload(payload, options = {}) {
     successMessage: options.successMessage || ''
   });
   saveToStorage();
+  emitEvent('sync:status');
 }
 
 async function syncDiffFallbackToSheet() {
@@ -297,7 +305,6 @@ function applyRemotePayloadToState(result) {
       return (lp && lp.unit && lp.unit !== 'pkt') ? { ...rp, unit: lp.unit } : rp;
     });
 
-    // Sync active POS cart item rates if Sheet catalog rates changed while cashier is billing
     if (Array.isArray(state.cart) && state.cart.length > 0) {
       const remoteProdByNorm = new Map(state.products.map(p => [normalizeProductName(p.name), p]));
       let priceAdjusted = false;
@@ -308,8 +315,8 @@ function applyRemotePayloadToState(result) {
           priceAdjusted = true;
         }
       });
-      if (priceAdjusted && typeof showToast === 'function' && state.currentTab === 'pos') {
-        showToast('Product rates updated from Google Sheet — cart totals refreshed.');
+      if (priceAdjusted && state.currentTab === 'pos') {
+        emitEvent('toast', { message: 'Product rates updated from Google Sheet — cart totals refreshed.' });
       }
     }
   }
@@ -519,14 +526,14 @@ function flushSyncQueue(options = {}) {
 
   activeFlushPromise = (async () => {
     state.syncStatus = 'syncing';
-    updateSyncStatusBadge();
+    emitEvent('sync:status');
 
     const failedThisRun = [];
     const deferredUnsupported = [];
-    const attemptedIds = new Set();
-    currentAttemptedSyncIds = attemptedIds;
-    lastFlushNeedsFullPull = false;
+    const attemptedIds = currentAttemptedSyncIds;
+    attemptedIds.clear();
     let lastErrorMsg = null;
+    lastFlushNeedsFullPull = false;
     let lastSuccessRes = null;
 
     try {
@@ -579,12 +586,14 @@ function flushSyncQueue(options = {}) {
               try {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
               } catch (dtErr) {
-                console.warn('Legacy Daily Taken follow-up notice:', dtErr);
+                if (typeof console !== 'undefined' && console.warn) {
+                  console.warn('Legacy Daily Taken follow-up notice:', dtErr);
+                }
               }
             }
             state.settings.lastSync = new Date().toISOString();
             if (options.interactive && entry.successMessage) {
-              showToast(entry.successMessage);
+              emitEvent('toast', { message: entry.successMessage });
             }
           } catch (err) {
             const msg = String((err && err.message) || 'Sync failed');
@@ -594,7 +603,7 @@ function flushSyncQueue(options = {}) {
                 await syncDiffFallbackToSheet();
                 state.settings.lastSync = new Date().toISOString();
                 if (options.interactive) {
-                  showToast('Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.');
+                  emitEvent('toast', { message: 'Synced changes to sheet! Re-deploy Code.gs in Apps Script for 1-click full sync.' });
                 }
                 continue;
               } catch (fallbackErr) {
@@ -609,7 +618,7 @@ function flushSyncQueue(options = {}) {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
                 state.settings.lastSync = new Date().toISOString();
                 if (options.interactive) {
-                  showToast('Synced Daily Goods via fallback. Re-deploy Code.gs for Warehouse Stock sync.');
+                  emitEvent('toast', { message: 'Synced Daily Goods via fallback. Re-deploy Code.gs for Warehouse Stock sync.' });
                 }
                 continue;
               } catch (fallbackErr) {
@@ -640,17 +649,16 @@ function flushSyncQueue(options = {}) {
                 }
               }
             }
-            // Non-blocking compatibility: defer actions unknown on older Apps Script versions without wedging sync
             if (['UPDATE_SHOP', 'ADD_SUPPLIER'].includes(entry.payload.action) && /Unknown action/i.test(msg)) {
               entry._unsupportedOnBackendVersion = knownVer || 6;
               state.backendUnsupportedAction = entry.payload.action;
               deferredUnsupported.push(entry);
               if (options.interactive) {
-                showToast(`Saved locally. Deploy latest Code.gs in Apps Script to sync ${entry.payload.action} to Google Sheet.`, true);
+                emitEvent('toast', { message: `Saved locally. Deploy latest Code.gs in Apps Script to sync ${entry.payload.action} to Google Sheet.`, isError: true });
               }
               continue;
             }
-            console.error('Google Sheet push error:', err);
+            if (typeof console !== 'undefined' && console.error) console.error('Google Sheet push error:', err);
             lastErrorMsg = msg;
             failedThisRun.push(entry);
           }
@@ -671,8 +679,8 @@ function flushSyncQueue(options = {}) {
           applyRemotePayloadToState(lastSuccessRes);
         }
         saveToStorage();
-        updateNavCounts();
-        updateSyncStatusBadge();
+        emitEvent('nav:counts');
+        emitEvent('sync:status');
         const hasRemoteStateArrays = Boolean(
           lastSuccessRes && (
             Array.isArray(lastSuccessRes.products) ||
@@ -682,9 +690,12 @@ function flushSyncQueue(options = {}) {
             Array.isArray(lastSuccessRes.payments)
           )
         );
-        if (lastSuccessRes && !lastFlushNeedsFullPull && !isInputFocusedInMain() && (hasRemoteStateArrays || state.currentTab === 'settings')) {
-          renderCurrentTab();
-          if (window.lucide) window.lucide.createIcons();
+        if (lastSuccessRes && !lastFlushNeedsFullPull) {
+          emitEvent('sync:data', {
+            silent: true,
+            forceRenderIfIdle: hasRemoteStateArrays,
+            forceRenderIfSettings: true
+          });
         }
         return true;
       }
@@ -693,14 +704,11 @@ function flushSyncQueue(options = {}) {
       state.lastSyncError = lastErrorMsg;
       state.syncStatus = 'error';
       saveToStorage();
-      updateSyncStatusBadge();
+      emitEvent('sync:status');
       if (options.interactive && lastErrorMsg) {
-        showToast(`Google Sheet sync error: ${lastErrorMsg}`, true);
+        emitEvent('toast', { message: `Google Sheet sync error: ${lastErrorMsg}`, isError: true });
       }
-      if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
-        renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
-      }
+      emitEvent('sync:data', { forceRenderIfSettings: true });
       return false;
     } finally {
       currentAttemptedSyncIds = new Set();
@@ -711,20 +719,14 @@ function flushSyncQueue(options = {}) {
   return activeFlushPromise;
 }
 
-/**
- * Flush queued changes quietly when mobile browser backgrounds or unloads the tab.
- */
 function flushQueueOnBackground() {
   if (!state.pendingSyncQueue || state.pendingSyncQueue.length === 0) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   flushSyncQueue({ interactive: false, keepalive: true });
 }
 
-async function saveAndTestConnection() {
-  const input = document.getElementById('google-sheet-url-input');
-  if (!input) return;
-
-  const url = input.value.trim();
+async function saveConnectionUrlLogic(rawUrl) {
+  const url = String(rawUrl || '').trim();
   state.settings.googleSheetUrl = url;
   state.backendUnsupportedAction = null;
   (state.pendingSyncQueue || []).forEach(q => {
@@ -734,14 +736,14 @@ async function saveAndTestConnection() {
 
   if (!url) {
     state.syncStatus = 'offline';
-    updateSyncStatusBadge();
-    showToast('Cleared Web App URL. Operating in Local Cache mode.');
-    return;
+    emitEvent('sync:status');
+    emitEvent('toast', { message: 'Cleared Web App URL. Operating in Local Cache mode.' });
+    return true;
   }
 
-  showToast('Testing connection to Google Sheet...');
+  emitEvent('toast', { message: 'Testing connection to Google Sheet...' });
   state.syncStatus = 'syncing';
-  updateSyncStatusBadge();
+  emitEvent('sync:status');
 
   try {
     const res = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=PING&_t=' + Date.now(), applyFetchTimeout({
@@ -766,22 +768,21 @@ async function saveAndTestConnection() {
       if (result.sheetName) state.settings.liveSheetName = result.sheetName;
       if (result.version !== undefined) state.settings.backendVersion = Number(result.version);
       saveToStorage();
-      updateSyncStatusBadge();
-      showToast('Connected! Syncing latest live data...');
+      emitEvent('sync:status');
+      emitEvent('toast', { message: 'Connected! Syncing latest live data...' });
       await autoSyncFromSheet(true, { forceFresh: true });
-      if (state.currentTab === 'settings') {
-        renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
-      }
+      emitEvent('sync:data', { forceRenderIfSettings: true });
+      return true;
     } else {
       throw new Error(result.message || 'Connection test failed');
     }
   } catch (err) {
-    console.error('Connection test failed:', err);
+    if (typeof console !== 'undefined' && console.error) console.error('Connection test failed:', err);
     state.syncStatus = 'error';
     saveToStorage();
-    updateSyncStatusBadge();
-    showToast(`Failed to connect: ${err.message}`, true);
+    emitEvent('sync:status');
+    emitEvent('toast', { message: `Failed to connect: ${err.message}`, isError: true });
+    return false;
   }
 }
 
@@ -797,7 +798,7 @@ async function syncWithGoogleSheet(payload, options = {}) {
 }
 
 async function retryPendingSync() {
-  showToast('Retrying pending Google Sheet sync...');
+  emitEvent('toast', { message: 'Retrying pending Google Sheet sync...' });
   (state.pendingSyncQueue || []).forEach(q => {
     if (q && q._unsupportedOnBackendVersion) delete q._unsupportedOnBackendVersion;
   });
@@ -849,7 +850,9 @@ async function autoSyncFromSheet(silent = false, options = {}) {
         await flushSyncQueue({ interactive: !silent });
         if (hasPendingCatalogWrites()) {
           if (!silent) {
-            alert(`Could not sync ${state.pendingSyncQueue.length} local change(s) to Google Sheet yet.\n${state.lastSyncError || 'Please check your internet connection and Web App deployment.'}`);
+            emitEvent('alert', {
+              message: `Could not sync ${state.pendingSyncQueue.length} local change(s) to Google Sheet yet.\n${state.lastSyncError || 'Please check your internet connection and Web App deployment.'}`
+            });
           }
           return;
         }
@@ -859,7 +862,7 @@ async function autoSyncFromSheet(silent = false, options = {}) {
       if (!activeUrl) return;
 
       state.syncStatus = 'syncing';
-      updateSyncStatusBadge();
+      emitEvent('sync:status');
 
       const sharedMode = typeof isSharedSessionEnabled === 'function' &&
         isSharedSessionEnabled() &&
@@ -903,7 +906,7 @@ async function autoSyncFromSheet(silent = false, options = {}) {
           if (state.syncStatus === 'online') state.lastSyncError = null;
           state.settings.lastSync = new Date().toISOString();
           saveToStorage();
-          updateSyncStatusBadge();
+          emitEvent('sync:status');
           return;
         }
 
@@ -914,26 +917,23 @@ async function autoSyncFromSheet(silent = false, options = {}) {
         if (state.syncStatus === 'online') state.lastSyncError = null;
         state.settings.lastSync = new Date().toISOString();
         saveToStorage();
-        updateNavCounts();
-        updateSyncStatusBadge();
+        emitEvent('nav:counts');
+        emitEvent('sync:status');
 
-        if (!silent || !isInputFocusedInMain()) {
-          renderCurrentTab();
-          if (window.lucide) window.lucide.createIcons();
-        }
+        emitEvent('sync:data', { silent, forceRenderIfIdle: true, forceRenderNow: !silent });
         if (!silent) {
-          showToast('Successfully refreshed latest data from Google Sheet!');
+          emitEvent('toast', { message: 'Successfully refreshed latest data from Google Sheet!' });
         }
       } else {
         throw new Error(result.message || 'Fetch failed');
       }
     } catch (err) {
       consecutiveSyncFailures++;
-      console.warn('Auto-sync notice:', err);
+      if (typeof console !== 'undefined' && console.warn) console.warn('Auto-sync notice:', err);
       state.syncStatus = hasPendingCatalogWrites() ? 'error' : 'offline';
-      updateSyncStatusBadge();
+      emitEvent('sync:status');
       if (!silent) {
-        alert('Could not sync with Google Sheet. Please check internet connection.');
+        emitEvent('alert', { message: 'Could not sync with Google Sheet. Please check internet connection.' });
       }
     } finally {
       isPullingFromSheet = false;
@@ -948,19 +948,8 @@ async function syncAllFromSheet() {
   await autoSyncFromSheet(false);
 }
 
-function manualRefresh() {
-  consecutiveSyncFailures = 0;
-  const icon = document.getElementById('manual-refresh-icon');
-  if (icon) icon.classList.add('animate-spin');
-  autoSyncFromSheet(false).finally(() => {
-    setTimeout(() => {
-      if (icon) icon.classList.remove('animate-spin');
-    }, 800);
-  });
-}
-
 function pushAllToSheet() {
-  showToast('Pushing local data to Google Sheet...');
+  emitEvent('toast', { message: 'Pushing local data to Google Sheet...' });
   syncWithGoogleSheet(
     {
       action: 'SYNC_ALL',
@@ -976,10 +965,10 @@ function pushAllToSheet() {
 async function setupSheetHeadersInGoogleSheet() {
   const url = state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL;
   if (!url) {
-    showToast('Configure your Google Sheet Web App URL first.', true);
+    emitEvent('toast', { message: 'Configure your Google Sheet Web App URL first.', isError: true });
     return;
   }
-  showToast('Setting proper column names across all Google Sheet tabs...');
+  emitEvent('toast', { message: 'Setting proper column names across all Google Sheet tabs...' });
   try {
     const res = await postToGoogleSheet({ action: 'SETUP_HEADERS' });
     state.settings.lastSync = new Date().toISOString();
@@ -987,38 +976,30 @@ async function setupSheetHeadersInGoogleSheet() {
     state.syncStatus = 'online';
     state.lastSyncError = null;
     saveToStorage();
-    updateSyncStatusBadge();
+    emitEvent('sync:status');
     const tabCount = Array.isArray(res.sheets) ? res.sheets.length : 5;
-    showToast(`All ${tabCount} sheet tab headers verified & updated!`);
+    emitEvent('toast', { message: `All ${tabCount} sheet tab headers verified & updated!` });
     await autoSyncFromSheet(true, { forceFresh: true });
   } catch (err) {
-    console.warn('SETUP_HEADERS notice:', err);
-    showToast(`Could not setup headers: ${err.message}. Re-deploy Code.gs in Apps Script first.`, true);
+    if (typeof console !== 'undefined' && console.warn) console.warn('SETUP_HEADERS notice:', err);
+    emitEvent('toast', { message: `Could not setup headers: ${err.message}. Re-deploy Code.gs in Apps Script first.`, isError: true });
   }
 }
 
-function updateSyncStatusBadge() {
-  const pill = document.getElementById('live-sync-pill');
-  if (!pill) return;
-  const pendingCount = (state.pendingSyncQueue || []).length;
-  const blockingCount = (state.pendingSyncQueue || []).filter(q => q && !q._unsupportedOnBackendVersion).length;
-  const sharedActive = typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled();
-  const dirtySheetCount = sharedActive ? (Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) : 0;
-  const sessionSeq = sharedActive ? (Number(state.settings && state.settings.sharedSessionSeq) || 0) : 0;
-
-  if (state.syncStatus === 'syncing') {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200"><span class="w-2 h-2 rounded-full bg-blue-500 animate-sync"></span>${sharedActive ? 'Syncing Session...' : 'Syncing Sheet...'}</span>`;
-  } else if (state.syncStatus === 'error' || blockingCount > 0) {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-2 h-2 rounded-full bg-rose-500"></span>${blockingCount > 0 ? `Sync Pending (${blockingCount})` : 'Sync Error'}</span>`;
-  } else if (state.syncStatus === 'online') {
-    if (sharedActive) {
-      const sheetLabel = dirtySheetCount > 0 ? `${dirtySheetCount} Unsaved to Sheet` : 'Sheet Clean';
-      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"><span class="w-2 h-2 rounded-full bg-indigo-500 animate-sync"></span>Live #${sessionSeq} • ${sheetLabel}</span>`;
-    } else {
-      const note = pendingCount > 0 ? ' (Code.gs Update Needed)' : '';
-      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Sheet Synced${note}</span>`;
-    }
-  } else {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200"><span class="w-2 h-2 rounded-full bg-amber-500"></span>Offline (Local)</span>`;
-  }
-}
+Object.assign(MTLogic, {
+  applyFetchTimeout,
+  postToGoogleSheet,
+  enqueueSyncPayload,
+  syncDiffFallbackToSheet,
+  applyRemotePayloadToState,
+  flushSyncQueue,
+  flushQueueOnBackground,
+  saveConnectionUrlLogic,
+  syncWithGoogleSheet,
+  retryPendingSync,
+  hasPendingCatalogWrites,
+  autoSyncFromSheet,
+  syncAllFromSheet,
+  pushAllToSheet,
+  setupSheetHeadersInGoogleSheet
+});

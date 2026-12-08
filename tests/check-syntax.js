@@ -7,15 +7,23 @@ const ROOT = path.resolve(__dirname, '..');
 
 const EXPECTED_SCRIPT_ORDER = [
   'seedData.js',
-  'src/core.js',
-  'src/pdf.js',
-  'src/sync.js',
-  'src/session.js',
-  'src/overview.js',
-  'src/inventory.js',
-  'src/pos.js',
-  'src/customers.js',
-  'src/settings.js',
+  'src/logic/core.js',
+  'src/logic/pdf.js',
+  'src/logic/session.js',
+  'src/logic/sync.js',
+  'src/logic/ledger.js',
+  'src/logic/inventory.js',
+  'src/logic/pos.js',
+  'src/logic/customers.js',
+  'src/ui/components.js',
+  'src/ui/receiptCanvas.js',
+  'src/ui/navigation.ui.js',
+  'src/ui/overview.ui.js',
+  'src/ui/saleslog.ui.js',
+  'src/ui/inventory.ui.js',
+  'src/ui/pos.ui.js',
+  'src/ui/customers.ui.js',
+  'src/ui/settings.ui.js',
   'app.js'
 ];
 
@@ -34,6 +42,30 @@ for (const relPath of JS_FILES) {
     console.error(`Syntax error in ${relPath}: ${err.message}`);
     process.exit(1);
   }
+}
+
+// Strict Logic/UI architectural boundary enforcement
+const LOGIC_FORBIDDEN_RE = /\bdocument\.|\.innerHTML\b|\.insertAdjacentHTML\b|\bwindow\.(?:alert|confirm|open)\b|\brender[A-Z]\w*\s*\(/g;
+for (const relPath of EXPECTED_SCRIPT_ORDER.filter(p => p.startsWith('src/logic/'))) {
+  const code = fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+  const matches = code.match(LOGIC_FORBIDDEN_RE);
+  assert.strictEqual(
+    matches,
+    null,
+    `Architectural boundary violation in ${relPath}: forbidden DOM/UI references found: ${(matches || []).join(', ')}`
+  );
+}
+
+// Strict CSS Token enforcement in src/ui/* (zero hardcoded hex color literals)
+const UI_HEX_RE = /#[0-9a-fA-F]{3,8}\b/g;
+for (const relPath of EXPECTED_SCRIPT_ORDER.filter(p => p.startsWith('src/ui/'))) {
+  const code = fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+  const matches = code.match(UI_HEX_RE);
+  assert.strictEqual(
+    matches,
+    null,
+    `Token system violation in ${relPath}: hardcoded hex literal(s) found: ${(matches || []).join(', ')}`
+  );
 }
 
 const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');

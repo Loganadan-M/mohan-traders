@@ -225,7 +225,7 @@ function extractCardVal(text, label) {
 
     // E2E-05: 12-Col Sales Log UI + 13-Col Sheet Migration (separate Total vs Net Payable)
     await cdp.eval(`document.querySelector('[data-nav-tab="sales-log"]').click()`);
-    const slHeaders = await cdp.eval(`Array.from(document.querySelectorAll('#sales-log-table thead th')).map(th => th.innerText.trim())`);
+    const slHeaders = await cdp.eval(`Array.from(document.querySelectorAll('#sales-log-table thead th')).map(th => th.textContent.trim())`);
     assert.strictEqual(slHeaders.length, 12);
     assert.ok(slHeaders.includes('Total (₹)') && slHeaders.includes('Net Payable (₹)'));
     const slSheet = sheetsMap['SALES LOG']._rows;
@@ -949,7 +949,7 @@ function extractCardVal(text, label) {
       const ov = document.getElementById('main-content').innerText;
       const bills = getMergedBills().filter(s => isSameCalendarDay(s.date, getSyncedNow()));
       const prodSum = bills.reduce((a, s) => a + getBillProductSales(s), 0);
-      const bHeaders = Array.from(document.querySelectorAll('#home-bills-table thead th')).map(th => th.innerText.trim());
+      const bHeaders = Array.from(document.querySelectorAll('#home-bills-table thead th')).map(th => th.textContent.trim());
       return { ov, prodSum, bHeaders };
     })()`);
     const expectedAddedSales = roundMoneyDiff(e22Info.rate * 5);
@@ -1069,6 +1069,104 @@ function extractCardVal(text, label) {
       assert.ok(!r.date.includes('GMT') && !r.date.includes('.000Z'), 'No raw GMT/UTC string exposed in Sales Log: ' + r.date);
     });
     passLog('E2E-25', 'Sales Log renders latest purchase on top with IST (+05:30) formatting in Chromium');
+
+    // E2E-26: Editorial design tokens, POS keyboard shortcuts (/, Enter, Ctrl+Enter, Esc) & multi-viewport zero overflow + visual screenshots
+    const screenshotDir = process.env.E2E_SCREENSHOT_DIR || '';
+    const captureShot = async (name) => {
+      if (!screenshotDir) return;
+      const fsMod = require('fs');
+      const pathMod = require('path');
+      if (!fsMod.existsSync(screenshotDir)) fsMod.mkdirSync(screenshotDir, { recursive: true });
+      const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fsMod.writeFileSync(pathMod.join(screenshotDir, name), Buffer.from(res.data, 'base64'));
+    };
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.eval(`switchTab('overview')`);
+    await new Promise(r => setTimeout(r, 150));
+    const tokenAudit = await cdp.eval(`(() => {
+      const rootStyle = getComputedStyle(document.documentElement);
+      const bodyBg = getComputedStyle(document.body).backgroundColor;
+      const primaryBtn = document.querySelector('.mt-btn-primary');
+      const emeraldBtn = document.querySelector('.mt-btn-emerald');
+      const primaryBg = primaryBtn ? getComputedStyle(primaryBtn).backgroundColor : '';
+      const emeraldBg = emeraldBtn ? getComputedStyle(emeraldBtn).backgroundColor : '';
+      return {
+        bgCanvasTok: rootStyle.getPropertyValue('--bg-canvas').trim(),
+        brandPrimaryTok: rootStyle.getPropertyValue('--brand-primary').trim(),
+        bodyBg,
+        primaryBg,
+        emeraldBg,
+        overflowDesktopOverview: document.documentElement.scrollWidth - window.innerWidth
+      };
+    })()`);
+    assert.strictEqual(tokenAudit.bgCanvasTok, '#F1F5F9', 'Canvas CSS variable matches vibrant slate palette');
+    assert.strictEqual(tokenAudit.brandPrimaryTok, '#2563EB', 'Brand primary CSS variable is vibrant Royal Blue');
+    assert.strictEqual(tokenAudit.bodyBg, 'rgb(241, 245, 249)', 'Body renders clean #F1F5F9 slate canvas');
+    assert.strictEqual(tokenAudit.emeraldBg, 'rgb(5, 150, 105)', 'Primary + New Bill button renders vibrant Emerald #059669');
+    assert.ok(tokenAudit.overflowDesktopOverview <= 1, 'Desktop Overview fits with zero horizontal overflow');
+    await captureShot('desktop_overview.png');
+
+    await cdp.eval(`switchTab('shops')`);
+    await new Promise(r => setTimeout(r, 150));
+    const shopsOverflowDesk = await cdp.eval(`document.documentElement.scrollWidth - window.innerWidth`);
+    assert.ok(shopsOverflowDesk <= 1, 'Desktop Shops fits with zero horizontal overflow');
+    await captureShot('desktop_shops.png');
+
+    // Keyboard shortcuts in live Chromium on POS
+    await cdp.eval(`(() => {
+      state.activeRoute = 'All';
+      state.posCategory = 'All';
+      state.posSearchQuery = '';
+      state.cart = [];
+      const b = state.products.find(x => x.name === '200GM BOOST(B)');
+      if (b) addProductToDailyGoods(b.id, 5);
+      switchTab('pos');
+    })()`);
+    await new Promise(r => setTimeout(r, 150));
+    await captureShot('desktop_pos.png');
+
+    // Press '/' to focus #pos-product-search
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: '/', text: '/', code: 'Slash', windowsVirtualKeyCode: 191 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '/', code: 'Slash', windowsVirtualKeyCode: 191 });
+    const focusedSearchId = await cdp.eval(`document.activeElement ? document.activeElement.id : ''`);
+    assert.strictEqual(focusedSearchId, 'pos-product-search', "'/' key focuses #pos-product-search in live Chromium");
+
+    // Type '200GM' into search, press Enter to quick-add item, then Ctrl+Enter to save & print receipt, then Escape to close
+    await cdp.eval(`filterPOSProducts('200GM')`);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    const afterEnterCart = await cdp.eval(`state.cart.length`);
+    assert.ok(afterEnterCart >= 1, 'Enter on POS product search adds top item to cart');
+
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: 2, windowsVirtualKeyCode: 13 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 2, windowsVirtualKeyCode: 13 });
+    await new Promise(r => setTimeout(r, 150));
+    const receiptAfterCtrlEnter = await cdp.eval(`Boolean(document.getElementById('printable-receipt'))`);
+    assert.strictEqual(receiptAfterCtrlEnter, true, 'Ctrl+Enter completes sale and opens printable receipt dialog');
+
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    const modalAfterEsc = await cdp.eval(`document.getElementById('modal-container').innerHTML.trim()`);
+    assert.strictEqual(modalAfterEsc, '', 'Escape closes modal in live Chromium');
+
+    // Mobile 360x780 visual sweep, 2-per-row KPI grid & zero horizontal overflow check
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    for (const [tabName, shotName] of [['overview', 'mobile_overview.png'], ['pos', 'mobile_pos.png'], ['shops', 'mobile_shops.png']]) {
+      await cdp.eval(`switchTab('${tabName}')`);
+      await new Promise(r => setTimeout(r, 180));
+      const overflowPx = await cdp.eval(`document.documentElement.scrollWidth - window.innerWidth`);
+      assert.ok(overflowPx <= 1, `Mobile 360px ${tabName} has zero horizontal overflow (got ${overflowPx})`);
+      if (tabName === 'overview') {
+        const kpiRects = await cdp.eval(`Array.from(document.querySelectorAll('#overview-kpi-grid > div')).map(el => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, width: r.width }; })`);
+        assert.strictEqual(kpiRects.length, 4, 'Overview shows 4 KPI cards');
+        assert.ok(Math.abs(kpiRects[0].top - kpiRects[1].top) < 6 && kpiRects[1].left > kpiRects[0].left, 'Mobile Overview KPI row 1 shows 2 cards side-by-side');
+        assert.ok(Math.abs(kpiRects[2].top - kpiRects[3].top) < 6 && kpiRects[3].left > kpiRects[2].left, 'Mobile Overview KPI row 2 shows 2 cards side-by-side');
+      }
+      await captureShot(shotName);
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    passLog('E2E-26', 'Editorial tokens, POS keyboard shortcuts & 1280px/360px zero-overflow visual checks verified');
 
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 

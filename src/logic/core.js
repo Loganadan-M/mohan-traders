@@ -1,8 +1,34 @@
 /**
- * MOHANA TRADERS — CORE STATE, SESSION STORAGE, SECURITY & SHOP KEY ENGINE
- * Domain module: Configuration, storage/session persistence, XSS/CSV sanitization,
- * currency/integer helpers, flexible date/clock sync, and Shop ID generation/matching.
+ * MOHANA TRADERS — PURE CORE DOMAIN, EVENT BUS, STORAGE & IST ENGINE
+ * Strictly logic-only: contains zero DOM manipulation or UI markup.
  */
+
+const MTLogic = (typeof globalThis !== 'undefined' ? (globalThis.MTLogic = globalThis.MTLogic || {}) : {});
+const MTUI = (typeof globalThis !== 'undefined' ? (globalThis.MTUI = globalThis.MTUI || {}) : {});
+
+const MTEventListeners = new Map();
+
+function onEvent(eventName, handler) {
+  if (!eventName || typeof handler !== 'function') return () => {};
+  if (!MTEventListeners.has(eventName)) MTEventListeners.set(eventName, new Set());
+  const set = MTEventListeners.get(eventName);
+  set.add(handler);
+  return () => set.delete(handler);
+}
+
+function emitEvent(eventName, payload) {
+  const listeners = MTEventListeners.get(eventName);
+  if (!listeners) return;
+  listeners.forEach(fn => {
+    try {
+      fn(payload);
+    } catch (err) {
+      if (typeof console !== 'undefined' && console.error) {
+        console.error(`Event listener error [${eventName}]:`, err);
+      }
+    }
+  });
+}
 
 // Default Deployed Google Apps Script Web App Endpoint for Mohana Traders
 const LEGACY_GOOGLE_SHEET_URLS = [
@@ -21,7 +47,6 @@ const DEFAULT_SHOP_PHONE = '9092941154';
 const LEGACY_SHOP_PHONES = ['9677353982'];
 const STORAGE_KEY = 'mohan_traders_store_v1';
 
-// Application State (persisted across mobile reloads & cross-tab updates)
 const state = {
   currentTab: 'overview',
   activeRoute: 'All', // 'All' | 'Tollgate' | 'Samayapuram' | 'Manachanallur'
@@ -35,9 +60,11 @@ const state = {
   prodCategory: 'All',
   prodQuery: '',
   shopsDueOnly: false,
-  shopSearchQuery: '',
-  salesLogQuery: '',
   salesLogRoute: 'All',
+  salesLogQuery: '',
+  currentShopId: '',
+  currentShopKey: '',
+  cart: [],
   products: [],
   shops: [],
   dailyTaken: [],
@@ -45,101 +72,81 @@ const state = {
   salesLog: [],
   payments: [],
   suppliers: [],
-  cart: [],
-  currentShopId: '',
-  currentShopKey: '',
   pendingSyncQueue: [],
+  syncStatus: 'offline', // 'offline' | 'syncing' | 'online' | 'error'
   lastSyncError: null,
-  syncStatus: 'idle', // 'idle' | 'syncing' | 'online' | 'offline' | 'error'
   backendUnsupportedAction: null,
   settings: {
     googleSheetUrl: DEFAULT_GOOGLE_SHEET_URL,
-    shopName: 'Mohana Traders',
-    phone: DEFAULT_SHOP_PHONE,
-    address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
-    lastSync: null,
-    dailyListResetAt: null,
-    recentListResetAt: null,
-    serverTimeOffsetMs: 0,
-    liveSheetUrl: null,
-    liveSheetId: null,
-    liveSheetName: null,
-    sheetSyncVersion: null,
-    backendVersion: null,
+    liveSheetUrl: '',
+    liveSheetId: '',
+    liveSheetName: '',
+    sheetSyncVersion: '',
+    backendVersion: 8,
     sharedSessionEnabled: false,
     sharedSessionSeq: 0,
     sharedSessionDirtyCount: 0,
     lastSheetFlushAt: null,
     lastSessionOpAt: null,
-    clientId: ''
+    backendSupportsSharedSession: true,
+    clientId: '',
+    shopName: 'Mohana Traders',
+    phone: DEFAULT_SHOP_PHONE,
+    dailyListResetAt: null,
+    recentListResetAt: null,
+    lastSync: null,
+    serverTimeOffsetMs: 0
   }
 };
 
-let activeFlushPromise = null;
-let currentAttemptedSyncIds = new Set();
-let lastFlushNeedsFullPull = false;
-let isPullingFromSheet = false;
-let activePullPromise = null;
-let backgroundPollCounter = 0;
-let isSubmittingSale = false;
-let isSubmittingPayment = false;
-let toastHideTimer = null;
+const VALID_APP_TABS = new Set(['overview', 'daily-goods', 'pos', 'sales-log', 'products', 'shops', 'suppliers', 'settings']);
+const IST_OFFSET_MS = 19800000;
+const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IST_MONTH_INDEX = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+  apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
+  aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+};
 
 const IS_LOCALE_DAY_FIRST = (() => {
   try {
     return new Date(2026, 11, 25).toLocaleDateString().startsWith('25');
   } catch (e) {
-    return true;
+    return false;
   }
 })();
 
-const VALID_TABS = new Set(['overview', 'pos', 'daily-goods', 'sales-log', 'products', 'shops', 'suppliers', 'settings']);
-
-/**
- * Round monetary amount to exact 2 decimal places, eliminating binary float noise.
- */
 function roundMoney(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num)) return 0;
-  const rounded = Number((Math.round((num + Number.EPSILON) * 100) / 100).toFixed(2));
-  return rounded === 0 ? 0 : rounded;
+  const rounded = Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+  return Object.is(rounded, -0) || Math.abs(rounded) < 0.0005 ? 0 : rounded;
 }
 
-/**
- * Validate a strict positive integer quantity (returns null when invalid/fractional/non-positive).
- */
 function parsePositiveInt(rawVal) {
-  if (rawVal === '' || rawVal === null || rawVal === undefined) return null;
+  if (rawVal === null || rawVal === undefined || String(rawVal).trim() === '') return null;
   const num = Number(rawVal);
-  if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num)) return null;
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num <= 0) return null;
   return num;
 }
 
 function normalizeTabName(tabName) {
-  if (tabName === 'daily-load') return 'daily-goods';
-  return VALID_TABS.has(tabName) ? tabName : 'overview';
-}
-
-function getTabFromHash() {
-  if (typeof window === 'undefined' || !window.location || !window.location.hash) return 'overview';
-  const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
-  return normalizeTabName(raw);
+  const clean = String(tabName || '').replace(/^#/, '').trim().toLowerCase();
+  if (clean === 'daily-load') return 'daily-goods';
+  return VALID_APP_TABS.has(clean) ? clean : 'overview';
 }
 
 function normalizeProductName(name) {
-  return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return String(name || '').trim().toUpperCase();
 }
 
 function formatCurrency(val) {
-  const num = roundMoney(val);
-  return num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const num = Number(val) || 0;
+  const safe = Math.abs(num) < 0.005 ? 0 : num;
+  return safe.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-/**
- * Escape HTML special characters including single quotes to prevent DOM/attribute XSS.
- */
 function escapeHtml(str) {
-  if (str === undefined || str === null || str === '') return '';
+  if (str === null || str === undefined) return '';
   return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -148,62 +155,25 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-/**
- * Safely encode a value used inside a single-quoted JS literal inside an HTML onclick attribute.
- */
 function safeJsArg(val) {
-  const jsEscaped = String(val === undefined || val === null ? '' : val)
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/"/g, '\\"')
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n')
-    .replace(/</g, '\\x3c')
-    .replace(/>/g, '\\x3e');
-  return escapeHtml(jsEscaped);
+  return escapeHtml(
+    String(val === null || val === undefined ? '' : val)
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, '')
+      .replace(/\n/g, ' ')
+  );
 }
 
-/**
- * Format & neutralize a CSV cell against formula injection (=, +, -, @, tab, CR).
- */
 function sanitizeCsvCell(val) {
-  if (val === undefined || val === null) return '""';
-  let str = String(val);
-  if (typeof val === 'string' && /^[\t\r ]*[=+\-@]/.test(str)) {
-    str = "'" + str;
-  }
-  return `"${str.replace(/"/g, '""')}"`;
+  const s = String(val === null || val === undefined ? '' : val);
+  const needsPrefix = /^[=+\-@]/.test(s) || /^[\t\r]/.test(s);
+  const safe = needsPrefix ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
-function isInputFocusedInMain() {
-  const active = document.activeElement;
-  const main = document.getElementById('main-content');
-  if (active && main && main.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName)) {
-    return true;
-  }
-  const modal = document.getElementById('modal-container');
-  if (modal && modal.innerHTML.trim() !== '') {
-    return true;
-  }
-  const freshDialog = document.getElementById('fresh-list-dialog');
-  const clearDailyDialog = document.getElementById('clear-daily-goods-dialog');
-  if ((freshDialog && freshDialog.open) || (clearDailyDialog && clearDailyDialog.open)) {
-    return true;
-  }
-  return false;
-}
-
-function updateNavCounts() {
-  const navLabel = document.getElementById('nav-shops-label');
-  if (navLabel) {
-    navLabel.textContent = `Shops (${state.shops.length})`;
-  }
-}
-
-/**
- * Load persisted workspace state & mobile session drafts safely, recovering cleanly on JSON corruption.
- */
 function loadFromStorage(options = {}) {
+  const preserveNavigation = Boolean(options && options.preserveNavigation);
   let hasStoredRoute = false;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -217,27 +187,32 @@ function loadFromStorage(options = {}) {
         state.salesLog = Array.isArray(parsed.salesLog) ? parsed.salesLog : [];
         state.payments = Array.isArray(parsed.payments) ? parsed.payments : [];
         state.suppliers = Array.isArray(parsed.suppliers) ? parsed.suppliers : [];
-        state.cart = Array.isArray(parsed.cart) ? parsed.cart : [];
-        state.currentShopId = typeof parsed.currentShopId === 'string' ? parsed.currentShopId : '';
-        state.currentShopKey = typeof parsed.currentShopKey === 'string' ? parsed.currentShopKey : '';
-        state.posPaymentMode = ['Cash', 'UPI', 'Credit'].includes(parsed.posPaymentMode) ? parsed.posPaymentMode : 'Cash';
-        if (['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].includes(parsed.activeRoute)) {
-          state.activeRoute = parsed.activeRoute;
-          hasStoredRoute = true;
-        }
-        if (parsed.currentTab && VALID_TABS.has(normalizeTabName(parsed.currentTab))) {
-          state.currentTab = normalizeTabName(parsed.currentTab);
-        }
-        state.homeBillsView = parsed.homeBillsView === 'recent' ? 'recent' : 'daily';
         state.pendingSyncQueue = Array.isArray(parsed.pendingSyncQueue) ? parsed.pendingSyncQueue : [];
         state.settings = { ...state.settings, ...(parsed.settings || {}) };
+
+        if (!preserveNavigation) {
+          state.cart = Array.isArray(parsed.cart) ? parsed.cart : [];
+          state.currentShopId = typeof parsed.currentShopId === 'string' ? parsed.currentShopId : '';
+          state.currentShopKey = typeof parsed.currentShopKey === 'string' ? parsed.currentShopKey : '';
+          state.posPaymentMode = ['Cash', 'UPI', 'Credit'].includes(parsed.posPaymentMode) ? parsed.posPaymentMode : 'Cash';
+          if (['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].includes(parsed.activeRoute)) {
+            state.activeRoute = parsed.activeRoute;
+            hasStoredRoute = true;
+          }
+          if (parsed.currentTab && VALID_APP_TABS.has(normalizeTabName(parsed.currentTab))) {
+            state.currentTab = normalizeTabName(parsed.currentTab);
+          }
+          state.homeBillsView = parsed.homeBillsView === 'recent' ? 'recent' : 'daily';
+        }
       }
     }
   } catch (err) {
-    console.error('Failed to parse local storage:', err);
+    if (typeof console !== 'undefined' && console.error) {
+      console.error('Failed to parse local storage:', err);
+    }
   }
 
-  if (!hasStoredRoute) state.activeRoute = 'All';
+  if (!hasStoredRoute && !preserveNavigation) state.activeRoute = 'All';
 
   // Ensure default Google Sheet Web App URL is active (migrate legacy deployment URLs)
   const savedSheetUrl = state.settings.googleSheetUrl ? state.settings.googleSheetUrl.trim() : '';
@@ -248,6 +223,9 @@ function loadFromStorage(options = {}) {
   const savedPhone = state.settings.phone ? String(state.settings.phone).trim() : '';
   if (!savedPhone || LEGACY_SHOP_PHONES.includes(savedPhone)) {
     state.settings.phone = DEFAULT_SHOP_PHONE;
+  }
+  if (!state.settings.clientId) {
+    state.settings.clientId = 'DEV-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
   }
 
   // Fallback to seedData if empty or corrupted
@@ -284,13 +262,6 @@ function loadFromStorage(options = {}) {
 function saveToStorage() {
   try {
     const payload = {
-      currentTab: state.currentTab,
-      activeRoute: state.activeRoute,
-      homeBillsView: state.homeBillsView,
-      posPaymentMode: state.posPaymentMode,
-      currentShopId: state.currentShopId,
-      currentShopKey: state.currentShopKey,
-      cart: state.cart,
       products: state.products,
       shops: state.shops,
       dailyTaken: state.dailyTaken,
@@ -299,12 +270,21 @@ function saveToStorage() {
       payments: state.payments,
       suppliers: state.suppliers,
       pendingSyncQueue: state.pendingSyncQueue,
+      currentTab: state.currentTab,
+      activeRoute: state.activeRoute,
+      currentShopId: state.currentShopId,
+      currentShopKey: state.currentShopKey,
+      cart: state.cart,
+      posPaymentMode: state.posPaymentMode,
+      homeBillsView: state.homeBillsView,
       settings: state.settings
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     return true;
   } catch (err) {
-    console.error('Failed to save to local storage:', err);
+    if (typeof console !== 'undefined' && console.error) {
+      console.error('Failed to save to local storage:', err);
+    }
     return false;
   }
 }
@@ -322,22 +302,12 @@ function getSyncedNow() {
   return new Date(Date.now() + offset);
 }
 
-const IST_OFFSET_MS = 19800000; // Asia/Kolkata is fixed UTC+05:30 (no DST)
-const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const IST_MONTH_INDEX = {
-  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
-  apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
-  aug: 7, august: 7, sep: 8, sept: 8, september: 8,
-  oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
-};
-
 function parseFlexibleDate(dateVal) {
   if (!dateVal) return null;
   if (dateVal instanceof Date) return Number.isNaN(dateVal.getTime()) ? null : dateVal;
   const str = String(dateVal).trim();
   if (!str) return null;
 
-  // Named-month IST timestamps without timezone offset (e.g. "08 Dec 2026, 11:26:30 pm")
   const namedMonthMatch = str.match(
     /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s-]+(\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?)?$/i
   );
@@ -492,10 +462,6 @@ function normalizeShopKey(key) {
   return String(key || '').trim().toUpperCase();
 }
 
-/**
- * Build a deterministic, human-readable Shop ID based on Name + Area + Landmark,
- * appending __2, __3 only if two distinct branches share the exact same key.
- */
 function buildShopKey(name, area, landmark, usedKeys) {
   const nameSlug = slugShopPart(name);
   const areaSlug = slugShopPart(normalizeAreaName(area));
@@ -551,9 +517,6 @@ function getShopDuplicateNameSet(shops) {
   return dupSet;
 }
 
-/**
- * Format customer-facing location & branch hints without exposing raw technical shopKey tokens.
- */
 function formatShopDisplayMeta(shop, dupNameSet) {
   const area = normalizeAreaName((shop && shop.area) || 'Tollgate');
   const landmark = String((shop && shop.landmark) || '').trim();
@@ -576,9 +539,6 @@ function formatShopDisplayMeta(shop, dupNameSet) {
   };
 }
 
-/**
- * Normalize Indian mobile numbers for direct ₹0 wa.me chat links (returns '' when missing/invalid).
- */
 function formatWhatsAppPhone(rawPhone) {
   const digits = String(rawPhone || '').replace(/\D+/g, '');
   if (!digits) return '';
@@ -660,51 +620,26 @@ function nextEntityId(list, prefix) {
   return `${prefix}-${String(Math.max(maxNum, (list || []).length) + 1).padStart(3, '0')}`;
 }
 
-function openQuickSale() {
-  switchTab('pos');
-}
-
-function closeModal() {
-  const container = document.getElementById('modal-container');
-  if (container) container.innerHTML = '';
-}
-
-function closeAllDialogsAndModals() {
-  closeModal();
-  const freshDialog = document.getElementById('fresh-list-dialog');
-  if (freshDialog && freshDialog.open && typeof freshDialog.close === 'function') {
-    freshDialog.close('cancel');
-  }
-  const clearDailyDialog = document.getElementById('clear-daily-goods-dialog');
-  if (clearDailyDialog && clearDailyDialog.open && typeof clearDailyDialog.close === 'function') {
-    clearDailyDialog.close('cancel');
-  }
-}
-
-const UI_ICONS = {
-  pencil: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>',
-  eye: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
-  message: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
-  printer: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect width="12" height="8" x="6" y="14"/></svg>',
-  share: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/></svg>',
-  info: '<svg class="w-4 h-4 shrink-0 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
-  alertCircle: '<svg class="w-4 h-4 shrink-0 text-rose-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>'
-};
-
-function showToast(msg, isError = false) {
-  let toast = document.getElementById('toast-notification');
-  if (!toast) {
-    toast = document.createElement('div');
-    toast.id = 'toast-notification';
-    toast.setAttribute('role', 'status');
-    toast.setAttribute('aria-live', 'polite');
-    toast.className = 'fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 translate-y-10 opacity-0 pointer-events-none sm:max-w-sm';
-    document.body.appendChild(toast);
-  }
-  toast.className = `fixed bottom-20 left-4 right-4 sm:left-auto sm:right-4 z-50 ${isError ? 'bg-rose-950 border border-rose-700' : 'bg-slate-900'} text-white px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center gap-2 transform transition duration-300 sm:max-w-sm`;
-  toast.innerHTML = `${isError ? UI_ICONS.alertCircle : UI_ICONS.info}<span>${escapeHtml(msg)}</span>`;
-  if (toastHideTimer) clearTimeout(toastHideTimer);
-  toastHideTimer = setTimeout(() => {
-    toast.classList.add('translate-y-10', 'opacity-0', 'pointer-events-none');
-  }, isError ? 5500 : 3500);
-}
+Object.assign(MTLogic, {
+  on: onEvent,
+  emit: emitEvent,
+  onEvent,
+  emitEvent,
+  state,
+  loadFromStorage,
+  saveToStorage,
+  roundMoney,
+  parsePositiveInt,
+  formatCurrency,
+  formatDateTimeIST,
+  formatShortDateTimeIST,
+  formatDateIST,
+  formatTimeIST,
+  parseFlexibleDate,
+  isSameCalendarDay,
+  buildShopKey,
+  resolveMatchingShop,
+  billMatchesShop,
+  buildWhatsAppChatUrl,
+  formatWhatsAppPhone
+});
