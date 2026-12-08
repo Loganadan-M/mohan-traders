@@ -1766,6 +1766,69 @@ async function testAsync(id, description, fn) {
     assert.ok(dueCardSlice.includes('₹50.00') && !dueCardSlice.includes('₹150.00'), 'Today Pay Dues collection reduces Dashboard today outstanding cleanly');
   });
 
+  testSync('UI-08', 'Cross-device sync: clamps future-skewed phone clocks, bridges Direct <-> Shared modes & recovers skewed Sheet dates on Dashboard', () => {
+    const { gas, ssSheets } = makeSharedSessionGasFixture();
+
+    // 1) Shared-mode Device 2 warms session cache at seq=0
+    const d2Init = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '' });
+    assert.strictEqual(d2Init.sessionSeq, 0);
+
+    // 2) Direct-mode Device 1 with skewed clock (+14 hours ahead) submits RECORD_SALE directly to Sheet
+    callGasPost(gas, { action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 5 });
+    const skewedFutureIso = new Date(Date.now() + 14 * 3600 * 1000).toISOString();
+    const saleRes = callGasPost(gas, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-SKEW-1',
+        date: skewedFutureIso,
+        shopName: 'SIVA TEA',
+        area: 'Samayapuram',
+        landmark: 'Temple Road',
+        shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+        previousBalance: 100,
+        subtotal: 500,
+        totalAmount: 600,
+        amountPaid: 200,
+        remainingBalance: 400,
+        paymentMode: 'Cash',
+        items: [{ name: '3ROSE', qty: 1, rate: 500 }]
+      }
+    });
+    assert.strictEqual(saleRes.status, 'success');
+    const savedRow = ssSheets['SALES LOG']._rows[ssSheets['SALES LOG']._rows.length - 1];
+    const parseHelperCtx = makeAppContext();
+    const parsedSavedDt = parseHelperCtx.parseFlexibleDate(savedRow[0]);
+    assert.ok(parsedSavedDt && Math.abs(parsedSavedDt.getTime() - Date.now()) < 60000, 'Code.gs clamps future-skewed phone clock to authoritative server time');
+
+    // 3) Shared-mode Device 2 polls GET_SESSION_DELTA with old sinceSeq=0 -> MUST still detect Direct-mode Sheet write!
+    const d2Delta = callGasGet(gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    assert.strictEqual(d2Delta.changed, true, 'Shared-session device detects Direct-mode purchase without manual refresh');
+    assert.ok((d2Delta.salesLog || []).some(r => r.id === 'BILL-SKEW-1'), 'Direct-mode bill synced into Shared-session delta');
+
+    // 4) Pre-existing future-skewed bills already saved on Sheet (e.g. ROYAL TEA at serverNow + 13h) still appear on Mobile 2 Dashboard today
+    const aheadTs1 = new Date(Date.now() + 13 * 3600 * 1000).toString();
+    const aheadTs2 = new Date(Date.now() + 13 * 3600 * 1000 + 180000).toString();
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-4', slNo: 4, name: 'ROYAL TEA', area: 'Tollgate', landmark: '', phone: '', previousBalance: 474.05, shopKey: 'ROYAL-TEA__TOLLGATE' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '200GM HORLICKS(B)', rate: 114.81, category: 'Health Drink', stock: 20 }, { id: 'PRD-2', slNo: 2, name: '200GM BOOST(B)', rate: 200, category: 'Health Drink', stock: 70 }],
+        dailyTaken: [],
+        sales: [],
+        salesLog: [
+          { date: aheadTs1, id: 'BILL-566209', shopKey: 'ROYAL-TEA__TOLLGATE', shopName: 'ROYAL TEA', area: 'Tollgate', productName: '200GM HORLICKS(B)', qty: 5, remainingStock: 14, total: 574.05, amountPaid: 100, balance: 474.05, cashType: 'Cash', netPayable: 574.05 },
+          { date: aheadTs2, id: 'BILL-723101', shopKey: 'ROYAL-TEA__TOLLGATE', shopName: 'ROYAL TEA', area: 'Tollgate', productName: '200GM BOOST(B)', qty: 3, remainingStock: 67, total: 600, amountPaid: 600, balance: 474.05, cashType: 'Cash', netPayable: 1074.05 }
+        ],
+        payments: [],
+        settings: { googleSheetUrl: '', serverTimeOffsetMs: 0 }
+      }
+    });
+    const ov = ctx.renderOverviewView();
+    assert.ok(ov.includes('1,174.05'), 'Dashboard TODAY SALES includes skewed-clock phone bills (574.05 + 600)');
+    assert.ok(ov.includes('700.00'), 'Dashboard Cash Collected reflects ₹100 + ₹600 = ₹700.00');
+    assert.ok(ov.includes('474.05'), 'Dashboard Total Customer Dues reflects ₹474.05 remaining today due');
+    assert.ok(ov.includes('BILL-723101') || ctx.getDailyFreshBills().length === 2, 'Daily Fresh Bills displays both purchases on Mobile 2');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);

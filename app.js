@@ -147,6 +147,19 @@ function initApp() {
   switchTab(state.currentTab, { skipHashUpdate: !window.location || !window.location.hash });
   updateSyncStatusBadge();
 
+  const bootUrl = (state.settings && state.settings.googleSheetUrl) || DEFAULT_GOOGLE_SHEET_URL;
+  if (bootUrl && typeof fetch === 'function') {
+    const sep = bootUrl.includes('?') ? '&' : '?';
+    fetch(`${bootUrl}${sep}action=PING&_t=${Date.now()}`, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }))
+      .then(r => r.json())
+      .then(res => {
+        if (res && res.status === 'success') {
+          syncServerClockFromResponse(res);
+        }
+      })
+      .catch(() => {});
+  }
+
   autoSyncFromSheet(true, { forceFresh: true });
   scheduleAdaptivePoll();
 

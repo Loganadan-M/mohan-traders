@@ -945,6 +945,47 @@ function extractCardVal(text, label) {
     assert.ok(e23ShopsText.includes('1,094.05'), 'Shops Directory still reports full historical ledger balance');
     passLog('E2E-23', 'Dashboard Total Customer Dues shows today outstanding amount only (excludes old balances)');
 
+    // E2E-24: Cross-Device Sync: Phone 1 Direct purchase + skewed Sheet date immediately reflects on Phone 2 Dashboard (Direct & Shared)
+    const preE24Sales = await cdp.eval(`getMergedBills().filter(s => isDashboardTodayDate(s.date, getSyncedNow())).reduce((a, s) => a + getBillProductSales(s), 0)`);
+    // Enable Shared Session on Phone 2 at seq=N, while Phone 1 writes a Direct bill + skewed clock bill straight to Sheet!
+    await cdp.eval(`switchTab('settings')`);
+    await cdp.eval(`document.getElementById('toggle-shared-session-btn').click()`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+
+    const p1Res = await fetch(gasUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-CROSS-P1',
+          date: new Date(Date.now() + 13 * 3600 * 1000).toISOString(),
+          shopName: 'ANNAPOORNA TEA',
+          area: 'Samayapuram',
+          shopKey: 'ANNAPOORNA-TEA__SAMAYAPURAM',
+          previousBalance: 0,
+          subtotal: 300,
+          totalAmount: 300,
+          amountPaid: 100,
+          remainingBalance: 200,
+          paymentMode: 'Cash',
+          items: [{ name: '200GM BOOST(B)', qty: 3, rate: 100 }]
+        }
+      })
+    }).then(r => r.json());
+    assert.strictEqual(p1Res.status, 'success');
+
+    // Phone 2 switches to Dashboard & syncs while in Shared Session mode -> MUST pick up Phone 1's Direct purchase!
+    await cdp.eval(`switchTab('overview'); autoSyncFromSheet(true);`);
+    await new Promise(r => setTimeout(r, 250));
+    await waitOnline();
+    const postE24Sales = await cdp.eval(`getMergedBills().filter(s => isDashboardTodayDate(s.date, getSyncedNow())).reduce((a, s) => a + getBillProductSales(s), 0)`);
+    assert.strictEqual(roundMoneyDiff(postE24Sales - preE24Sales), 300, 'Phone 2 Dashboard in Shared mode reflects Phone 1 Direct purchase');
+    await cdp.eval(`switchTab('settings'); document.getElementById('toggle-shared-session-btn').click();`);
+    await new Promise(r => setTimeout(r, 200));
+    passLog('E2E-24', 'Cross-device Dashboard sync works cleanly across clock skew & Direct <-> Shared modes');
+
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));

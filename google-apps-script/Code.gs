@@ -13,7 +13,7 @@
 
 var API_VERSION = 8;
 var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V8';
-var CACHE_TTL_SEC = 120;
+var CACHE_TTL_SEC = 15;
 var PROP_SYNC_VER = 'SYNC_VERSION';
 var SHARED_SESSION_CACHE_PREFIX = 'SHARED_SESSION_V1_';
 var SHARED_SESSION_TTL_SEC = 21600;
@@ -1756,6 +1756,16 @@ function addSupplier(ss, supplier) {
   return { status: 'success', message: 'Supplier saved to sheet', suppliers: getSuppliers(ss) };
 }
 
+function resolveAuthoritativeEventMs_(rawDate) {
+  var nowMs = Date.now();
+  if (!rawDate) return nowMs;
+  var parsedMs = new Date(rawDate).getTime();
+  if (isNaN(parsedMs)) return nowMs;
+  // Clamp skewed future phone clocks to server time so cross-device Dashboards match today
+  if (parsedMs > nowMs + 300000) return nowMs;
+  return parsedMs;
+}
+
 function recordSale(ss, sale) {
   if (!sale) throw new Error('Sale payload is required');
   var billId = String(sale.id || ('BILL-' + Date.now())).trim();
@@ -1764,7 +1774,7 @@ function recordSale(ss, sale) {
   var prodSheet = ss.getSheetByName('PRODUCT RATE');
 
   var items = (sale.items && sale.items.length) ? sale.items : [];
-  var dateStr = new Date(sale.date || Date.now()).toLocaleString();
+  var dateStr = new Date(resolveAuthoritativeEventMs_(sale.date)).toLocaleString();
   var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
   var amountPaid = Math.max(0, Number(sale.amountPaid) || 0);
   var remainingBalance = Math.max(0, Number(sale.remainingBalance) || 0);
@@ -1957,8 +1967,10 @@ function recordSale(ss, sale) {
     saleId: billId,
     shopKey: resolvedShopKey,
     products: prodSheet ? getProducts(ss, true) : [],
+    shops: getShops(ss),
     dailyTaken: getDailyTakenFromData_(dtData),
-    salesLog: getSalesLog(ss)
+    salesLog: getSalesLog(ss),
+    timestamp: new Date().toISOString()
   };
 }
 
@@ -1982,7 +1994,7 @@ function recordPayment(ss, payment) {
   ) || normalizeShopKey_(payment.shopKey);
 
   paySheet.appendRow([
-    new Date().toLocaleString(),
+    new Date(resolveAuthoritativeEventMs_(payment.date)).toLocaleString(),
     sanitizeSheetCell_(payment.id || ('PAY-' + Date.now())),
     sanitizeSheetCell_(payment.shopName),
     amt,
@@ -1997,7 +2009,8 @@ function recordPayment(ss, payment) {
     message: 'Payment recorded successfully',
     shopKey: resolvedShopKey,
     shops: getShops(ss),
-    payments: getPaymentsLog(ss)
+    payments: getPaymentsLog(ss),
+    timestamp: new Date().toISOString()
   };
 }
 
@@ -2799,7 +2812,7 @@ function applyOpToSessionData_(snap, data) {
     if (!sale) throw new Error('Sale payload is required');
     var billId = String(sale.id || ('BILL-' + Date.now())).trim();
     var items = (sale.items && sale.items.length) ? sale.items : [];
-    var dateIso = sale.date || new Date().toISOString();
+    var dateIso = new Date(resolveAuthoritativeEventMs_(sale.date)).toISOString();
     var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
     var amountPaid = Math.max(0, Number(sale.amountPaid) || 0);
     var remainingBalance = Math.max(0, Number(sale.remainingBalance) || 0);
@@ -2926,7 +2939,7 @@ function applyOpToSessionData_(snap, data) {
       pResolvedKey = normalizeShopKey_(snap.shops[pShopIdx].shopKey) || pResolvedKey;
     }
     snap.payments.push({
-      date: pay.date || new Date().toISOString(),
+      date: new Date(resolveAuthoritativeEventMs_(pay.date)).toISOString(),
       id: pay.id || ('PAY-' + Date.now()),
       shopName: pay.shopName || '',
       amount: payAmt,
@@ -3017,9 +3030,13 @@ function getSharedSessionStatus_(ss) {
 }
 
 function getSharedSessionDelta_(ss, sinceSeqParam, force) {
+  var currentSyncCounter = String(getSyncVersion_());
   if (!force) {
     var cached = readSharedSessionCache_();
-    if (cached && cached.data && cached.meta) {
+    var cachedSyncCounter = cached && cached.meta && cached.meta.baseSyncVersion
+      ? String(cached.meta.baseSyncVersion).split('-')[0]
+      : '';
+    if (cached && cached.data && cached.meta && cachedSyncCounter === currentSyncCounter) {
       if (sinceSeqParam !== '' && Number(sinceSeqParam) === Number(cached.sessionSeq || 0)) {
         return {
           status: 'success',
@@ -3031,7 +3048,7 @@ function getSharedSessionDelta_(ss, sinceSeqParam, force) {
           dirtyCount: (cached.pendingOps || []).length,
           lastSheetFlushAt: cached.meta.lastSheetFlushAt || null,
           lastOpAt: cached.meta.lastOpAt || null,
-          baseSyncVersion: cached.meta.baseSyncVersion || getSyncVersion_(),
+          baseSyncVersion: cached.meta.baseSyncVersion || currentSyncCounter,
           timestamp: new Date().toISOString()
         };
       }
@@ -3039,7 +3056,14 @@ function getSharedSessionDelta_(ss, sinceSeqParam, force) {
     }
   }
   return withScriptLock_(function() {
+    var curCounter = String(getSyncVersion_());
     var session = loadOrBootstrapSharedSession_(ss, !!force);
+    var sessSyncCounter = session && session.meta && session.meta.baseSyncVersion
+      ? String(session.meta.baseSyncVersion).split('-')[0]
+      : '';
+    if (!force && sessSyncCounter !== curCounter) {
+      return refreshSharedSessionFromSheet_(ss, {});
+    }
     if (!force && sinceSeqParam !== '' && Number(sinceSeqParam) === Number(session.sessionSeq || 0)) {
       return {
         status: 'success',
@@ -3051,7 +3075,7 @@ function getSharedSessionDelta_(ss, sinceSeqParam, force) {
         dirtyCount: (session.pendingOps || []).length,
         lastSheetFlushAt: session.meta.lastSheetFlushAt || null,
         lastOpAt: session.meta.lastOpAt || null,
-        baseSyncVersion: session.meta.baseSyncVersion || getSyncVersion_(),
+        baseSyncVersion: session.meta.baseSyncVersion || curCounter,
         timestamp: new Date().toISOString()
       };
     }
@@ -3202,7 +3226,7 @@ function refreshSharedSessionFromSheet_(ss, options) {
   refreshed.meta.sessionSeq = refreshed.sessionSeq;
   saveSharedSessionProps_(refreshed.meta, refreshed.pendingOps);
   writeSharedSessionCache_(refreshed);
-  return buildSharedSessionResponse_(refreshed, { refreshedFromSheet: true });
+  return buildSharedSessionResponse_(refreshed, { refreshedFromSheet: true, changed: true });
 }
 
 function resetSharedSession_(ss) {

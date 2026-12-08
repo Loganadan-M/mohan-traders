@@ -232,6 +232,21 @@ function getMergedBills(options = {}) {
   return resultList;
 }
 
+function isDashboardTodayDate(dateVal, syncedToday) {
+  const dt = parseFlexibleDate(dateVal);
+  const today = parseFlexibleDate(syncedToday);
+  if (!dt || !today) return false;
+  if (
+    dt.getFullYear() === today.getFullYear() &&
+    dt.getMonth() === today.getMonth() &&
+    dt.getDate() === today.getDate()
+  ) {
+    return true;
+  }
+  const diffMs = dt.getTime() - today.getTime();
+  return diffMs > 0 && diffMs <= 36 * 60 * 60 * 1000;
+}
+
 function getDailyFreshBills() {
   const syncedToday = getSyncedNow();
   const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
@@ -241,7 +256,7 @@ function getDailyFreshBills() {
     .filter(s => {
       const saleDate = parseFlexibleDate(s.date);
       if (!saleDate) return false;
-      if (!isSameCalendarDay(saleDate, syncedToday)) return false;
+      if (!isDashboardTodayDate(saleDate, syncedToday)) return false;
       if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
       return true;
     })
@@ -258,7 +273,7 @@ function getEarlierTodayBillsCount() {
   return getMergedBills({ respectRecentReset: true }).filter(s => {
     const saleDate = parseFlexibleDate(s.date);
     if (!saleDate) return false;
-    return isSameCalendarDay(saleDate, syncedToday) && saleDate.getTime() < resetMs;
+    return isDashboardTodayDate(saleDate, syncedToday) && saleDate.getTime() < resetMs;
   }).length;
 }
 
@@ -496,10 +511,10 @@ function renderOverviewView() {
   const syncedNow = getSyncedNow();
   const allMergedBills = getMergedBills();
   const recentTotalCount = getMergedBills({ respectRecentReset: true }).length;
-  const todaySalesList = allMergedBills.filter(s => isSameCalendarDay(s.date, syncedNow));
+  const todaySalesList = allMergedBills.filter(s => isDashboardTodayDate(s.date, syncedNow));
   const todayRevenue = roundMoney(todaySalesList.reduce((acc, s) => acc + getBillProductSales(s), 0));
   const todayBillCash = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0));
-  const todayPaymentsList = (state.payments || []).filter(p => p && isSameCalendarDay(p.date, syncedNow));
+  const todayPaymentsList = (state.payments || []).filter(p => p && isDashboardTodayDate(p.date, syncedNow));
   const todayDueCollected = roundMoney(
     todayPaymentsList.reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
   );
