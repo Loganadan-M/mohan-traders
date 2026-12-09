@@ -2527,6 +2527,67 @@ async function testAsync(id, description, fn) {
     assert.ok(views[1].includes('id="daily-wh-tbody"'), 'Daily Goods wraps warehouse tbody for category partial swaps');
   });
 
+  await testAsync('PERF-03', 'Phase 3: Vite/Tailwind static build config, GitHub Pages deploy workflow & warm localStorage GET_IF_CHANGED boot', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const ROOT = path.resolve(__dirname, '..');
+
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    assert.ok(!indexHtml.includes('cdn.tailwindcss.com'), 'index.html must not load Tailwind Play CDN');
+    assert.ok(indexHtml.includes('tailwind.min.css'), 'index.html links prebuilt minified Tailwind stylesheet');
+    assert.ok(fs.existsSync(path.join(ROOT, 'tailwind.min.css')), 'Prebuilt tailwind.min.css exists');
+
+    const viteCfg = fs.readFileSync(path.join(ROOT, 'vite.config.js'), 'utf8');
+    assert.ok(viteCfg.includes("'/mohan-traders/'"), 'vite.config.js sets base to /mohan-traders/');
+
+    const deployYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'deploy.yml'), 'utf8');
+    assert.ok(deployYml.includes('npm ci && npm run build'), 'deploy.yml builds with npm ci && npm run build');
+    assert.ok(deployYml.includes("path: 'dist'"), 'deploy.yml deploys dist/ to GitHub Pages');
+
+    const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
+    assert.ok(/node_modules/m.test(gitignore) && /dist/m.test(gitignore), '.gitignore ignores node_modules and dist');
+
+    // Warm-cache startup renders immediately and fires background GET_IF_CHANGED instead of GET_ALL&force=1
+    const fetchedUrls = [];
+    const warmCtx = makeAppContext({
+      initialStorage: {
+        products: [{ id: 'PRD-1', slNo: 1, name: '3ROSE', rate: 100, category: 'Tea', stock: 50 }],
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE' }],
+        dailyTaken: [{ productName: '3ROSE', rate: 100, taken: 5, sales: 0, return: 5, salesPrice: 0 }],
+        sales: [],
+        salesLog: [],
+        payments: [],
+        settings: {
+          googleSheetUrl: 'https://mock.gas/exec',
+          sheetSyncVersion: '99',
+          lastSync: '2026-12-09T05:00:00.000Z'
+        }
+      },
+      fetchImpl: async (url) => {
+        fetchedUrls.push(String(url));
+        return {
+          json: async () => ({ status: 'success', changed: false, syncVersion: '99', serverTime: '2026-12-09T06:00:00.000Z' })
+        };
+      }
+    });
+    const scheduled = [];
+    warmCtx.setTimeout = (fn, ms) => {
+      if (ms === 0) scheduled.push(fn);
+      return scheduled.length + 1;
+    };
+    warmCtx.initApp();
+    const immediateHtml = warmCtx.document.getElementById('main-content').innerHTML;
+    assert.ok(immediateHtml.includes('Mohana Traders Dashboard'), 'Warm cache renders UI synchronously before network returns');
+    assert.strictEqual(fetchedUrls.length, 0, 'Network calls deferred off initial paint frame');
+    assert.strictEqual(scheduled.length, 1, 'Background refresh scheduled after initial render');
+
+    scheduled[0]();
+    await drainMicrotasks(warmCtx);
+    assert.ok(fetchedUrls.some(u => u.includes('action=GET_IF_CHANGED&since=99')), 'Warm cache startup refreshes via GET_IF_CHANGED');
+    assert.ok(!fetchedUrls.some(u => u.includes('action=GET_ALL')), 'Warm cache startup skips redundant GET_ALL dump');
+    assert.ok(!fetchedUrls.some(u => u.includes('action=PING')), 'Warm cache startup skips redundant PING call');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);

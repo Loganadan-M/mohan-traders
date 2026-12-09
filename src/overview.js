@@ -328,12 +328,21 @@ function getMergedBills(options = {}) {
     if (!Number.isNaN(recentResetMs)) {
       resultList = resultList.filter(s => {
         if (options.respectDashboardClear && !isBillVisibleAfterDashboardClear(s)) return false;
-        const dt = parseFlexibleDate(s.date);
-        return dt ? dt.getTime() >= recentResetMs : true;
+        return isBillOnOrAfterReset(s, null, recentResetMs);
       });
     }
   }
   return resultList;
+}
+
+function isBillOnOrAfterReset(sale, saleDate, resetMs) {
+  if (!resetMs || Number.isNaN(resetMs)) return true;
+  const dt = saleDate || parseFlexibleDate(sale && sale.date);
+  if (!dt) return true;
+  if (sale && sale._fromSheet) {
+    return Math.floor(dt.getTime() / 1000) >= Math.floor(resetMs / 1000);
+  }
+  return dt.getTime() >= resetMs;
 }
 
 function isDashboardTodayDate(dateVal, syncedToday) {
@@ -357,7 +366,7 @@ function getDailyFreshBills() {
       const saleDate = parseFlexibleDate(s.date);
       if (!saleDate) return false;
       if (!isDashboardTodayDate(saleDate, syncedToday)) return false;
-      if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
+      if (!isBillOnOrAfterReset(s, saleDate, resetMs)) return false;
       return true;
     })
     .slice()
@@ -374,7 +383,7 @@ function getEarlierTodayBillsCount() {
   return getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).filter(s => {
     const saleDate = parseFlexibleDate(s.date);
     if (!saleDate) return false;
-    return isDashboardTodayDate(saleDate, syncedToday) && saleDate.getTime() < resetMs;
+    return isDashboardTodayDate(saleDate, syncedToday) && !isBillOnOrAfterReset(s, saleDate, resetMs);
   }).length;
 }
 
@@ -528,7 +537,7 @@ function closeFreshListDialog() {
 }
 
 function confirmMakeFreshDailyList() {
-  state.settings.dailyListResetAt = new Date().toISOString();
+  state.settings.dailyListResetAt = getSyncedNow().toISOString();
   state.homeBillsView = 'daily';
   saveToStorage();
   closeFreshListDialog();
@@ -636,9 +645,7 @@ function openRestoreDashboardDialog() {
 
 function confirmClearDashboardView(scope = 'local') {
   const clearScope = scope === 'all' ? 'all' : 'local';
-  const syncedMs = getSyncedNow().getTime();
-  const clearMs = Math.max(Date.now(), syncedMs);
-  const nowIso = new Date(clearMs).toISOString();
+  const nowIso = getSyncedNow().toISOString();
 
   const curBills = getMergedBills({ includeHidden: true });
   const curBillIds = curBills.map(b => b && String(b.id || '').trim()).filter(Boolean);
@@ -715,7 +722,7 @@ function restoreDashboardView(scope = 'auto') {
     state.settings.globalDashboardClearedAt = null;
     state.settings.globalDashboardClearedBillIds = [];
     state.settings.globalDashboardClearedPaymentIds = [];
-    state.settings.globalDashboardUpdatedAt = new Date().toISOString();
+    state.settings.globalDashboardUpdatedAt = getSyncedNow().toISOString();
     state.settings.localRestoreAfterGlobalAt = null;
   } else if (state.settings.globalDashboardClearedAt) {
     state.settings.localRestoreAfterGlobalAt = state.settings.globalDashboardClearedAt;

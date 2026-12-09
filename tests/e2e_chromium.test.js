@@ -1183,6 +1183,93 @@ function extractCardVal(text, label) {
     assert.strictEqual(await cdp.eval(`Boolean(document.getElementById('dashboard-cleared-banner'))`), false, 'Restore for All Users clears banner cleanly');
     passLog('E2E-26', 'Dashboard Clear/Restore (Current User & All Users) & Action Trash Delete verified end-to-end in Chromium');
 
+    // E2E-27: Verify Vite + Tailwind production bundle (dist/ served at /mohan-traders/) & warm-cache GET_IF_CHANGED startup
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const distDir = path.join(ROOT, 'dist');
+    if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      require('child_process').execSync('npm run build', { cwd: ROOT, stdio: 'pipe' });
+    }
+    const distHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+    assert.ok(!distHtml.includes('cdn.tailwindcss.com'), 'Production dist/index.html excludes Tailwind CDN');
+    assert.ok(!distHtml.includes('unpkg.com/lucide'), 'Production dist/index.html excludes Lucide CDN');
+    assert.ok(!distHtml.includes('src="src/core.js"'), 'Production dist/index.html excludes unbundled source scripts');
+    assert.strictEqual((distHtml.match(/<script\b/gi) || []).length, 1, 'Production dist/index.html loads single bundled JS file');
+    assert.ok(/\/mohan-traders\/assets\/app-[a-f0-9]+\.js/.test(distHtml), 'Production bundle path uses /mohan-traders/ base');
+
+    const distGetActions = [];
+    const distServer = require('node:http').createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/mock-gas') {
+        if (req.method === 'GET') {
+          const params = Object.fromEntries(u.searchParams.entries());
+          distGetActions.push(params.action || '');
+          const out = gasCtx.doGet({ parameter: params });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(out._str);
+          return;
+        }
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+          const out = gasCtx.doPost({ postData: { contents: body } });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(out._str);
+        });
+        return;
+      }
+      let subPath = u.pathname === '/mohan-traders' || u.pathname === '/mohan-traders/'
+        ? 'index.html'
+        : u.pathname.replace(/^\/mohan-traders\//, '').replace(/^\//, '');
+      const full = path.resolve(distDir, decodeURIComponent(subPath));
+      if (!full.startsWith(path.resolve(distDir)) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(full);
+      const ct = ext === '.html' ? 'text/html; charset=utf-8'
+        : ext === '.js' ? 'application/javascript; charset=utf-8'
+        : ext === '.css' ? 'text/css; charset=utf-8'
+        : ext === '.svg' ? 'image/svg+xml'
+        : 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': ct });
+      fs.createReadStream(full).pipe(res);
+    });
+    await new Promise(resolve => distServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const distPort = distServer.address().port;
+      const distBase = `http://127.0.0.1:${distPort}`;
+      const distGasUrl = `${distBase}/mock-gas`;
+      await cdp.send('Page.navigate', { url: `${distBase}/mohan-traders/index.html` });
+      await waitStateReady();
+      await waitOnline();
+      await cdp.eval(`state.settings.googleSheetUrl = ${JSON.stringify(distGasUrl)}; saveToStorage();`);
+      await cdp.eval(`autoSyncFromSheet(true, { forceFresh: true })`);
+      await waitOnline();
+      await cdp.eval(`saveToStorage()`);
+      distGetActions.length = 0;
+
+      await cdp.send('Page.reload', { ignoreCache: true });
+      await waitStateReady();
+      assert.ok(await cdp.eval(`Boolean(document.getElementById('main-content') && document.getElementById('main-content').innerText.includes('Mohana Traders Dashboard'))`), 'Warm production cache renders immediately');
+      for (let i = 0; i < 60 && distGetActions.length === 0; i++) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      await waitOnline();
+
+      assert.ok(distGetActions.includes('GET_IF_CHANGED'), `Production warm reload fetches lightweight GET_IF_CHANGED (got ${JSON.stringify(distGetActions)})`);
+      assert.strictEqual(distGetActions.includes('GET_ALL'), false, 'Production warm reload skips heavy GET_ALL dump');
+      assert.strictEqual(distGetActions.includes('PING'), false, 'Production warm reload skips duplicate PING');
+      assert.strictEqual(await cdp.eval(`getComputedStyle(document.body).display`), 'flex', 'Minified CSS bundle styles apply on dist build');
+      await cdp.eval(`switchTab('pos')`);
+      assert.ok(await cdp.eval(`document.getElementById('main-content').innerText.includes('Select Customer / Shop')`), 'Bundled interactive navigation works');
+      await cdp.eval(`switchTab('overview')`);
+      passLog('E2E-27', 'Production Vite+Tailwind dist bundle & warm-cache GET_IF_CHANGED boot verified in Chromium');
+    } finally {
+      distServer.close();
+    }
+
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));

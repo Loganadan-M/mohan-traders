@@ -142,20 +142,36 @@ function initApp() {
   switchTab(state.currentTab, { skipHashUpdate: !window.location || !window.location.hash });
   updateSyncStatusBadge();
 
-  const bootUrl = (state.settings && state.settings.googleSheetUrl) || DEFAULT_GOOGLE_SHEET_URL;
-  if (bootUrl && typeof fetch === 'function') {
-    const sep = bootUrl.includes('?') ? '&' : '?';
-    fetch(`${bootUrl}${sep}action=PING&_t=${Date.now()}`, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }))
-      .then(r => r.json())
-      .then(res => {
-        if (res && res.status === 'success') {
-          syncServerClockFromResponse(res);
-        }
-      })
-      .catch(() => {});
-  }
+  const hasWarmCache = Boolean(
+    state.settings &&
+    state.settings.sheetSyncVersion &&
+    state.settings.lastSync &&
+    Array.isArray(state.products) && state.products.length > 0 &&
+    Array.isArray(state.shops) && state.shops.length > 0
+  );
 
-  autoSyncFromSheet(true, { forceFresh: true });
+  const runInitialBackgroundRefresh = () => {
+    if (hasWarmCache) {
+      // Cached state already rendered immediately; silently check lightweight GET_IF_CHANGED delta
+      autoSyncFromSheet(true);
+      return;
+    }
+    const bootUrl = (state.settings && state.settings.googleSheetUrl) || DEFAULT_GOOGLE_SHEET_URL;
+    if (bootUrl && typeof fetch === 'function') {
+      const sep = bootUrl.includes('?') ? '&' : '?';
+      fetch(`${bootUrl}${sep}action=PING&_t=${Date.now()}`, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }))
+        .then(r => r.json())
+        .then(res => {
+          if (res && res.status === 'success') {
+            syncServerClockFromResponse(res);
+          }
+        })
+        .catch(() => {});
+    }
+    autoSyncFromSheet(true, { forceFresh: true });
+  };
+
+  setTimeout(runInitialBackgroundRefresh, 0);
   scheduleAdaptivePoll();
 
   document.addEventListener('visibilitychange', () => {
