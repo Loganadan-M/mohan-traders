@@ -1103,16 +1103,35 @@ function extractCardVal(text, label) {
     }))()`);
     assert.ok(beforeClearOverview.logCount >= 1, 'Sales Log has existing rows before Dashboard clear');
 
-    // Open Clear Dashboard dialog -> verify Current User & All Users options -> test Current User clear first
-    await cdp.eval(`document.querySelector('button[onclick="openClearDashboardDialog()"]').click()`);
+    // Verify cleaned Dashboard layout: no dark-blue hero banner, KPI cards first, quick-action buttons below KPIs, no Clear Dashboard button
+    const dashLayout = await cdp.eval(`(() => {
+      const text = document.getElementById('main-content').innerText || '';
+      const kpi = document.getElementById('dashboard-kpi-grid');
+      const qa = document.getElementById('dashboard-quick-actions');
+      const kpiRect = kpi ? kpi.getBoundingClientRect() : null;
+      const qaRect = qa ? qa.getBoundingClientRect() : null;
+      return {
+        hasHeroHeading: text.includes('Mohana Traders Dashboard') || text.includes('Wholesale Route Operations'),
+        hasClearBtn: Boolean(document.querySelector('button[onclick="openClearDashboardDialog()"]')),
+        hasFreshBtn: Boolean(document.querySelector('button[onclick="openFreshListDialog()"]')),
+        kpiAboveActions: Boolean(kpiRect && qaRect && kpiRect.bottom <= qaRect.top + 2)
+      };
+    })()`);
+    assert.strictEqual(dashLayout.hasHeroHeading, false, 'Top dark-blue hero banner removed cleanly');
+    assert.strictEqual(dashLayout.hasClearBtn, false, 'Standalone red Clear Dashboard button removed cleanly');
+    assert.strictEqual(dashLayout.hasFreshBtn, true, 'Make Fresh List button preserved in Daily Bills header');
+    assert.strictEqual(dashLayout.kpiAboveActions, true, 'KPI summary cards appear cleanly above quick-action buttons');
+
+    // Open Make Fresh List dialog -> verify Current User & All Users options -> test Current User clear first
+    await cdp.eval(`document.querySelector('button[onclick="openFreshListDialog()"]').click()`);
     const clearModalInfo = await cdp.eval(`(() => ({
-      title: document.getElementById('clear-dash-title') ? document.getElementById('clear-dash-title').innerText.trim() : '',
-      hasLocal: Boolean(document.querySelector('button[onclick="confirmClearDashboardView(\\'local\\')"]')),
-      hasAll: Boolean(document.querySelector('button[onclick="confirmClearDashboardView(\\'all\\')"]'))
+      title: document.getElementById('fresh-dialog-title') ? document.getElementById('fresh-dialog-title').innerText.trim() : '',
+      hasLocal: Boolean(document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'local\\')"]')),
+      hasAll: Boolean(document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'all\\')"]'))
     }))()`);
-    assert.strictEqual(clearModalInfo.title, 'Clear Dashboard View', 'Clear Dashboard button opens scope selection dialog');
+    assert.strictEqual(clearModalInfo.title, 'Start a Fresh Bills List', 'Make Fresh List button opens fresh/clear options dialog');
     assert.ok(clearModalInfo.hasLocal && clearModalInfo.hasAll, 'Dialog offers both Current User and All Users options');
-    await cdp.eval(`document.querySelector('button[onclick="confirmClearDashboardView(\\'local\\')"]').click()`);
+    await cdp.eval(`document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'local\\')"]').click()`);
     const clearedCheck = await cdp.eval(`(() => ({
       dashBanner: Boolean(document.getElementById('dashboard-cleared-banner')),
       dashMeta: JSON.parse(localStorage.getItem('mohan_traders_dashboard_meta_v1') || '{}'),
@@ -1166,9 +1185,9 @@ function extractCardVal(text, label) {
     const afterRestoreBanner = await cdp.eval(`Boolean(document.getElementById('dashboard-cleared-banner'))`);
     assert.strictEqual(afterRestoreBanner, false, 'Restore Dashboard removes cleared banner and restores view');
 
-    // Now test Clear for All Users -> syncs CLEAR_DASHBOARD_ALL -> Restore for All Users
-    await cdp.eval(`document.querySelector('button[onclick="openClearDashboardDialog()"]').click()`);
-    await cdp.eval(`document.querySelector('button[onclick="confirmClearDashboardView(\\'all\\')"]').click()`);
+    // Now test Clear for All Users via Make Fresh List -> syncs CLEAR_DASHBOARD_ALL -> Restore for All Users
+    await cdp.eval(`document.querySelector('button[onclick="openFreshListDialog()"]').click()`);
+    await cdp.eval(`document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'all\\')"]').click()`);
     await waitOnline();
     const allClearedBannerText = await cdp.eval(`document.getElementById('dashboard-cleared-banner') ? document.getElementById('dashboard-cleared-banner').innerText : ''`);
     assert.ok(allClearedBannerText.includes('Dashboard Cleared for All Users'), 'All Users banner displayed cleanly');
@@ -1252,7 +1271,7 @@ function extractCardVal(text, label) {
 
       await cdp.send('Page.reload', { ignoreCache: true });
       await waitStateReady();
-      assert.ok(await cdp.eval(`Boolean(document.getElementById('main-content') && document.getElementById('main-content').innerText.includes('Mohana Traders Dashboard'))`), 'Warm production cache renders immediately');
+      assert.ok(await cdp.eval(`Boolean(document.getElementById('dashboard-kpi-grid') && document.getElementById('dashboard-quick-actions'))`), 'Warm production cache renders immediately');
       for (let i = 0; i < 60 && distGetActions.length === 0; i++) {
         await new Promise(r => setTimeout(r, 50));
       }

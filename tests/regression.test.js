@@ -2577,7 +2577,10 @@ async function testAsync(id, description, fn) {
     };
     warmCtx.initApp();
     const immediateHtml = warmCtx.document.getElementById('main-content').innerHTML;
-    assert.ok(immediateHtml.includes('Mohana Traders Dashboard'), 'Warm cache renders UI synchronously before network returns');
+    assert.ok(immediateHtml.includes("Today's Sales") && immediateHtml.includes('New Delivery Bill'), 'Warm cache renders UI synchronously before network returns');
+    assert.ok(!immediateHtml.includes('Wholesale Route Operations') && !immediateHtml.includes('Mohana Traders Dashboard'), 'Dark-blue hero banner wording removed from Dashboard');
+    assert.ok(!immediateHtml.includes('openClearDashboardDialog'), 'Standalone Clear Dashboard button removed from Daily Bills header');
+    assert.ok(immediateHtml.indexOf('id="dashboard-kpi-grid"') < immediateHtml.indexOf('id="dashboard-quick-actions"'), 'KPI summary cards appear above Quick Action buttons');
     assert.strictEqual(fetchedUrls.length, 0, 'Network calls deferred off initial paint frame');
     assert.strictEqual(scheduled.length, 1, 'Background refresh scheduled after initial render');
 

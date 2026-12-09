@@ -553,54 +553,6 @@ function restoreTodayBillsInFreshList() {
   showToast('Restored all delivery bills from today.');
 }
 
-function openClearDashboardDialog() {
-  const container = document.getElementById('modal-container');
-  if (!container) return;
-  const totalCount = getMergedBills({ includeHidden: true }).length;
-
-  container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="clear-dash-title">
-      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
-        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          ${uiIcon('x', 'w-5 h-5')}
-        </button>
-
-        <div class="flex items-start gap-3">
-          <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
-            ${uiIcon('trash-2', 'w-5 h-5')}
-          </div>
-          <div>
-            <h2 id="clear-dash-title" class="text-base font-bold text-slate-900">Clear Dashboard View</h2>
-            <p class="text-xs text-slate-500 mt-0.5">Choose whether to clear this device only or every user's synced Dashboard. Google Sheet &amp; Sales Log records remain safe.</p>
-          </div>
-        </div>
-
-        <div class="space-y-2.5 text-xs">
-          <button type="button" onclick="confirmClearDashboardView('local')" class="w-full text-left p-3.5 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 transition space-y-1">
-            <div class="font-bold text-blue-900 flex items-center justify-between">
-              <span>Clear for Current User (This Device Only)</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white">Local View</span>
-            </div>
-            <p class="text-slate-600">Resets all Dashboard KPIs, route totals &amp; ${totalCount} bill(s) on this device only. Other mobiles &amp; Google Sheet are untouched.</p>
-          </button>
-
-          <button type="button" onclick="confirmClearDashboardView('all')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition space-y-1">
-            <div class="font-bold text-rose-900 flex items-center justify-between">
-              <span>Clear for All Users (All Connected Devices)</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">All Users</span>
-            </div>
-            <p class="text-slate-600">Syncs a shared Dashboard clear across every mobile &amp; desktop for a fresh shift while preserving Google Sheet SALES LOG &amp; Shop ledgers.</p>
-          </button>
-        </div>
-
-        <div class="pt-1 flex justify-end">
-          <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
 function openRestoreDashboardDialog() {
   const container = document.getElementById('modal-container');
   if (!container) return;
@@ -1025,77 +977,8 @@ function renderOverviewView() {
 
   return `
     <div class="space-y-6">
-      <!-- Quick Hero Banner -->
-      <div class="bg-gradient-to-r from-slate-900 to-blue-900 text-white rounded-2xl p-6 shadow-md flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-        <div>
-          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-500/20 text-blue-200 mb-2 border border-blue-400/30">
-            Wholesale Route Operations
-          </span>
-          <h1 class="text-2xl md:text-3xl font-bold tracking-tight">Mohana Traders Dashboard</h1>
-          <p class="text-slate-300 text-sm mt-1">Managing ${state.shops.length} customer shops, ${state.products.length} products &amp; daily vehicle dispatches across Tollgate, Samayapuram &amp; Manachanallur.</p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button type="button" onclick="openQuickSale()" class="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl shadow transition transform active:scale-95">
-            ${uiIcon('plus-circle', 'w-5 h-5')}
-            <span>New Delivery Bill</span>
-          </button>
-          <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            ${uiIcon('truck', 'w-5 h-5')}
-            <span>Daily Goods</span>
-          </button>
-          <button type="button" onclick="switchTab('sales-log')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            ${uiIcon('clipboard-list', 'w-5 h-5')}
-            <span>Sales Log</span>
-          </button>
-          <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            ${uiIcon('building', 'w-5 h-5')}
-            <span>Suppliers</span>
-          </button>
-        </div>
-      </div>
-
-      ${(typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled()) ? `
-        <div class="bg-indigo-50 border border-indigo-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div class="flex items-center gap-2.5 text-xs text-indigo-900">
-            <span class="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-sync shrink-0"></span>
-            <div>
-              <span class="font-bold">Real-Time Shared Session Active (Seq #${Number(state.settings.sharedSessionSeq) || 0})</span>
-              <span class="text-indigo-700 block sm:inline sm:ml-2">
-                ${Number(state.settings.sharedSessionDirtyCount) > 0
-                  ? `${Number(state.settings.sharedSessionDirtyCount)} update(s) synced across devices — queued for batch Google Sheet commit.`
-                  : 'All devices synchronized • Google Sheet up-to-date.'}
-              </span>
-            </div>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <button type="button" onclick="flushSharedSessionToSheet({ interactive: true })" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
-              Commit to Sheet${Number(state.settings.sharedSessionDirtyCount) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}
-            </button>
-            <button type="button" onclick="switchTab('settings')" class="px-3 py-1.5 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold rounded-xl text-xs transition whitespace-nowrap">
-              Session Settings
-            </button>
-          </div>
-        </div>
-      ` : ''}
-
-      ${dashCleared ? `
-        <div id="dashboard-cleared-banner" class="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div class="text-xs text-amber-950">
-            <span class="font-bold">
-              ${(getDashboardClearScope() === 'all' || getDashboardClearScope() === 'both')
-                ? 'Dashboard Cleared for All Users'
-                : 'Dashboard Cleared for Current User (This Device)'}
-            </span>
-            <span class="text-amber-800 block sm:inline sm:ml-2">Only bills created after clearing appear below. Google Sheet, Sales Log &amp; Shop ledgers remain preserved.</span>
-          </div>
-          <button type="button" onclick="restoreDashboardView('auto')" class="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
-            Restore Dashboard
-          </button>
-        </div>
-      ` : ''}
-
       <!-- KPI Metric Cards -->
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div id="dashboard-kpi-grid" class="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
           <div class="flex items-center justify-between text-slate-500 mb-2">
             <span class="text-xs font-semibold uppercase tracking-wider">Today's Sales</span>
@@ -1152,6 +1035,66 @@ function renderOverviewView() {
           </div>
         </div>
       </div>
+
+      <!-- Quick Action Bar -->
+      <div id="dashboard-quick-actions" class="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <button type="button" onclick="openQuickSale()" class="inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-3 rounded-xl shadow-sm transition active:scale-95 text-sm min-h-[48px]">
+          ${uiIcon('plus-circle', 'w-5 h-5 shrink-0')}
+          <span>New Delivery Bill</span>
+        </button>
+        <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200/90 font-semibold px-4 py-3 rounded-xl shadow-sm transition active:scale-95 text-sm min-h-[48px]">
+          ${uiIcon('truck', 'w-5 h-5 text-blue-600 shrink-0')}
+          <span>Daily Goods</span>
+        </button>
+        <button type="button" onclick="switchTab('sales-log')" class="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200/90 font-semibold px-4 py-3 rounded-xl shadow-sm transition active:scale-95 text-sm min-h-[48px]">
+          ${uiIcon('clipboard-list', 'w-5 h-5 text-indigo-600 shrink-0')}
+          <span>Sales Log</span>
+        </button>
+        <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200/90 font-semibold px-4 py-3 rounded-xl shadow-sm transition active:scale-95 text-sm min-h-[48px]">
+          ${uiIcon('building', 'w-5 h-5 text-slate-600 shrink-0')}
+          <span>Suppliers</span>
+        </button>
+      </div>
+
+      ${(typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled()) ? `
+        <div class="bg-indigo-50 border border-indigo-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 text-xs text-indigo-900">
+            <span class="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-sync shrink-0"></span>
+            <div>
+              <span class="font-bold">Real-Time Shared Session Active (Seq #${Number(state.settings.sharedSessionSeq) || 0})</span>
+              <span class="text-indigo-700 block sm:inline sm:ml-2">
+                ${Number(state.settings.sharedSessionDirtyCount) > 0
+                  ? `${Number(state.settings.sharedSessionDirtyCount)} update(s) synced across devices — queued for batch Google Sheet commit.`
+                  : 'All devices synchronized • Google Sheet up-to-date.'}
+              </span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="flushSharedSessionToSheet({ interactive: true })" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
+              Commit to Sheet${Number(state.settings.sharedSessionDirtyCount) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}
+            </button>
+            <button type="button" onclick="switchTab('settings')" class="px-3 py-1.5 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold rounded-xl text-xs transition whitespace-nowrap">
+              Session Settings
+            </button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${dashCleared ? `
+        <div id="dashboard-cleared-banner" class="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="text-xs text-amber-950">
+            <span class="font-bold">
+              ${(getDashboardClearScope() === 'all' || getDashboardClearScope() === 'both')
+                ? 'Dashboard Cleared for All Users'
+                : 'Dashboard Cleared for Current User (This Device)'}
+            </span>
+            <span class="text-amber-800 block sm:inline sm:ml-2">Only bills created after clearing appear below. Google Sheet, Sales Log &amp; Shop ledgers remain preserved.</span>
+          </div>
+          <button type="button" onclick="restoreDashboardView('auto')" class="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
+            Restore Dashboard
+          </button>
+        </div>
+      ` : ''}
 
       <!-- Route Cards Breakdown -->
       <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm">
@@ -1239,11 +1182,6 @@ function renderHomeBillsSectionHtml() {
             <button type="button" onclick="openFreshListDialog()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs shadow-sm transition active:scale-95">
               ${uiIcon('sparkles', 'w-4 h-4 text-emerald-400')}
               <span>Make Fresh List</span>
-            </button>
-
-            <button type="button" onclick="openClearDashboardDialog()" title="Clear Dashboard for Current User or All Users without erasing Google Sheet data" class="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-xl text-xs transition active:scale-95">
-              ${uiIcon('trash-2', 'w-4 h-4')}
-              <span>Clear Dashboard</span>
             </button>
           </div>
         </div>
