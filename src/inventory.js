@@ -56,15 +56,15 @@ function renderDailyGoodsView() {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" onclick="switchTab('pos')" class="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3.5 py-2 rounded-xl text-sm shadow transition">
-            <i data-lucide="shopping-cart" class="w-4 h-4"></i>
+            ${uiIcon('shopping-cart', 'w-4 h-4')}
             <span>Go to Billing (${chosenEntries.length})</span>
           </button>
           <button type="button" onclick="saveDailyGoodsSheet()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm shadow transition">
-            <i data-lucide="save" class="w-4 h-4"></i>
+            ${uiIcon('save', 'w-4 h-4')}
             <span>Save &amp; Sync</span>
           </button>
           <button type="button" onclick="openClearDailyGoodsDialog()" class="inline-flex items-center gap-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold px-3.5 py-2 rounded-xl text-sm transition">
-            <i data-lucide="trash-2" class="w-4 h-4"></i>
+            ${uiIcon('trash-2', 'w-4 h-4')}
             <span>Clear &amp; Make Fresh</span>
           </button>
         </div>
@@ -101,7 +101,7 @@ function renderDailyGoodsView() {
             <span class="text-xs font-semibold text-slate-500">Warehouse Total: ${totalWarehouseUnits} units</span>
             ${chosenEntries.length > 0 ? `
               <button type="button" onclick="openClearDailyGoodsDialog()" class="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-lg text-xs transition">
-                <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                ${uiIcon('rotate-ccw', 'w-3.5 h-3.5')}
                 <span>Clear Taken</span>
               </button>
             ` : ''}
@@ -176,14 +176,14 @@ function renderDailyGoodsView() {
               <p class="text-xs text-slate-500">Adding to Daily Goods deducts from Warehouse Stock automatically.</p>
             </div>
             <div class="relative w-full sm:w-64">
-              <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+              ${uiIcon('search', 'w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none')}
               <input type="text" id="daily-warehouse-search" value="${escapeHtml(state.dailyGoodsQuery || '')}" oninput="filterDailyGoodsCatalog(this.value)" placeholder="Search warehouse product..." aria-label="Search warehouse product" class="bg-slate-50 border border-slate-200 rounded-lg pl-8 pr-8 py-1.5 text-xs w-full focus:outline-none focus:ring-2 focus:ring-blue-500">
               <button type="button" onclick="document.getElementById('daily-warehouse-search').value=''; filterDailyGoodsCatalog('');" aria-label="Clear warehouse search" class="absolute right-1 top-0.5 px-1.5 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
             </div>
           </div>
           <div class="flex flex-wrap gap-1 text-xs">
             ${['All', 'Tea', 'Health Drink', 'Milk Drink', 'Coffee', 'Other'].map(c => `
-              <button type="button" onclick="setDailyGoodsCategory('${safeJsArg(c)}')" class="px-2.5 py-1 rounded-lg font-medium ${cat === c ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+              <button type="button" data-dg-cat="${escapeHtml(c)}" onclick="setDailyGoodsCategory('${safeJsArg(c)}')" class="px-2.5 py-1 rounded-lg font-medium ${cat === c ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
                 ${escapeHtml(c)}
               </button>
             `).join('')}
@@ -203,39 +203,54 @@ function renderDailyGoodsView() {
                 <th scope="col">Add Qty</th>
               </tr>
             </thead>
-            <tbody>
-              ${warehouseFiltered.map((e, idx) => {
-                const p = e.product;
-                const noStock = e.warehouseStock <= 0;
-                return `
-                  <tr data-brand="${escapeHtml((p.name + ' ' + p.category).toLowerCase())}">
-                    <td class="text-slate-400 text-xs">${idx + 1}</td>
-                    <th scope="row" class="font-bold text-slate-900">${escapeHtml(p.name)}</th>
-                    <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
-                    <td class="text-slate-700">₹${p.rate}</td>
-                    <td class="font-bold ${noStock ? 'text-rose-600' : e.warehouseStock < 15 ? 'text-amber-600' : 'text-slate-900'}">${e.warehouseStock}</td>
-                    <td class="font-semibold ${e.taken > 0 ? 'text-blue-600' : 'text-slate-400'}">${e.taken}</td>
-                    <td>
-                      <div class="flex items-center gap-1.5">
-                        <input type="number" step="1" min="1" max="${Math.max(1, e.warehouseStock)}" inputmode="numeric" value="1" id="wh-take-qty-${escapeHtml(p.id)}" ${noStock ? 'disabled' : ''} aria-label="Quantity of ${escapeHtml(p.name)} to add to Daily Goods" class="w-16 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white">
-                        <button type="button" ${noStock ? 'disabled' : `onclick="addProductToDailyGoods('${safeJsArg(p.id)}')"`} class="px-3 py-1.5 text-xs font-semibold rounded-lg transition whitespace-nowrap ${
-                          noStock
-                            ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                            : 'bg-blue-600 hover:bg-blue-700 text-white shadow-sm'
-                        }">
-                          ${noStock ? 'Out of Stock' : '+ Add'}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                `;
-              }).join('')}
+            <tbody id="daily-wh-tbody">
+              ${renderDailyGoodsWarehouseRowsHtml(warehouseFiltered)}
             </tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+}
+
+function getDailyGoodsWarehouseFiltered(catVal, queryVal) {
+  const summaryList = getDailyGoodsSummaryList();
+  const cat = catVal !== undefined ? catVal : (state.dailyGoodsCategory || 'All');
+  const query = (queryVal !== undefined ? queryVal : (state.dailyGoodsQuery || '')).toLowerCase().trim();
+  return summaryList.filter(e => {
+    const matchCat = cat === 'All' || e.product.category === cat;
+    const matchQ = !query || e.product.name.toLowerCase().includes(query) || (e.product.category && e.product.category.toLowerCase().includes(query));
+    return matchCat && matchQ;
+  });
+}
+
+function renderDailyGoodsWarehouseRowsHtml(warehouseFiltered) {
+  return (warehouseFiltered || []).map((e, idx) => {
+    const p = e.product;
+    const noStock = e.warehouseStock <= 0;
+    return `
+      <tr data-brand="${escapeHtml((p.name + ' ' + p.category).toLowerCase())}">
+        <td class="text-slate-400 text-xs">${idx + 1}</td>
+        <th scope="row" class="font-bold text-slate-900">${escapeHtml(p.name)}</th>
+        <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700">${escapeHtml(p.category)}</span></td>
+        <td class="text-slate-700">₹${p.rate}</td>
+        <td class="font-bold ${noStock ? 'text-rose-600' : e.warehouseStock < 15 ? 'text-amber-600' : 'text-slate-900'}">${e.warehouseStock}</td>
+        <td class="font-semibold ${e.taken > 0 ? 'text-blue-600' : 'text-slate-400'}">${e.taken}</td>
+        <td>
+          <div class="flex items-center gap-1.5">
+            <input type="number" step="1" min="1" max="${Math.max(1, e.warehouseStock)}" inputmode="numeric" value="1" id="wh-take-qty-${escapeHtml(p.id)}" ${noStock ? 'disabled' : ''} aria-label="Quantity of ${escapeHtml(p.name)} to add to Daily Goods" class="w-16 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 focus:bg-white">
+            <button type="button" ${noStock ? 'disabled' : `onclick="addProductToDailyGoods('${safeJsArg(p.id)}')"`} class="px-3 py-1.5 text-xs font-semibold rounded-lg transition whitespace-nowrap ${
+              noStock
+                ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                : 'bg-blue-600 hover:bg-blue-700 text-white shadow-sm'
+            }">
+              ${noStock ? 'Out of Stock' : '+ Add'}
+            </button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
 function ensureDailyTakenEntry(prod) {
@@ -270,7 +285,6 @@ function addProductToDailyGoods(productId, qtyOverride) {
   if (qty === null) {
     showToast('Please enter a valid positive whole-number quantity.', true);
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return;
   }
 
@@ -291,7 +305,6 @@ function addProductToDailyGoods(productId, qtyOverride) {
 
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   syncWithGoogleSheet(
     { action: 'ADD_DAILY_GOOD', productName: prod.name, qty: qty },
@@ -306,14 +319,12 @@ function adjustDailyGoodQty(productId, rawNextTaken) {
 
   if (rawNextTaken === '' || rawNextTaken === null || rawNextTaken === undefined) {
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return;
   }
   const numVal = Number(rawNextTaken);
   if (!Number.isFinite(numVal) || numVal < 0 || !Number.isInteger(numVal)) {
     showToast('Daily taken quantity must be a whole number.', true);
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return;
   }
 
@@ -325,7 +336,6 @@ function adjustDailyGoodQty(productId, rawNextTaken) {
   if (nextTaken < soldQty) {
     showToast(`Cannot reduce Taken below already sold quantity (${soldQty}).`, true);
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return;
   }
 
@@ -336,7 +346,6 @@ function adjustDailyGoodQty(productId, rawNextTaken) {
   if (delta > availWarehouse) {
     showToast(`Only ${availWarehouse} unit(s) left in Warehouse Stock for ${prod.name}.`, true);
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return;
   }
 
@@ -359,7 +368,6 @@ function adjustDailyGoodQty(productId, rawNextTaken) {
 
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   if (delta > 0) {
     syncWithGoogleSheet(
@@ -396,7 +404,6 @@ function removeDailyGood(productId) {
 
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   syncWithGoogleSheet(
     { action: 'REMOVE_DAILY_GOOD', productName: prod.name, qty: removable },
@@ -424,7 +431,6 @@ function saveDailyGoodsSheet() {
 
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'SET_DAILY_GOODS', items: state.dailyTaken },
     { successMessage: 'Daily Goods synced with Google Sheet!' }
@@ -456,7 +462,7 @@ function openClearDailyGoodsDialog() {
       <div class="flex items-start justify-between gap-3">
         <div class="flex items-center gap-2.5">
           <div class="p-2 bg-amber-50 text-amber-600 rounded-xl border border-amber-200">
-            <i data-lucide="alert-triangle" class="w-5 h-5"></i>
+            ${uiIcon('alert-triangle', 'w-5 h-5')}
           </div>
           <div>
             <h1 id="clear-dg-dialog-title" class="text-base font-bold text-slate-900">Clear All Daily Taken &amp; Make Fresh?</h1>
@@ -464,7 +470,7 @@ function openClearDailyGoodsDialog() {
           </div>
         </div>
         <button type="button" onclick="closeClearDailyGoodsDialog()" aria-label="Close dialog" class="text-slate-400 hover:text-slate-600 p-1 rounded-lg">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
       </div>
 
@@ -482,7 +488,7 @@ function openClearDailyGoodsDialog() {
           Cancel
         </button>
         <button type="submit" value="confirm" class="flex-1 py-2.5 px-4 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl text-xs shadow transition inline-flex items-center justify-center gap-1.5">
-          <i data-lucide="trash-2" class="w-4 h-4"></i>
+          ${uiIcon('trash-2', 'w-4 h-4')}
           <span>Yes, Clear &amp; Make Fresh</span>
         </button>
       </form>
@@ -512,7 +518,6 @@ function openClearDailyGoodsDialog() {
     dialog.dataset.boundClose = 'true';
   }
 
-  if (window.lucide) window.lucide.createIcons();
   dialog.showModal();
 }
 
@@ -541,7 +546,6 @@ function performClearDailyGoods() {
   state.cart = [];
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   syncWithGoogleSheet(
     { action: 'RESET_DAILY_GOODS' },
@@ -563,8 +567,16 @@ function resetDailyLoad() {
 
 function setDailyGoodsCategory(cat) {
   state.dailyGoodsCategory = cat || 'All';
+  const tbody = document.getElementById('daily-wh-tbody');
+  if (tbody) {
+    document.querySelectorAll('[data-dg-cat]').forEach(btn => {
+      const isMatch = btn.getAttribute('data-dg-cat') === state.dailyGoodsCategory;
+      btn.className = `px-2.5 py-1 rounded-lg font-medium ${isMatch ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`;
+    });
+    tbody.innerHTML = renderDailyGoodsWarehouseRowsHtml(getDailyGoodsWarehouseFiltered(state.dailyGoodsCategory, state.dailyGoodsQuery));
+    return;
+  }
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function filterDailyGoodsCatalog(val) {
@@ -602,11 +614,11 @@ function renderProductsView() {
         </div>
         <div class="flex flex-wrap gap-2">
           <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold px-3.5 py-2.5 rounded-xl text-sm transition">
-            <i data-lucide="building" class="w-4 h-4"></i>
+            ${uiIcon('building', 'w-4 h-4')}
             <span>Suppliers (${(state.suppliers || []).length})</span>
           </button>
           <button type="button" onclick="openAddProductModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
-            <i data-lucide="plus-circle" class="w-4 h-4"></i>
+            ${uiIcon('plus-circle', 'w-4 h-4')}
             <span>Add New Product</span>
           </button>
         </div>
@@ -615,7 +627,7 @@ function renderProductsView() {
       <!-- Product Search & Filter Bar -->
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          ${uiIcon('search', 'w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none')}
           <input type="text" id="product-search-input" value="${escapeHtml(state.prodQuery || '')}" oninput="filterProductCatalog(this.value)" placeholder="Search product name or category..." class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
           <button type="button" id="product-search-clear" onclick="filterProductCatalog('')" aria-label="Clear product catalog search" class="${state.prodQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
@@ -724,7 +736,6 @@ function filterProductCatalog(query) {
     refocused.focus();
     refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function filterProductCatPill(cat) {
@@ -740,7 +751,6 @@ function filterProductCatPill(cat) {
     return;
   }
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function openAddProductModal() {
@@ -751,11 +761,11 @@ function openAddProductModal() {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Add New Product">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="package-plus" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('package-plus', 'w-5 h-5 text-blue-600')}
           <span>Add New Product / Brand</span>
         </h2>
 
@@ -801,7 +811,6 @@ function openAddProductModal() {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function handleAddProductSubmit(e) {
@@ -855,7 +864,6 @@ function handleAddProductSubmit(e) {
     saveToStorage();
     closeModal();
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     syncWithGoogleSheet(
       { action: 'UPDATE_PRODUCT_PRICE', productId: existingProd.id, name: existingProd.name, rate: rate, category: category, stock: stock },
       { successMessage: `Product "${existingProd.name}" price updated in Google Sheet (₹${rate})!` }
@@ -890,7 +898,6 @@ function handleAddProductSubmit(e) {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'ADD_PRODUCT', product: newProd },
     { successMessage: `Product "${name}" (₹${rate}) added to Google Sheet!` }
@@ -909,11 +916,11 @@ function openEditPriceModal(productId) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="edit-price-modal-title">
       <div class="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <h2 id="edit-price-modal-title" class="text-base font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="edit-3" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('edit-3', 'w-5 h-5 text-blue-600')}
           <span>Update Rate &amp; Warehouse Stock</span>
         </h2>
 
@@ -941,7 +948,6 @@ function openEditPriceModal(productId) {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function handleEditPriceSubmit(e, productId) {
@@ -999,7 +1005,6 @@ function handleEditPriceSubmit(e, productId) {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'UPDATE_PRODUCT_PRICE', productId: prod.id, name: prod.name, rate: newRate, category: prod.category, stock: prod.stock },
     { successMessage: `Rate (₹${newRate}) & stock (${prod.stock}) for "${prod.name}" updated in Google Sheet!` }

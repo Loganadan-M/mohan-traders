@@ -40,48 +40,37 @@ function renderShopsView() {
         <div class="flex flex-wrap gap-2">
           ${remindableDueShops.length > 0 ? `
             <button type="button" onclick="openDueRemindersModal()" class="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3.5 py-2.5 rounded-xl text-xs sm:text-sm shadow transition">
-              <i data-lucide="message-circle" class="w-4 h-4"></i>
+              ${uiIcon('message-circle', 'w-4 h-4')}
               <span>Due Reminders (${remindableDueShops.length})</span>
             </button>
           ` : ''}
           <button type="button" onclick="openAddShopModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
-            <i data-lucide="plus-circle" class="w-4 h-4"></i>
+            ${uiIcon('plus-circle', 'w-4 h-4')}
             <span>Add New Shop</span>
           </button>
         </div>
       </div>
 
       <!-- Shops Dues Summary -->
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Shops (${escapeHtml(currentRoute)})</div>
-          <div class="text-xl font-bold text-slate-900 mt-1">${routeFiltered.length}</div>
-        </div>
-        <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Shops with Pending Due</div>
-          <div class="text-xl font-bold text-amber-600 mt-1">${dueShopsInRoute.length} Shops</div>
-        </div>
-        <div class="bg-white p-4 rounded-xl border border-slate-200">
-          <div class="text-xs text-slate-500 font-semibold uppercase">Total Outstanding Dues</div>
-          <div class="text-xl font-bold ${totalRouteDue > 0 ? 'text-rose-600' : 'text-emerald-600'} mt-1">₹${formatCurrency(totalRouteDue)}</div>
-        </div>
+      <div id="shops-summary-strip">
+        ${renderShopsSummaryCardsHtml(currentRoute, routeFiltered.length, dueShopsInRoute.length, totalRouteDue)}
       </div>
 
       <!-- Route Tabs & Search -->
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
         <div class="flex flex-wrap gap-1.5 text-xs w-full md:w-auto items-center">
           ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
-            <button type="button" onclick="setShopTabRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${currentRoute === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+            <button type="button" data-shop-route="${escapeHtml(r)}" onclick="setShopTabRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${currentRoute === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
               ${escapeHtml(r)} (${counts[r]})
             </button>
           `).join('')}
-          <button type="button" onclick="toggleShopsDueFilter()" class="px-3 py-1.5 rounded-lg font-semibold transition ${state.shopsDueOnly ? 'bg-amber-600 text-white shadow-sm' : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'}">
+          <button type="button" id="shops-due-toggle-btn" onclick="toggleShopsDueFilter()" class="px-3 py-1.5 rounded-lg font-semibold transition ${state.shopsDueOnly ? 'bg-amber-600 text-white shadow-sm' : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'}">
             With Due Only (${dueShopsInRoute.length})
           </button>
         </div>
 
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          ${uiIcon('search', 'w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none')}
           <input type="text" id="shops-search-input" value="${escapeHtml(state.shopSearchQuery || '')}" oninput="filterShopsDirectory(this.value)" placeholder="Search shop name, landmark or phone..." class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
           <button type="button" id="shops-search-clear" onclick="filterShopsDirectory('')" aria-label="Clear shop search" class="${state.shopSearchQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
@@ -181,17 +170,60 @@ function renderShopRowsHtml(list, dupShopNames) {
   }).join('');
 }
 
+function renderShopsSummaryCardsHtml(currentRoute, routeFilteredCount, dueCount, totalRouteDue) {
+  return `
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Shops (${escapeHtml(currentRoute)})</div>
+          <div class="text-xl font-bold text-slate-900 mt-1">${routeFilteredCount}</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Shops with Pending Due</div>
+          <div class="text-xl font-bold text-amber-600 mt-1">${dueCount} Shops</div>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs text-slate-500 font-semibold uppercase">Total Outstanding Dues</div>
+          <div class="text-xl font-bold ${totalRouteDue > 0 ? 'text-rose-600' : 'text-emerald-600'} mt-1">₹${formatCurrency(totalRouteDue)}</div>
+        </div>
+      </div>
+  `;
+}
+
+function refreshShopsDirectoryDOM() {
+  const tbody = document.getElementById('shops-table-body');
+  if (!tbody) return false;
+  const currentRoute = state.activeRoute || 'All';
+  const routeFiltered = currentRoute === 'All' ? state.shops : state.shops.filter(s => s.area === currentRoute);
+  const dueShopsInRoute = routeFiltered.filter(s => (Number(s.previousBalance) || 0) > 0);
+  const totalRouteDue = roundMoney(dueShopsInRoute.reduce((acc, s) => acc + (Number(s.previousBalance) || 0), 0));
+  const summaryStrip = document.getElementById('shops-summary-strip');
+  if (summaryStrip) {
+    summaryStrip.innerHTML = renderShopsSummaryCardsHtml(currentRoute, routeFiltered.length, dueShopsInRoute.length, totalRouteDue);
+  }
+  document.querySelectorAll('[data-shop-route]').forEach(btn => {
+    const isMatch = btn.getAttribute('data-shop-route') === currentRoute;
+    btn.className = `px-3 py-1.5 rounded-lg font-semibold transition ${isMatch ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`;
+  });
+  const dueBtn = document.getElementById('shops-due-toggle-btn');
+  if (dueBtn) {
+    dueBtn.className = `px-3 py-1.5 rounded-lg font-semibold transition ${state.shopsDueOnly ? 'bg-amber-600 text-white shadow-sm' : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'}`;
+    dueBtn.textContent = `With Due Only (${dueShopsInRoute.length})`;
+  }
+  tbody.innerHTML = renderShopRowsHtml(getFilteredShopsList(), getShopDuplicateNameSet(state.shops));
+  return true;
+}
+
 function setShopTabRoute(route) {
   state.activeRoute = route;
   saveToStorage();
+  if (refreshShopsDirectoryDOM()) return;
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function toggleShopsDueFilter() {
   state.shopsDueOnly = !state.shopsDueOnly;
+  if (refreshShopsDirectoryDOM()) return;
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function filterShopsDirectory(val) {
@@ -215,7 +247,6 @@ function filterShopsDirectory(val) {
     refocused.focus();
     refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function startSaleForShop(shopId) {
@@ -266,11 +297,11 @@ function openAddShopModal() {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Add New Customer Shop">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="store" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('store', 'w-5 h-5 text-blue-600')}
           <span>Add New Customer Shop</span>
         </h2>
 
@@ -318,7 +349,6 @@ function openAddShopModal() {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function handleAddShopSubmit(e) {
@@ -374,7 +404,6 @@ function handleAddShopSubmit(e) {
   updateNavCounts();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'ADD_SHOP', shop: newShop },
     { successMessage: `Shop "${name}" (${area}${landmark ? ' • ' + landmark : ''}) added to Google Sheet!` }
@@ -392,11 +421,11 @@ function openEditShopModal(shopId) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Edit Shop Details">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="pencil" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('pencil', 'w-5 h-5 text-blue-600')}
           <span>Edit Shop &amp; Landmark</span>
         </h2>
 
@@ -439,7 +468,6 @@ function openEditShopModal(shopId) {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function handleEditShopSubmit(e, shopId) {
@@ -518,7 +546,6 @@ function handleEditShopSubmit(e, shopId) {
   updateNavCounts();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   syncWithGoogleSheet(
     {
@@ -555,11 +582,11 @@ function openCollectPaymentModal(shopId) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Collect Outstanding Dues">
       <div class="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="wallet" class="w-5 h-5 text-emerald-600"></i>
+          ${uiIcon('wallet', 'w-5 h-5 text-emerald-600')}
           <span>Collect Outstanding Dues</span>
         </h2>
 
@@ -609,7 +636,6 @@ function openCollectPaymentModal(shopId) {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function setPaymentQuickAmount(amount, currentDue) {
@@ -686,7 +712,6 @@ function handleCollectPaymentSubmit(e, shopId) {
     saveToStorage();
     closeModal();
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     syncWithGoogleSheet(
       { action: 'RECORD_PAYMENT', payment: paymentRecord },
       { successMessage: `Payment ₹${formatCurrency(amount)} saved! Remaining due for "${shop.name}": ₹${formatCurrency(remainingDue)}` }
@@ -725,7 +750,7 @@ function openShopLedger(shopId) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Shop Ledger">
       <div class="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <div>
@@ -821,7 +846,7 @@ function openShopLedger(shopId) {
           </button>
           ${roundMoney(shop.previousBalance) > 0 ? `
             <button type="button" onclick="sendShopDueWhatsApp('${safeJsArg(shop.id)}')" class="flex-1 min-w-[120px] py-2 bg-slate-800 hover:bg-slate-900 text-white font-semibold rounded-xl text-xs transition inline-flex items-center justify-center gap-1">
-              <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+              ${uiIcon('message-circle', 'w-3.5 h-3.5')}
               <span>WhatsApp Reminder</span>
             </button>
           ` : ''}
@@ -829,7 +854,6 @@ function openShopLedger(shopId) {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function buildDueReminderMessage(shop) {
@@ -874,12 +898,12 @@ function openDueRemindersModal() {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Free WhatsApp Due Reminders">
       <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <div>
           <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <i data-lucide="message-circle" class="w-5 h-5 text-emerald-600"></i>
+            ${uiIcon('message-circle', 'w-5 h-5 text-emerald-600')}
             <span>Free WhatsApp Due Reminders (${list.length})</span>
           </h2>
           <p class="text-xs text-slate-500 mt-0.5">₹0.00 cost: Tap Send beside any shop to open their pre-filled WhatsApp chat directly.</p>
@@ -913,7 +937,6 @@ function openDueRemindersModal() {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function triggerQueuedDueReminder(shopId) {
@@ -934,7 +957,7 @@ function renderSuppliersView() {
           <p class="text-sm text-slate-500">Manage beverage manufacturers, tea estates, and record restock shipments.</p>
         </div>
         <button type="button" onclick="openAddSupplierModal()" class="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
-          <i data-lucide="plus-circle" class="w-4 h-4"></i>
+          ${uiIcon('plus-circle', 'w-4 h-4')}
           <span>Add New Supplier</span>
         </button>
       </div>
@@ -952,15 +975,15 @@ function renderSuppliersView() {
             </div>
             <div class="text-xs text-slate-600 space-y-1 pt-2 border-t border-slate-100">
               <div class="flex items-center gap-1.5">
-                <i data-lucide="phone" class="w-3.5 h-3.5 text-slate-400"></i>
+                ${uiIcon('phone', 'w-3.5 h-3.5 text-slate-400')}
                 <span>${escapeHtml(sup.phone || '—')}</span>
               </div>
               <div class="flex items-center gap-1.5">
-                <i data-lucide="map-pin" class="w-3.5 h-3.5 text-slate-400"></i>
+                ${uiIcon('map-pin', 'w-3.5 h-3.5 text-slate-400')}
                 <span>${escapeHtml(sup.address || '—')}</span>
               </div>
               <div class="flex items-center gap-1.5">
-                <i data-lucide="package" class="w-3.5 h-3.5 text-slate-400"></i>
+                ${uiIcon('package', 'w-3.5 h-3.5 text-slate-400')}
                 <span>${escapeHtml(sup.productsSupplied || 'All')}</span>
               </div>
             </div>
@@ -979,11 +1002,11 @@ function openAddSupplierModal() {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Add New Supplier">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="truck" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('truck', 'w-5 h-5 text-blue-600')}
           <span>Add New Supplier</span>
         </h2>
 
@@ -1017,7 +1040,6 @@ function openAddSupplierModal() {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function handleAddSupplierSubmit(e) {
@@ -1037,7 +1059,6 @@ function handleAddSupplierSubmit(e) {
     saveToStorage();
     closeModal();
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     syncWithGoogleSheet(
       { action: 'ADD_SUPPLIER', supplier: existing },
       { successMessage: `Supplier "${name}" updated in Google Sheet!` }
@@ -1058,7 +1079,6 @@ function handleAddSupplierSubmit(e) {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
   syncWithGoogleSheet(
     { action: 'ADD_SUPPLIER', supplier: newSup },
     { successMessage: `Supplier "${name}" synced to Google Sheet!` }

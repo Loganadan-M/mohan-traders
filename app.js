@@ -41,10 +41,6 @@ function switchTab(tabName, options = {}) {
 
   renderCurrentTab();
 
-  if (window.lucide) {
-    window.lucide.createIcons();
-  }
-
   saveToStorage();
 }
 
@@ -124,7 +120,6 @@ function setupEventListeners() {
       updateSyncStatusBadge();
       if (!isInputFocusedInMain()) {
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
       }
     }
   });

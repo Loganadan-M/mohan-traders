@@ -104,7 +104,6 @@ async function toggleSharedSessionMode(enabled) {
       await autoSyncFromSheet(false, { forceFresh: true });
     }
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return;
   }
 
@@ -115,7 +114,6 @@ async function toggleSharedSessionMode(enabled) {
     if (!flushed) {
       showToast('Resolve pending Sheet commit before switching off Shared Session.', true);
       renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
       return;
     }
   }
@@ -125,7 +123,6 @@ async function toggleSharedSessionMode(enabled) {
   if (typeof scheduleAdaptivePoll === 'function') scheduleAdaptivePoll();
   showToast('Switched to Direct Google Sheet Sync mode.');
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 async function flushSharedSessionToSheet(options = {}) {
@@ -161,7 +158,6 @@ async function flushSharedSessionToSheet(options = {}) {
     }
     if (!isInputFocusedInMain()) {
       renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
     }
     return true;
   } catch (err) {
@@ -174,7 +170,6 @@ async function flushSharedSessionToSheet(options = {}) {
       showToast(`Commit to Sheet failed: ${state.lastSyncError}`, true);
     }
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     return false;
   }
 }
@@ -200,7 +195,6 @@ async function refreshSharedSessionFromSheet() {
     showToast('Refreshed Shared Session from live Google Sheet (pending ops replayed).');
     if (!isInputFocusedInMain()) {
       renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
     }
     return true;
   } catch (err) {

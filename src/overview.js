@@ -382,11 +382,25 @@ function getRecentBills() {
   return getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).slice(-50).reverse();
 }
 
+function refreshHomeBillsSectionDOM() {
+  const sec = document.getElementById('home-bills-section');
+  if (sec) {
+    const activeEl = document.activeElement;
+    const preserveTabFocus = activeEl && activeEl.classList && activeEl.classList.contains('bills-tab');
+    sec.innerHTML = renderHomeBillsSectionHtml();
+    if (preserveTabFocus) {
+      const targetTab = document.getElementById(state.homeBillsView === 'recent' ? 'tab-bills-recent' : 'tab-bills-daily');
+      if (targetTab) targetTab.focus();
+    }
+    return;
+  }
+  renderCurrentTab();
+}
+
 function setHomeBillsView(view) {
   state.homeBillsView = view === 'recent' ? 'recent' : 'daily';
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshHomeBillsSectionDOM();
 }
 
 function handleBillsTabKeydown(e) {
@@ -433,7 +447,7 @@ function openFreshListDialog() {
       <div class="flex items-start justify-between gap-3">
         <div class="flex items-center gap-2.5">
           <div class="p-2 rounded-xl bg-blue-50 text-blue-600">
-            <i data-lucide="sparkles" class="w-5 h-5" aria-hidden="true"></i>
+            ${uiIcon('sparkles', 'w-5 h-5')}
           </div>
           <div>
             <h3 id="fresh-dialog-title" class="text-base font-bold text-slate-900">Start a Fresh Bills List</h3>
@@ -441,7 +455,7 @@ function openFreshListDialog() {
           </div>
         </div>
         <button type="button" onclick="closeFreshListDialog()" aria-label="Close dialog" class="text-slate-400 hover:text-slate-600 p-1 rounded-lg">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
       </div>
 
@@ -503,7 +517,6 @@ function openFreshListDialog() {
     dialog.dataset.boundBackdrop = 'true';
   }
 
-  if (window.lucide) window.lucide.createIcons();
   dialog.showModal();
 }
 
@@ -519,8 +532,7 @@ function confirmMakeFreshDailyList() {
   state.homeBillsView = 'daily';
   saveToStorage();
   closeFreshListDialog();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshHomeBillsSectionDOM();
   showToast('Fresh daily bills list started! New bills will appear cleanly here.');
 }
 
@@ -528,8 +540,7 @@ function restoreTodayBillsInFreshList() {
   state.settings.dailyListResetAt = null;
   state.homeBillsView = 'daily';
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshHomeBillsSectionDOM();
   showToast('Restored all delivery bills from today.');
 }
 
@@ -542,12 +553,12 @@ function openClearDashboardDialog() {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="clear-dash-title">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <div class="flex items-start gap-3">
           <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
-            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-5 h-5" aria-hidden="true"></i>')}
+            ${uiIcon('trash-2', 'w-5 h-5')}
           </div>
           <div>
             <h2 id="clear-dash-title" class="text-base font-bold text-slate-900">Clear Dashboard View</h2>
@@ -579,7 +590,6 @@ function openClearDashboardDialog() {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function openRestoreDashboardDialog() {
@@ -590,7 +600,7 @@ function openRestoreDashboardDialog() {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="restore-dash-title">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <div>
@@ -622,7 +632,6 @@ function openRestoreDashboardDialog() {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function confirmClearDashboardView(scope = 'local') {
@@ -664,7 +673,6 @@ function confirmClearDashboardView(scope = 'local') {
   closeFreshListDialog();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   if (clearScope === 'all') {
     syncWithGoogleSheet(
@@ -716,7 +724,6 @@ function restoreDashboardView(scope = 'auto') {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   if (restoreScope === 'all') {
     syncWithGoogleSheet(
@@ -752,12 +759,12 @@ function openDeleteBillModal(saleId) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="delete-bill-title">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <div class="flex items-start gap-3">
           <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
-            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-5 h-5" aria-hidden="true"></i>')}
+            ${uiIcon('trash-2', 'w-5 h-5')}
           </div>
           <div>
             <h2 id="delete-bill-title" class="text-base font-bold text-slate-900">Delete or Remove Bill</h2>
@@ -804,7 +811,6 @@ function openDeleteBillModal(saleId) {
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function confirmDeleteBill(saleId, mode = 'permanent') {
@@ -824,7 +830,6 @@ function confirmDeleteBill(saleId, mode = 'permanent') {
     saveToStorage();
     closeModal();
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     showToast(`Bill ${cleanId} hidden from Dashboard (Google Sheet & Sales Log preserved).`);
     return true;
   }
@@ -862,7 +867,6 @@ function confirmDeleteBill(saleId, mode = 'permanent') {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   syncWithGoogleSheet(
     {
@@ -1025,19 +1029,19 @@ function renderOverviewView() {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" onclick="openQuickSale()" class="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl shadow transition transform active:scale-95">
-            <i data-lucide="plus-circle" class="w-5 h-5"></i>
+            ${uiIcon('plus-circle', 'w-5 h-5')}
             <span>New Delivery Bill</span>
           </button>
           <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            <i data-lucide="truck" class="w-5 h-5"></i>
+            ${uiIcon('truck', 'w-5 h-5')}
             <span>Daily Goods</span>
           </button>
           <button type="button" onclick="switchTab('sales-log')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            <i data-lucide="clipboard-list" class="w-5 h-5"></i>
+            ${uiIcon('clipboard-list', 'w-5 h-5')}
             <span>Sales Log</span>
           </button>
           <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            <i data-lucide="building" class="w-5 h-5"></i>
+            ${uiIcon('building', 'w-5 h-5')}
             <span>Suppliers</span>
           </button>
         </div>
@@ -1089,7 +1093,7 @@ function renderOverviewView() {
           <div class="flex items-center justify-between text-slate-500 mb-2">
             <span class="text-xs font-semibold uppercase tracking-wider">Today's Sales</span>
             <div class="p-2 bg-blue-50 text-blue-600 rounded-lg">
-              <i data-lucide="trending-up" class="w-5 h-5"></i>
+              ${uiIcon('trending-up', 'w-5 h-5')}
             </div>
           </div>
           <div>
@@ -1102,7 +1106,7 @@ function renderOverviewView() {
           <div class="flex items-center justify-between text-slate-500 mb-2">
             <span class="text-xs font-semibold uppercase tracking-wider">Cash Collected</span>
             <div class="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
-              <i data-lucide="check-circle-2" class="w-5 h-5"></i>
+              ${uiIcon('check-circle-2', 'w-5 h-5')}
             </div>
           </div>
           <div>
@@ -1119,7 +1123,7 @@ function renderOverviewView() {
           <div class="flex items-center justify-between text-slate-500 mb-2">
             <span class="text-xs font-semibold uppercase tracking-wider">Total Customer Dues</span>
             <div class="p-2 bg-amber-50 text-amber-600 rounded-lg">
-              <i data-lucide="wallet" class="w-5 h-5"></i>
+              ${uiIcon('wallet', 'w-5 h-5')}
             </div>
           </div>
           <div>
@@ -1132,7 +1136,7 @@ function renderOverviewView() {
           <div class="flex items-center justify-between text-slate-500 mb-2">
             <span class="text-xs font-semibold uppercase tracking-wider">Active Shops</span>
             <div class="p-2 bg-purple-50 text-purple-600 rounded-lg">
-              <i data-lucide="store" class="w-5 h-5"></i>
+              ${uiIcon('store', 'w-5 h-5')}
             </div>
           </div>
           <div>
@@ -1145,7 +1149,7 @@ function renderOverviewView() {
       <!-- Route Cards Breakdown -->
       <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm">
         <h2 class="text-base font-bold text-slate-900 mb-4 flex items-center gap-2">
-          <i data-lucide="map-pin" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('map-pin', 'w-5 h-5 text-blue-600')}
           <span>Delivery Route Performance</span>
         </h2>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1174,11 +1178,34 @@ function renderOverviewView() {
       </div>
 
       <!-- Daily Fresh Bills & Recent Bills Activity -->
+      <div id="home-bills-section">
+        ${renderHomeBillsSectionHtml()}
+      </div>
+    </div>
+  `;
+}
+
+function renderHomeBillsSectionHtml() {
+  const syncedNow = getSyncedNow();
+  const dashCleared = isDashboardCleared();
+  const activeBillsView = state.homeBillsView === 'recent' ? 'recent' : 'daily';
+  const dailyBills = getDailyFreshBills();
+  const recentBills = getRecentBills();
+  const recentTotalCount = getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).length;
+  const earlierTodayCount = getEarlierTodayBillsCount();
+  const displayedBills = activeBillsView === 'daily' ? dailyBills : recentBills;
+  const displayedTotal = roundMoney(displayedBills.reduce((acc, s) => acc + getBillProductSales(s), 0));
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetTimeLabel = resetDt && isSameCalendarDay(resetDt, syncedNow)
+    ? formatTimeIST(resetDt)
+    : null;
+
+  return `
       <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-4">
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h2 id="home-bills-heading" class="text-base font-bold text-slate-900 flex items-center gap-2">
-              <i data-lucide="receipt" class="w-5 h-5 text-emerald-600"></i>
+              ${uiIcon('receipt', 'w-5 h-5 text-emerald-600')}
               <span>${activeBillsView === 'daily' ? 'Daily Bills (Fresh List)' : 'Recent Delivery Bills'}</span>
             </h2>
             <p class="text-xs text-slate-500 mt-0.5">
@@ -1203,12 +1230,12 @@ function renderOverviewView() {
             </div>
 
             <button type="button" onclick="openFreshListDialog()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs shadow-sm transition active:scale-95">
-              <i data-lucide="sparkles" class="w-4 h-4 text-emerald-400"></i>
+              ${uiIcon('sparkles', 'w-4 h-4 text-emerald-400')}
               <span>Make Fresh List</span>
             </button>
 
             <button type="button" onclick="openClearDashboardDialog()" title="Clear Dashboard for Current User or All Users without erasing Google Sheet data" class="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-xl text-xs transition active:scale-95">
-              ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-4 h-4" aria-hidden="true"></i>')}
+              ${uiIcon('trash-2', 'w-4 h-4')}
               <span>Clear Dashboard</span>
             </button>
           </div>
@@ -1217,7 +1244,7 @@ function renderOverviewView() {
         <div role="tabpanel" aria-labelledby="${activeBillsView === 'daily' ? 'tab-bills-daily' : 'tab-bills-recent'}" tabindex="0">
           ${displayedBills.length === 0 ? `
             <div class="text-center py-10 text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/50 px-4">
-              <i data-lucide="shopping-bag" class="w-10 h-10 mx-auto mb-2 opacity-50 text-slate-400"></i>
+              ${uiIcon('shopping-bag', 'w-10 h-10 mx-auto mb-2 opacity-50 text-slate-400')}
               <p class="text-sm font-medium text-slate-700">
                 ${activeBillsView === 'daily'
                   ? 'Fresh daily bills list is empty and ready for today.'
@@ -1293,13 +1320,13 @@ function renderOverviewView() {
                       <td>
                         <div class="flex items-center gap-1.5">
                           <button type="button" onclick="viewReceipt('${safeJsArg(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
-                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.printer : '<i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>')}
+                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.printer : uiIcon('printer', 'w-4 h-4'))}
                           </button>
                           <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
-                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : '<i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>')}
+                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : uiIcon('share-2', 'w-4 h-4'))}
                           </button>
                           <button type="button" onclick="openDeleteBillModal('${safeJsArg(sale.id)}')" title="Delete Bill" aria-label="Delete bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-rose-50 text-rose-600 rounded-lg">
-                            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-4 h-4" aria-hidden="true"></i>')}
+                            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : uiIcon('trash-2', 'w-4 h-4'))}
                           </button>
                         </div>
                       </td>
@@ -1312,7 +1339,6 @@ function renderOverviewView() {
           `}
         </div>
       </div>
-    </div>
   `;
 }
 
@@ -1435,7 +1461,7 @@ function renderSalesLogView() {
           <p class="text-sm text-slate-500">Complete product-level breakdown synced with the Google Sheet <code>SALES LOG</code> (Product Total vs Net Payable separated).</p>
         </div>
         <button type="button" onclick="exportSalesCSV()" class="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
-          <i data-lucide="download" class="w-4 h-4"></i>
+          ${uiIcon('download', 'w-4 h-4')}
           <span>Export Sales CSV</span>
         </button>
       </div>
@@ -1462,13 +1488,13 @@ function renderSalesLogView() {
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
         <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
           ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
-            <button type="button" onclick="setSalesLogRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${route === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+            <button type="button" data-sl-route="${escapeHtml(r)}" onclick="setSalesLogRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${route === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
               ${escapeHtml(r)}
             </button>
           `).join('')}
         </div>
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
+          ${uiIcon('search', 'w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none')}
           <input type="text" id="sales-log-search" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, landmark, bill #, item..." aria-label="Search sales log" class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
           <button type="button" id="sales-log-search-clear" onclick="filterSalesLog('')" aria-label="Clear sales log search" class="${state.salesLogQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
@@ -1560,21 +1586,19 @@ function renderSalesLogTableHtml(filteredRows) {
   `;
 }
 
-function setSalesLogRoute(route) {
-  state.salesLogRoute = route || 'All';
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
-}
-
-function filterSalesLog(val) {
-  state.salesLogQuery = val || '';
+function refreshSalesLogDOM() {
+  const activeRoute = state.salesLogRoute || 'All';
+  document.querySelectorAll('[data-sl-route]').forEach(btn => {
+    const isMatch = btn.getAttribute('data-sl-route') === activeRoute;
+    btn.className = `px-3 py-1.5 rounded-lg font-semibold transition ${isMatch ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`;
+  });
   const input = document.getElementById('sales-log-search');
-  if (input && input.value !== state.salesLogQuery) {
-    input.value = state.salesLogQuery;
+  if (input && input.value !== (state.salesLogQuery || '')) {
+    input.value = state.salesLogQuery || '';
   }
   const clearBtn = document.getElementById('sales-log-search-clear');
   if (clearBtn && clearBtn.classList) {
-    clearBtn.classList.toggle('hidden', !state.salesLogQuery);
+    clearBtn.classList.toggle('hidden', !(state.salesLogQuery || ''));
   }
   const wrap = document.getElementById('sales-log-table-wrap');
   if (wrap) {
@@ -1592,13 +1616,24 @@ function filterSalesLog(val) {
     if (aEl) aEl.textContent = `₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}`;
     if (bEl) bEl.textContent = `₹${formatCurrency(totalBalance)}`;
     wrap.innerHTML = renderSalesLogTableHtml(filteredRows);
-    return;
+    return true;
   }
+  return false;
+}
+
+function setSalesLogRoute(route) {
+  state.salesLogRoute = route || 'All';
+  if (refreshSalesLogDOM()) return;
+  renderCurrentTab();
+}
+
+function filterSalesLog(val) {
+  state.salesLogQuery = val || '';
+  if (refreshSalesLogDOM()) return;
   renderCurrentTab();
   const refocused = document.querySelector('#main-content input[aria-label="Search sales log"]');
   if (refocused) {
     refocused.focus();
     refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
-  if (window.lucide) window.lucide.createIcons();
 }

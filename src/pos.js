@@ -76,7 +76,7 @@ function renderPOSView() {
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
           <div class="flex items-center justify-between flex-wrap gap-2">
             <h2 class="font-bold text-slate-900 flex items-center gap-2">
-              <i data-lucide="user-check" class="w-5 h-5 text-blue-600"></i>
+              ${uiIcon('user-check', 'w-5 h-5 text-blue-600')}
               <span>Select Customer / Shop</span>
             </h2>
             <div class="flex flex-wrap gap-1 text-xs">
@@ -93,7 +93,7 @@ function renderPOSView() {
               <label for="pos-shop-search" id="pos-shop-count-label" class="text-xs font-semibold text-slate-500">Quick Search or Choose from ${filteredShops.length} Shops</label>
             </div>
             <div class="relative">
-              <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none" aria-hidden="true"></i>
+              ${uiIcon('search', 'w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none')}
               <input type="text" id="pos-shop-search" value="${escapeHtml(state.posShopQuery || '')}" oninput="filterPOSShops(this.value)" placeholder="Filter shop name, landmark or phone..." aria-label="Filter customer shops" class="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <button type="button" id="pos-shop-search-clear" onclick="filterPOSShops('')" aria-label="Clear shop search" class="${state.posShopQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
             </div>
@@ -102,38 +102,9 @@ function renderPOSView() {
             </select>
           </div>
 
-          ${currentShop ? `
-            <div class="p-3.5 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2.5">
-              <div class="space-y-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
-                  <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-white/90 border border-slate-200 text-slate-700">${escapeHtml(currentShopMeta.area)}</span>
-                  ${currentShopMeta.subLabel ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100/80 text-blue-800">${escapeHtml(currentShopMeta.subLabel)}</span>` : ''}
-                </div>
-                ${currentShop.phone ? `
-                  <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                    <a href="tel:${escapeHtml(currentShop.phone)}" class="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium">
-                      <i data-lucide="phone" class="w-3 h-3" aria-hidden="true"></i>
-                      <span>${escapeHtml(currentShop.phone)}</span>
-                    </a>
-                    ${shopPrevBalance > 0 && currentShopWaUrl ? `
-                      <a href="${escapeHtml(currentShopWaUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-semibold">
-                        <i data-lucide="message-circle" class="w-3 h-3" aria-hidden="true"></i>
-                        <span>Remind Due</span>
-                      </a>
-                    ` : ''}
-                  </div>
-                ` : ''}
-                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-800">Pending Due will be added to today's bill</span>` : ''}
-              </div>
-              <div class="text-left sm:text-right shrink-0">
-                <span class="text-slate-600 block text-[11px]">Previous Balance Due:</span>
-                <span class="font-extrabold text-base ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
-                  ₹${formatCurrency(shopPrevBalance)}
-                </span>
-              </div>
-            </div>
-          ` : ''}
+          <div id="pos-shop-info-container">
+            ${renderPOSShopInfoBoxHtml(currentShop, dupShopNames, currentShopMeta)}
+          </div>
         </div>
 
         <!-- Daily Goods Picker (Taken Products Only) -->
@@ -141,7 +112,7 @@ function renderPOSView() {
           <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
             <div>
               <h2 class="font-bold text-slate-900 flex items-center gap-2">
-                <i data-lucide="package-check" class="w-5 h-5 text-emerald-600"></i>
+                ${uiIcon('package-check', 'w-5 h-5 text-emerald-600')}
                 <span>Daily Goods for Sale (${buyableAll.length} Taken)</span>
               </h2>
               <p class="text-[11px] text-slate-500">Only products marked as Taken in Daily Goods appear here.</p>
@@ -290,6 +261,47 @@ function renderPOSCheckoutInnerHtml(currentShop) {
   `;
 }
 
+function renderPOSShopInfoBoxHtml(currentShop, dupShopNames, currentShopMeta) {
+  if (!currentShop) return '';
+  const meta = currentShopMeta || formatShopDisplayMeta(currentShop, dupShopNames || getShopDuplicateNameSet(state.shops));
+  const shopPrevBalance = roundMoney(currentShop.previousBalance);
+  const currentShopWaUrl = currentShop.phone
+    ? buildWhatsAppChatUrl(currentShop.phone, `Hello *${currentShop.name}*,\nCurrent pending balance with *Mohana Traders* is *₹${formatCurrency(currentShop.previousBalance)}*.\nThank you!\nMohana Traders • Ph: ${(state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE}`)
+    : '';
+  return `
+    <div class="p-3.5 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2.5">
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
+          <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-white/90 border border-slate-200 text-slate-700">${escapeHtml(meta.area)}</span>
+          ${meta.subLabel ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100/80 text-blue-800">${escapeHtml(meta.subLabel)}</span>` : ''}
+        </div>
+        ${currentShop.phone ? `
+          <div class="flex flex-wrap items-center gap-2 text-[11px]">
+            <a href="tel:${escapeHtml(currentShop.phone)}" class="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium">
+              ${uiIcon('phone', 'w-3 h-3')}
+              <span>${escapeHtml(currentShop.phone)}</span>
+            </a>
+            ${shopPrevBalance > 0 && currentShopWaUrl ? `
+              <a href="${escapeHtml(currentShopWaUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-semibold">
+                ${uiIcon('message-circle', 'w-3 h-3')}
+                <span>Remind Due</span>
+              </a>
+            ` : ''}
+          </div>
+        ` : ''}
+        ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-800">Pending Due will be added to today's bill</span>` : ''}
+      </div>
+      <div class="text-left sm:text-right shrink-0">
+        <span class="text-slate-600 block text-[11px]">Previous Balance Due:</span>
+        <span class="font-extrabold text-base ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
+          ₹${formatCurrency(shopPrevBalance)}
+        </span>
+      </div>
+    </div>
+  `;
+}
+
 function refreshPOSCartAndGridDOM() {
   const grid = document.getElementById('pos-product-grid');
   const checkoutCard = document.getElementById('pos-checkout-card');
@@ -300,7 +312,6 @@ function refreshPOSCartAndGridDOM() {
     return;
   }
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function getFilteredPOSShopsList() {
@@ -355,7 +366,6 @@ function filterPOSShops(val) {
     refocused.focus();
     refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function renderPOSProductCards(productsList, totalBuyableCount) {
@@ -366,7 +376,7 @@ function renderPOSProductCards(productsList, totalBuyableCount) {
         <p class="text-xs font-bold text-slate-800">No Daily Goods are marked as "Taken" yet.</p>
         <p class="text-[11px] text-slate-600">Choose products from Warehouse Stock in the Daily Goods page before creating a bill.</p>
         <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-xs shadow transition">
-          <i data-lucide="truck" class="w-3.5 h-3.5"></i>
+          ${uiIcon('truck', 'w-3.5 h-3.5')}
           <span>Open Daily Goods</span>
         </button>
       </div>
@@ -419,7 +429,6 @@ function setPOSRoute(route) {
   }
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function onSelectPOSShop(shopId) {
@@ -427,8 +436,16 @@ function onSelectPOSShop(shopId) {
   const shop = state.shops.find(s => s.id === shopId);
   state.currentShopKey = shop ? normalizeShopKey(shop.shopKey) : '';
   saveToStorage();
+  const infoBox = document.getElementById('pos-shop-info-container');
+  const checkoutCard = document.getElementById('pos-checkout-card');
+  if (infoBox && checkoutCard) {
+    const dupShopNames = getShopDuplicateNameSet(state.shops);
+    const currentShopMeta = shop ? formatShopDisplayMeta(shop, dupShopNames) : null;
+    infoBox.innerHTML = renderPOSShopInfoBoxHtml(shop || null, dupShopNames, currentShopMeta);
+    checkoutCard.innerHTML = renderPOSCheckoutInnerHtml(shop || null);
+    return;
+  }
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function onChangePaymentMode(mode) {
@@ -564,7 +581,6 @@ function filterPOSCategory(cat) {
   if (grid) {
     const cards = getFilteredPOSProducts();
     grid.innerHTML = renderPOSProductCards(cards);
-    if (cards.length === 0 && window.lucide) window.lucide.createIcons();
   }
 }
 
@@ -582,7 +598,6 @@ function filterPOSProducts(searchStr) {
   if (grid) {
     const cards = getFilteredPOSProducts();
     grid.innerHTML = renderPOSProductCards(cards);
-    if (cards.length === 0 && window.lucide) window.lucide.createIcons();
   }
 }
 
@@ -616,7 +631,6 @@ function completeSale(actionType, btnEl) {
       saveToStorage();
       alert('The selected shop is no longer in the directory (it may have been removed in Google Sheets). Please select a shop again.');
       renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
       return;
     }
 
@@ -645,13 +659,11 @@ function completeSale(actionType, btnEl) {
       if (!dailyProd || dailyProd.takenQty <= 0) {
         alert(`"${item.name}" is not marked as Taken in Daily Goods today and cannot be billed.`);
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
         return;
       }
       if (requestedQtyByNorm[norm] > dailyProd.remainingBeforeCart) {
         alert(`Insufficient Daily Goods remaining for "${item.name}". Available to sell: ${dailyProd.remainingBeforeCart}, requested: ${requestedQtyByNorm[norm]}.`);
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
         return;
       }
     }
@@ -764,7 +776,7 @@ function viewReceipt(saleId, options = {}) {
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Sales Receipt">
       <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
         <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
 
         <div id="printable-receipt" class="receipt-paper p-4 text-xs font-mono text-slate-800 space-y-2">
@@ -862,27 +874,25 @@ function viewReceipt(saleId, options = {}) {
 
         <div class="flex flex-wrap gap-2 pt-2 no-print">
           <button type="button" onclick="window.print()" class="flex-1 min-w-[82px] py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('printer', 'w-4 h-4')}
             <span>Print</span>
           </button>
           <button type="button" onclick="copyReceiptImageAction('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[96px] py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5">
-            <i data-lucide="copy" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('copy', 'w-4 h-4')}
             <span>Copy Image</span>
           </button>
           <button type="button" onclick="downloadReceiptPdf('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[86px] py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="file-down" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('file-down', 'w-4 h-4')}
             <span>PDF Bill</span>
           </button>
           <button type="button" onclick="shareViaWhatsApp('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[104px] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('share-2', 'w-4 h-4')}
             <span>WhatsApp PDF</span>
           </button>
         </div>
       </div>
     </div>
   `;
-
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function shareViaWhatsApp(saleId) {

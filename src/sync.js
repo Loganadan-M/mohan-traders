@@ -906,7 +906,6 @@ function flushSyncQueue(options = {}) {
         );
         if (lastSuccessRes && !lastFlushNeedsFullPull && !isInputFocusedInMain() && (hasRemoteStateArrays || state.currentTab === 'settings')) {
           renderCurrentTab();
-          if (window.lucide) window.lucide.createIcons();
         }
         return true;
       }
@@ -921,7 +920,6 @@ function flushSyncQueue(options = {}) {
       }
       if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
       }
       return false;
     } finally {
@@ -993,7 +991,6 @@ async function saveAndTestConnection() {
       await autoSyncFromSheet(true, { forceFresh: true });
       if (state.currentTab === 'settings') {
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
       }
     } else {
       throw new Error(result.message || 'Connection test failed');
@@ -1141,7 +1138,6 @@ async function autoSyncFromSheet(silent = false, options = {}) {
 
         if (!silent || !isInputFocusedInMain()) {
           renderCurrentTab();
-          if (window.lucide) window.lucide.createIcons();
         }
         if (!silent) {
           showToast('Successfully refreshed latest data from Google Sheet!');

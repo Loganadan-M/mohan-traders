@@ -2494,6 +2494,39 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(ctx.__stateRef.salesLog[0].id, 'BILL-PERF-1');
   });
 
+  testSync('PERF-02', 'Phase 2: inline SVG icons replace Lucide CDN & partial DOM updaters avoid full rebuilds', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const ROOT = path.resolve(__dirname, '..');
+    const frontendPaths = ['index.html', 'app.js', ...fs.readdirSync(path.join(ROOT, 'src')).map(f => path.join('src', f))];
+    for (const rel of frontendPaths) {
+      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      assert.ok(!src.includes('unpkg.com/lucide'), `${rel} must not load external Lucide CDN`);
+      assert.ok(!src.includes('data-lucide='), `${rel} must not contain runtime data-lucide tags`);
+      assert.ok(!src.includes('lucide.createIcons'), `${rel} must not invoke runtime lucide.createIcons scans`);
+    }
+
+    const ctx = makeAppContext();
+    const views = [
+      ctx.renderOverviewView(),
+      ctx.renderDailyGoodsView(),
+      ctx.renderPOSView(),
+      ctx.renderSalesLogView(),
+      ctx.renderProductsView(),
+      ctx.renderShopsView(),
+      ctx.renderSuppliersView(),
+      ctx.renderSettingsView()
+    ];
+    for (const html of views) {
+      assert.ok(html.includes('<svg'), 'Rendered view includes inline SVG icons');
+      assert.ok(!html.includes('data-lucide'), 'Rendered view has zero data-lucide nodes');
+    }
+    assert.ok(views[0].includes('id="home-bills-section"'), 'Overview wraps bills panel for partial DOM swaps');
+    assert.ok(views[2].includes('id="pos-shop-info-container"'), 'POS wraps shop info card for partial DOM swaps');
+    assert.ok(views[5].includes('id="shops-summary-strip"'), 'Shops view wraps summary strip for partial DOM swaps');
+    assert.ok(views[1].includes('id="daily-wh-tbody"'), 'Daily Goods wraps warehouse tbody for category partial swaps');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);
