@@ -256,6 +256,11 @@ function ensureDailyTakenEntry(prod) {
 }
 
 function addProductToDailyGoods(productId, qtyOverride) {
+  const activeEvt = typeof event !== 'undefined' ? event : null;
+  const triggerBtn = (activeEvt && activeEvt.currentTarget && activeEvt.currentTarget.tagName === 'BUTTON')
+    ? activeEvt.currentTarget
+    : null;
+  if (triggerBtn && triggerBtn.disabled) return;
   const prod = state.products.find(p => p.id === productId);
   if (!prod) return;
 
@@ -274,6 +279,7 @@ function addProductToDailyGoods(productId, qtyOverride) {
     showToast(`Insufficient warehouse stock for ${prod.name} (Available: ${avail}).`, true);
     return;
   }
+  if (triggerBtn) triggerBtn.disabled = true;
 
   const item = ensureDailyTakenEntry(prod);
   prod.stock = avail - qty;
@@ -800,6 +806,8 @@ function openAddProductModal() {
 
 function handleAddProductSubmit(e) {
   e.preventDefault();
+  const formEl = (e && e.target && e.target.dataset) ? e.target : document.getElementById('add-product-form');
+  if (formEl && formEl.dataset && formEl.dataset.submitting === 'true') return;
   const name = document.getElementById('new-prod-name').value.trim();
   const category = document.getElementById('new-prod-cat').value;
   const rawRate = document.getElementById('new-prod-rate').value;
@@ -816,6 +824,11 @@ function handleAddProductSubmit(e) {
   if (!Number.isFinite(parsedStock) || parsedStock < 0 || !Number.isInteger(parsedStock)) {
     alert('Please enter a valid whole-number warehouse stock (>= 0).');
     return;
+  }
+  if (formEl && formEl.dataset) {
+    formEl.dataset.submitting = 'true';
+    const submitBtn = typeof formEl.querySelector === 'function' ? formEl.querySelector('button[type="submit"]') : null;
+    if (submitBtn) submitBtn.disabled = true;
   }
   const stock = parsedStock;
 
@@ -933,6 +946,8 @@ function openEditPriceModal(productId) {
 
 function handleEditPriceSubmit(e, productId) {
   e.preventDefault();
+  const formEl = (e && e.target && e.target.dataset) ? e.target : document.getElementById('edit-price-form');
+  if (formEl && formEl.dataset && formEl.dataset.submitting === 'true') return;
   const prod = state.products.find(p => p.id === productId);
   if (!prod) return;
 
@@ -949,6 +964,11 @@ function handleEditPriceSubmit(e, productId) {
   if (rawStock === '' || !Number.isFinite(newStock) || newStock < 0 || !Number.isInteger(newStock)) {
     alert('Please enter a valid whole-number warehouse stock quantity (>= 0).');
     return;
+  }
+  if (formEl && formEl.dataset) {
+    formEl.dataset.submitting = 'true';
+    const submitBtn = typeof formEl.querySelector === 'function' ? formEl.querySelector('button[type="submit"]') : null;
+    if (submitBtn) submitBtn.disabled = true;
   }
 
   prod.rate = newRate;

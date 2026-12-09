@@ -21,6 +21,7 @@ const DEFAULT_GOOGLE_SHEET_URL = 'https://script.google.com/macros/s/AKfycbzldat
 const DEFAULT_SHOP_PHONE = '9092941154';
 const LEGACY_SHOP_PHONES = ['9677353982'];
 const STORAGE_KEY = 'mohan_traders_store_v1';
+const DASHBOARD_META_STORAGE_KEY = 'mohan_traders_dashboard_meta_v1';
 
 // Application State (persisted across mobile reloads & cross-tab updates)
 const state = {
@@ -59,8 +60,18 @@ const state = {
     phone: DEFAULT_SHOP_PHONE,
     address: 'Wholesale Beverage & FMCG Distribution, Tollgate / Samayapuram',
     lastSync: null,
+    dashboardClearedAt: null,
+    dashboardClearedBillIds: [],
+    dashboardClearedPaymentIds: [],
+    globalDashboardClearedAt: null,
+    globalDashboardClearedBillIds: [],
+    globalDashboardClearedPaymentIds: [],
+    globalDashboardUpdatedAt: null,
+    localRestoreAfterGlobalAt: null,
     dailyListResetAt: null,
     recentListResetAt: null,
+    hiddenBillIds: [],
+    deletedBillIds: [],
     serverTimeOffsetMs: 0,
     liveSheetUrl: null,
     liveSheetId: null,
@@ -251,6 +262,8 @@ function loadFromStorage(options = {}) {
     state.settings.phone = DEFAULT_SHOP_PHONE;
   }
 
+  loadDashboardMeta();
+
   // Fallback to seedData if empty or corrupted
   if (!state.shops || state.shops.length === 0) {
     state.shops = typeof INITIAL_SHOPS !== 'undefined' ? INITIAL_SHOPS.map(s => ({ ...s })) : [];
@@ -303,9 +316,86 @@ function saveToStorage() {
       settings: state.settings
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    saveDashboardMeta();
     return true;
   } catch (err) {
     console.error('Failed to save to local storage:', err);
+    return false;
+  }
+}
+
+function getDashboardMetaPayload() {
+  return {
+    dashboardClearedAt: state.settings.dashboardClearedAt || null,
+    dashboardClearedBillIds: Array.isArray(state.settings.dashboardClearedBillIds)
+      ? Array.from(new Set(state.settings.dashboardClearedBillIds.filter(Boolean).map(String))).slice(-300)
+      : [],
+    dashboardClearedPaymentIds: Array.isArray(state.settings.dashboardClearedPaymentIds)
+      ? Array.from(new Set(state.settings.dashboardClearedPaymentIds.filter(Boolean).map(String))).slice(-300)
+      : [],
+    globalDashboardClearedAt: state.settings.globalDashboardClearedAt || null,
+    globalDashboardClearedBillIds: Array.isArray(state.settings.globalDashboardClearedBillIds)
+      ? Array.from(new Set(state.settings.globalDashboardClearedBillIds.filter(Boolean).map(String))).slice(-300)
+      : [],
+    globalDashboardClearedPaymentIds: Array.isArray(state.settings.globalDashboardClearedPaymentIds)
+      ? Array.from(new Set(state.settings.globalDashboardClearedPaymentIds.filter(Boolean).map(String))).slice(-300)
+      : [],
+    globalDashboardUpdatedAt: state.settings.globalDashboardUpdatedAt || null,
+    localRestoreAfterGlobalAt: state.settings.localRestoreAfterGlobalAt || null,
+    dailyListResetAt: state.settings.dailyListResetAt || null,
+    recentListResetAt: state.settings.recentListResetAt || null,
+    hiddenBillIds: Array.isArray(state.settings.hiddenBillIds)
+      ? Array.from(new Set(state.settings.hiddenBillIds.filter(Boolean).map(String))).slice(-250)
+      : [],
+    deletedBillIds: Array.isArray(state.settings.deletedBillIds)
+      ? Array.from(new Set(state.settings.deletedBillIds.filter(Boolean).map(String))).slice(-250)
+      : []
+  };
+}
+
+function saveDashboardMeta() {
+  try {
+    localStorage.setItem(DASHBOARD_META_STORAGE_KEY, JSON.stringify(getDashboardMetaPayload()));
+    return true;
+  } catch (err) {
+    console.error('Failed to save dashboard meta:', err);
+    return false;
+  }
+}
+
+function loadDashboardMeta() {
+  try {
+    const raw = localStorage.getItem(DASHBOARD_META_STORAGE_KEY);
+    if (!raw) return false;
+    const meta = JSON.parse(raw);
+    if (!meta || typeof meta !== 'object') return false;
+    if ('dashboardClearedAt' in meta) state.settings.dashboardClearedAt = meta.dashboardClearedAt || null;
+    if (Array.isArray(meta.dashboardClearedBillIds)) {
+      state.settings.dashboardClearedBillIds = Array.from(new Set(meta.dashboardClearedBillIds.filter(Boolean).map(String)));
+    }
+    if (Array.isArray(meta.dashboardClearedPaymentIds)) {
+      state.settings.dashboardClearedPaymentIds = Array.from(new Set(meta.dashboardClearedPaymentIds.filter(Boolean).map(String)));
+    }
+    if ('globalDashboardClearedAt' in meta) state.settings.globalDashboardClearedAt = meta.globalDashboardClearedAt || null;
+    if (Array.isArray(meta.globalDashboardClearedBillIds)) {
+      state.settings.globalDashboardClearedBillIds = Array.from(new Set(meta.globalDashboardClearedBillIds.filter(Boolean).map(String)));
+    }
+    if (Array.isArray(meta.globalDashboardClearedPaymentIds)) {
+      state.settings.globalDashboardClearedPaymentIds = Array.from(new Set(meta.globalDashboardClearedPaymentIds.filter(Boolean).map(String)));
+    }
+    if ('globalDashboardUpdatedAt' in meta) state.settings.globalDashboardUpdatedAt = meta.globalDashboardUpdatedAt || null;
+    if ('localRestoreAfterGlobalAt' in meta) state.settings.localRestoreAfterGlobalAt = meta.localRestoreAfterGlobalAt || null;
+    if ('dailyListResetAt' in meta) state.settings.dailyListResetAt = meta.dailyListResetAt || null;
+    if ('recentListResetAt' in meta) state.settings.recentListResetAt = meta.recentListResetAt || null;
+    if (Array.isArray(meta.hiddenBillIds)) {
+      state.settings.hiddenBillIds = Array.from(new Set(meta.hiddenBillIds.filter(Boolean).map(String)));
+    }
+    if (Array.isArray(meta.deletedBillIds)) {
+      state.settings.deletedBillIds = Array.from(new Set(meta.deletedBillIds.filter(Boolean).map(String)));
+    }
+    return true;
+  } catch (err) {
+    console.error('Failed to parse dashboard meta:', err);
     return false;
   }
 }
@@ -688,6 +778,7 @@ const UI_ICONS = {
   message: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
   printer: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect width="12" height="8" x="6" y="14"/></svg>',
   share: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/></svg>',
+  trash: '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
   info: '<svg class="w-4 h-4 shrink-0 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
   alertCircle: '<svg class="w-4 h-4 shrink-0 text-rose-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>'
 };

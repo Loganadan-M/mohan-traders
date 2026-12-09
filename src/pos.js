@@ -277,11 +277,11 @@ function renderPOSCheckoutInnerHtml(currentShop) {
 
           <!-- Action Buttons -->
           <div class="space-y-2 pt-1">
-            <button type="button" onclick="completeSale('print')" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2 active:scale-98">
+            <button type="button" onclick="completeSale('print', this)" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2 active:scale-98 disabled:opacity-60 disabled:cursor-not-allowed">
               ${icons.printer}
               <span>Save &amp; Print Bill</span>
             </button>
-            <button type="button" onclick="completeSale('whatsapp')" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm">
+            <button type="button" onclick="completeSale('whatsapp', this)" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 active:scale-98 text-sm disabled:opacity-60 disabled:cursor-not-allowed">
               ${icons.message}
               <span>Save &amp; Share PDF via WhatsApp</span>
             </button>
@@ -598,9 +598,11 @@ function generateUniqueBillId() {
   return `${base}-${n}`;
 }
 
-function completeSale(actionType) {
-  if (isSubmittingSale) return;
+function completeSale(actionType, btnEl) {
+  if (isSubmittingSale || (btnEl && btnEl.disabled)) return;
   isSubmittingSale = true;
+  if (btnEl) btnEl.disabled = true;
+  let saleCommitted = false;
   try {
     if (!state.currentShopId) {
       alert('Please select a customer / shop first!');
@@ -715,6 +717,7 @@ function completeSale(actionType) {
     state.salesLog.push(...saleToLogRows(saleRecord));
 
     state.cart = [];
+    saleCommitted = true;
     saveToStorage();
 
     syncWithGoogleSheet(
@@ -730,20 +733,23 @@ function completeSale(actionType) {
     if (actionType === 'print') {
       viewReceipt(saleRecord.id);
     } else if (actionType === 'whatsapp') {
-      shareViaWhatsApp(saleRecord.id);
       switchTab('pos');
+      shareViaWhatsApp(saleRecord.id);
     } else {
       switchTab('pos');
     }
   } finally {
     isSubmittingSale = false;
+    if (btnEl && !saleCommitted) {
+      btnEl.disabled = false;
+    }
   }
 }
 
 // -------------------------------------------------------------
 // RECEIPT MODAL & WHATSAPP GENERATION
 // -------------------------------------------------------------
-function viewReceipt(saleId) {
+function viewReceipt(saleId, options = {}) {
   const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
     state.sales.find(s => s.id === saleId);
   if (!sale) return;
@@ -752,6 +758,7 @@ function viewReceipt(saleId) {
   if (!modalContainer) return;
 
   const vm = buildReceiptViewModel(sale);
+  const showWaSyncBanner = Boolean(options && options.waSyncBanner);
 
   modalContainer.innerHTML = `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Sales Receipt">
@@ -838,16 +845,35 @@ function viewReceipt(saleId) {
           </div>
         </div>
 
+        ${showWaSyncBanner ? `
+          <div id="receipt-wa-sync-banner" class="no-print bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs space-y-2">
+            <div class="font-bold text-emerald-900">WhatsApp opened for ${escapeHtml(vm.shopName)}</div>
+            <p class="text-emerald-800 leading-relaxed">Browsers cannot attach PDF files into WhatsApp web links automatically. Copy the exact print image below and paste (<kbd class="px-1 py-0.5 bg-white border border-emerald-200 rounded text-[10px]">Ctrl+V</kbd>) in WhatsApp, or download the PDF file to attach:</p>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" id="receipt-copy-img-btn" onclick="copyReceiptImageAction('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[130px] py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs transition">
+                Copy Bill Image
+              </button>
+              <button type="button" onclick="downloadReceiptPdf('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[110px] py-2 px-3 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold rounded-lg text-xs transition">
+                Save PDF to Attach
+              </button>
+            </div>
+          </div>
+        ` : ''}
+
         <div class="flex flex-wrap gap-2 pt-2 no-print">
-          <button type="button" onclick="window.print()" class="flex-1 min-w-[96px] py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+          <button type="button" onclick="window.print()" class="flex-1 min-w-[82px] py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
             <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
             <span>Print</span>
           </button>
-          <button type="button" onclick="downloadReceiptPdf('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[96px] py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+          <button type="button" onclick="copyReceiptImageAction('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[96px] py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5">
+            <i data-lucide="copy" class="w-4 h-4" aria-hidden="true"></i>
+            <span>Copy Image</span>
+          </button>
+          <button type="button" onclick="downloadReceiptPdf('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[86px] py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
             <i data-lucide="file-down" class="w-4 h-4" aria-hidden="true"></i>
             <span>PDF Bill</span>
           </button>
-          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[110px] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
+          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[104px] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
             <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
             <span>WhatsApp PDF</span>
           </button>

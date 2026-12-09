@@ -196,6 +196,70 @@ function enqueueSyncPayload(payload, options = {}) {
       saveToStorage();
       return;
     }
+  } else if (payload.action === 'ADD_PRODUCT' && payload.product) {
+    const norm = normalizeProductName(payload.product.name);
+    const queuedAdd = state.pendingSyncQueue.find(
+      q => !currentAttemptedSyncIds.has(q.id) &&
+        q.payload.action === 'ADD_PRODUCT' &&
+        normalizeProductName(q.payload.product && q.payload.product.name) === norm
+    );
+    if (queuedAdd) {
+      queuedAdd.payload.product = { ...queuedAdd.payload.product, ...payload.product };
+      queuedAdd.successMessage = options.successMessage || queuedAdd.successMessage;
+      saveToStorage();
+      return;
+    }
+  } else if (payload.action === 'RECORD_SALE' && payload.sale && payload.sale.id) {
+    const dupSale = state.pendingSyncQueue.find(
+      q => q &&
+        q.payload &&
+        q.payload.action === 'RECORD_SALE' &&
+        q.payload.sale &&
+        q.payload.sale.id === payload.sale.id
+    );
+    if (dupSale) {
+      return;
+    }
+  } else if (payload.action === 'DELETE_SALE' && payload.saleId) {
+    const unattemptedSaleIdx = state.pendingSyncQueue.findIndex(
+      q => !currentAttemptedSyncIds.has(q.id) &&
+        q.payload.action === 'RECORD_SALE' &&
+        q.payload.sale &&
+        q.payload.sale.id === payload.saleId
+    );
+    if (unattemptedSaleIdx !== -1) {
+      state.pendingSyncQueue.splice(unattemptedSaleIdx, 1);
+      if (!(typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled())) {
+        saveToStorage();
+        return;
+      }
+    }
+    const dupDelete = state.pendingSyncQueue.find(
+      q => !currentAttemptedSyncIds.has(q.id) &&
+        q.payload.action === 'DELETE_SALE' &&
+        q.payload.saleId === payload.saleId
+    );
+    if (dupDelete) {
+      dupDelete.payload = { ...dupDelete.payload, ...payload };
+      saveToStorage();
+      return;
+    }
+  } else if (payload.action === 'RECORD_PAYMENT' && payload.payment && payload.payment.id) {
+    const dupPay = state.pendingSyncQueue.find(
+      q => q &&
+        q.payload &&
+        q.payload.action === 'RECORD_PAYMENT' &&
+        q.payload.payment &&
+        q.payload.payment.id === payload.payment.id
+    );
+    if (dupPay) {
+      return;
+    }
+  } else if (payload.action === 'CLEAR_DASHBOARD_ALL' || payload.action === 'RESTORE_DASHBOARD_ALL') {
+    state.pendingSyncQueue = state.pendingSyncQueue.filter(
+      q => currentAttemptedSyncIds.has(q.id) ||
+        (q.payload.action !== 'CLEAR_DASHBOARD_ALL' && q.payload.action !== 'RESTORE_DASHBOARD_ALL')
+    );
   } else if (payload.action === 'SYNC_ALL') {
     state.pendingSyncQueue = state.pendingSyncQueue.filter(
       q => currentAttemptedSyncIds.has(q.id) || q.payload.action !== 'SYNC_ALL'
@@ -286,6 +350,35 @@ function applyRemotePayloadToState(result) {
     }
   }
 
+  const hasPendingGlobalDash = (state.pendingSyncQueue || []).some(
+    q => q && q.payload && (q.payload.action === 'CLEAR_DASHBOARD_ALL' || q.payload.action === 'RESTORE_DASHBOARD_ALL')
+  );
+  if (result.globalDashboardMeta && typeof result.globalDashboardMeta === 'object' && !hasPendingGlobalDash) {
+    const gm = result.globalDashboardMeta;
+    const prevGlobalClearedAt = state.settings.globalDashboardClearedAt || null;
+    const prevGlobalUpdatedAt = state.settings.globalDashboardUpdatedAt || null;
+    const nextGlobalClearedAt = gm.dashboardClearedAt || null;
+    const nextGlobalUpdatedAt = gm.updatedAt || null;
+
+    state.settings.globalDashboardClearedAt = nextGlobalClearedAt;
+    state.settings.globalDashboardClearedBillIds = Array.isArray(gm.dashboardClearedBillIds)
+      ? Array.from(new Set(gm.dashboardClearedBillIds.filter(Boolean).map(String)))
+      : [];
+    state.settings.globalDashboardClearedPaymentIds = Array.isArray(gm.dashboardClearedPaymentIds)
+      ? Array.from(new Set(gm.dashboardClearedPaymentIds.filter(Boolean).map(String)))
+      : [];
+    state.settings.globalDashboardUpdatedAt = nextGlobalUpdatedAt;
+
+    if (!nextGlobalClearedAt) {
+      state.settings.localRestoreAfterGlobalAt = null;
+    } else if (
+      state.settings.localRestoreAfterGlobalAt &&
+      (nextGlobalClearedAt !== prevGlobalClearedAt || (nextGlobalUpdatedAt && nextGlobalUpdatedAt !== prevGlobalUpdatedAt))
+    ) {
+      state.settings.localRestoreAfterGlobalAt = null;
+    }
+  }
+
   if (hasPendingCatalogWrites()) return;
 
   if (Array.isArray(result.products) && result.products.length > 0) {
@@ -315,6 +408,7 @@ function applyRemotePayloadToState(result) {
   }
 
   const pendingSaleIds = new Set();
+  const pendingDeleteSaleIds = new Set();
   const pendingPaymentIds = new Set();
   const pendingShopKeys = new Set();
   const pendingLegacyShopNames = new Set();
@@ -330,6 +424,8 @@ function applyRemotePayloadToState(result) {
       const k = normalizeShopKey(p.sale.shopKey);
       if (k) pendingShopKeys.add(k);
       else if (p.sale.shopName) pendingLegacyShopNames.add(normalizeProductName(p.sale.shopName));
+    } else if (p.action === 'DELETE_SALE' && p.saleId) {
+      pendingDeleteSaleIds.add(String(p.saleId));
     } else if (p.action === 'RECORD_PAYMENT' && p.payment) {
       if (p.payment.id) pendingPaymentIds.add(p.payment.id);
       const k = normalizeShopKey(p.payment.shopKey);
@@ -353,8 +449,16 @@ function applyRemotePayloadToState(result) {
   }
 
   if (Array.isArray(result.salesLog)) {
-    state.salesLog = result.salesLog;
-    const remoteLogIds = new Set(result.salesLog.map(r => r && r.id).filter(Boolean));
+    const filteredRemoteLog = pendingDeleteSaleIds.size > 0
+      ? result.salesLog.filter(r => r && !pendingDeleteSaleIds.has(String(r.id || '').trim()))
+      : result.salesLog;
+    state.salesLog = filteredRemoteLog;
+    const remoteLogIds = new Set(filteredRemoteLog.map(r => r && r.id).filter(Boolean));
+    if (Array.isArray(state.settings.deletedBillIds) && state.settings.deletedBillIds.length > 0) {
+      state.settings.deletedBillIds = state.settings.deletedBillIds.filter(
+        id => pendingDeleteSaleIds.has(String(id))
+      );
+    }
     if (!hasPendingSyncAll && Array.isArray(state.sales)) {
       state.sales.forEach(s => {
         if (s && s.id && remoteLogIds.has(s.id)) s._syncedToSheet = true;
@@ -555,14 +659,16 @@ function flushSyncQueue(options = {}) {
             isSharedSessionEnabled() &&
             typeof buildSharedSessionWirePayload === 'function';
           try {
-            let wirePayload = useSharedSession ? buildSharedSessionWirePayload(entry) : entry.payload;
+            let wirePayload = useSharedSession
+              ? buildSharedSessionWirePayload(entry)
+              : (entry.opId ? { ...entry.payload, opId: entry.opId } : entry.payload);
             let res;
             try {
               res = await postToGoogleSheet(wirePayload, { keepalive: Boolean(options.keepalive) });
             } catch (wireErr) {
               if (useSharedSession && /Unknown action:\s*SESSION_PUSH_OP/i.test(String(wireErr && wireErr.message || ''))) {
                 state.settings.sharedSessionEnabled = false;
-                res = await postToGoogleSheet(entry.payload, { keepalive: Boolean(options.keepalive) });
+                res = await postToGoogleSheet(entry.opId ? { ...entry.payload, opId: entry.opId } : entry.payload, { keepalive: Boolean(options.keepalive) });
               } else {
                 throw wireErr;
               }
@@ -641,7 +747,7 @@ function flushSyncQueue(options = {}) {
               }
             }
             // Non-blocking compatibility: defer actions unknown on older Apps Script versions without wedging sync
-            if (['UPDATE_SHOP', 'ADD_SUPPLIER'].includes(entry.payload.action) && /Unknown action/i.test(msg)) {
+            if (['UPDATE_SHOP', 'ADD_SUPPLIER', 'DELETE_SALE', 'CLEAR_DASHBOARD_ALL', 'RESTORE_DASHBOARD_ALL'].includes(entry.payload.action) && /Unknown action/i.test(msg)) {
               entry._unsupportedOnBackendVersion = knownVer || 6;
               state.backendUnsupportedAction = entry.payload.action;
               deferredUnsupported.push(entry);
@@ -675,6 +781,7 @@ function flushSyncQueue(options = {}) {
         updateSyncStatusBadge();
         const hasRemoteStateArrays = Boolean(
           lastSuccessRes && (
+            lastSuccessRes.globalDashboardMeta ||
             Array.isArray(lastSuccessRes.products) ||
             Array.isArray(lastSuccessRes.shops) ||
             Array.isArray(lastSuccessRes.dailyTaken) ||

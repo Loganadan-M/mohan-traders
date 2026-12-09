@@ -764,11 +764,21 @@ function extractCardVal(text, label) {
       navigator.canShare = ({ files }) => Array.isArray(files) && files.length === 1;
       navigator.share = async (d) => { sharedFileType = d.files[0].type; sharedFileName = d.files[0].name; };
       shareViaWhatsApp(sale.id);
+      const pdfSharedType = sharedFileType;
+      const pdfSharedName = sharedFileName;
       const dlAfterShare = downloadCount;
-      // Now simulate desktop without Web Share API -> MUST still NOT auto-download PDF!
+      // Simulate browser disallowing application/pdf share while allowing image/png print bill share!
+      navigator.canShare = (p) => Boolean(p && Array.isArray(p.files) && p.files[0] && p.files[0].type === 'image/png');
+      shareViaWhatsApp(sale.id);
+      const pngSharedType = sharedFileType;
+      const pngSharedName = sharedFileName;
+      const dlAfterPngShare = downloadCount;
+      // Now simulate desktop without Web Share API -> MUST still NOT auto-download PDF, and opens synced banner!
       navigator.canShare = () => false;
       shareViaWhatsApp(sale.id);
       const dlAfterDesktopWa = downloadCount;
+      const hasWaSyncBanner = Boolean(document.getElementById('receipt-wa-sync-banner'));
+      const hasCopyImgBtn = Boolean(document.getElementById('receipt-copy-img-btn'));
       // Explicit downloadReceiptPdf DOES download!
       downloadReceiptPdf(sale.id);
       const dlAfterExplicit = downloadCount;
@@ -782,8 +792,13 @@ function extractCardVal(text, label) {
         hasRsPlaceholder: text.includes('Rs.'),
         hasBillId: text.includes(sale.id),
         hasShop: text.includes('ANNAPOORNA TEA'),
-        sharedFileType,
-        sharedFileName,
+        pdfSharedType,
+        pdfSharedName,
+        pngSharedType,
+        pngSharedName,
+        dlAfterPngShare,
+        hasWaSyncBanner,
+        hasCopyImgBtn,
         openedUrl,
         dlAfterShare,
         dlAfterDesktopWa,
@@ -797,12 +812,19 @@ function extractCardVal(text, label) {
     assert.strictEqual(pdfCheck.hasRsPlaceholder, false, 'PDF uses crisp ₹ symbols and zero "Rs." placeholders');
     assert.strictEqual(pdfCheck.hasBillId, true);
     assert.strictEqual(pdfCheck.hasShop, true);
-    assert.strictEqual(pdfCheck.sharedFileType, 'application/pdf');
-    assert.ok(pdfCheck.sharedFileName.endsWith('.pdf'));
+    assert.strictEqual(pdfCheck.pdfSharedType, 'application/pdf', 'Primary Web Share API sends valid PDF file');
+    assert.ok(pdfCheck.pdfSharedName.endsWith('.pdf'));
+    assert.strictEqual(pdfCheck.pngSharedType, 'image/png', 'Falls back to sharing Print Receipt PNG when PDF Web Share is disallowed');
+    assert.ok(pdfCheck.pngSharedName.endsWith('.png'));
+    assert.strictEqual(pdfCheck.dlAfterPngShare, 0);
+    assert.strictEqual(pdfCheck.hasWaSyncBanner, true, 'Desktop WA fallback shows synchronized Copy Image & PDF helper banner');
+    assert.strictEqual(pdfCheck.hasCopyImgBtn, true);
     assert.strictEqual(pdfCheck.dlAfterShare, 0, 'WhatsApp Web Share does NOT trigger local PDF download');
     assert.strictEqual(pdfCheck.dlAfterDesktopWa, 0, 'Desktop WA fallback opens WhatsApp WITHOUT auto-downloading PDF');
     assert.ok(/(?:wa\.me\/|whatsapp\.com\/send)/.test(pdfCheck.openedUrl) && !decodeURIComponent(pdfCheck.openedUrl).includes('Rs.'), 'Desktop WA link uses ₹ summary');
     assert.strictEqual(pdfCheck.dlAfterExplicit, 1, 'Explicit PDF Bill button downloads cleanly');
+    const mobileBannerOverflow = await cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth + 2`);
+    assert.strictEqual(mobileBannerOverflow, true, 'Receipt modal with WhatsApp Sync banner fits 360px cleanly');
     await cdp.eval(`closeModal()`);
     passLog('E2E-18/19', 'Real-Time Shared Session cross-device sync (0 instant Sheet writes) + Print-matched %PDF-1.4 & WhatsApp File Share');
 
@@ -1069,6 +1091,97 @@ function extractCardVal(text, label) {
       assert.ok(!r.date.includes('GMT') && !r.date.includes('.000Z'), 'No raw GMT/UTC string exposed in Sales Log: ' + r.date);
     });
     passLog('E2E-25', 'Sales Log renders latest purchase on top with IST (+05:30) formatting in Chromium');
+
+    // E2E-26: Clear Dashboard (separate storage), Preserve Sales Log, Restore Dashboard & Action Delete Bill
+    await cdp.eval(`(() => {
+      switchTab('overview');
+    })()`);
+    const beforeClearOverview = await cdp.eval(`(() => ({
+      salesCount: getMergedBills({ respectDashboardClear: true }).filter(s => isDashboardTodayDate(s.date, getSyncedNow())).length,
+      logCount: getConsolidatedSalesLogRows().length,
+      shopBal: state.shops[0] ? Number(state.shops[0].previousBalance) : 0
+    }))()`);
+    assert.ok(beforeClearOverview.logCount >= 1, 'Sales Log has existing rows before Dashboard clear');
+
+    // Open Clear Dashboard dialog -> verify Current User & All Users options -> test Current User clear first
+    await cdp.eval(`document.querySelector('button[onclick="openClearDashboardDialog()"]').click()`);
+    const clearModalInfo = await cdp.eval(`(() => ({
+      title: document.getElementById('clear-dash-title') ? document.getElementById('clear-dash-title').innerText.trim() : '',
+      hasLocal: Boolean(document.querySelector('button[onclick="confirmClearDashboardView(\\'local\\')"]')),
+      hasAll: Boolean(document.querySelector('button[onclick="confirmClearDashboardView(\\'all\\')"]'))
+    }))()`);
+    assert.strictEqual(clearModalInfo.title, 'Clear Dashboard View', 'Clear Dashboard button opens scope selection dialog');
+    assert.ok(clearModalInfo.hasLocal && clearModalInfo.hasAll, 'Dialog offers both Current User and All Users options');
+    await cdp.eval(`document.querySelector('button[onclick="confirmClearDashboardView(\\'local\\')"]').click()`);
+    const clearedCheck = await cdp.eval(`(() => ({
+      dashBanner: Boolean(document.getElementById('dashboard-cleared-banner')),
+      dashMeta: JSON.parse(localStorage.getItem('mohan_traders_dashboard_meta_v1') || '{}'),
+      homeRows: document.querySelectorAll('#home-bills-table tbody tr').length,
+      salesKpiText: document.body.innerText.includes("TODAY'S SALES") ? document.querySelector('#main-content').innerText : '',
+      salesLogAfterClear: getConsolidatedSalesLogRows().length
+    }))()`);
+    assert.strictEqual(clearedCheck.dashBanner, true, 'Dashboard cleared banner visible in Chromium');
+    assert.ok(clearedCheck.dashMeta.dashboardClearedAt, 'Separate dashboardClearedAt persisted in localStorage');
+    assert.strictEqual(clearedCheck.homeRows, 0, 'Home daily bills table cleared to 0 rows');
+    assert.strictEqual(clearedCheck.salesLogAfterClear, beforeClearOverview.logCount, 'Sales Log rows stay 100% intact after Dashboard clear');
+    assert.ok(clearedCheck.salesKpiText.includes('0 orders delivered today'), 'Today Sales KPI resets cleanly to 0 after Dashboard clear');
+
+    // Create a post-clear bill on Dashboard -> Dashboard reflects ONLY that new bill, then test Action Trash Delete modal
+    await cdp.eval(`(() => {
+      const targetShop = state.shops.find(s => s.name === 'ANNAPOORNA TEA') || state.shops[0];
+      const targetProd = state.products.find(p => p.name === '200GM BOOST(B)');
+      const dt = state.dailyTaken.find(d => normalizeProductName(d.productName) === normalizeProductName(targetProd.name));
+      if (!dt || (dt.taken - dt.sales) < 2) {
+        addProductToDailyGoods(targetProd.id, 3);
+      }
+      switchTab('pos');
+      state.currentShopId = targetShop.id;
+      addToCart(targetProd.id);
+      updateCartQty(targetProd.id, 1);
+      renderCurrentTab();
+      document.getElementById('pos-amount-paid').value = '50';
+      completeSale('save');
+      switchTab('overview');
+    })()`);
+    await waitOnline();
+
+    const postClearBillCount = await cdp.eval(`document.querySelectorAll('#home-bills-table tbody tr').length`);
+    assert.strictEqual(postClearBillCount, 1, 'Only post-clear bill appears on cleared Dashboard');
+    const createdBillId = await cdp.eval(`getDailyFreshBills()[0].id`);
+
+    // Click Action Trash button to open Delete modal -> Permanent Delete -> Sheet SALES LOG deletes row & syncs cleanly
+    await cdp.eval(`document.querySelector('#home-bills-table button[title="Delete Bill"]').click()`);
+    const deleteModalTitle = await cdp.eval(`document.getElementById('delete-bill-title') ? document.getElementById('delete-bill-title').innerText.trim() : ''`);
+    assert.strictEqual(deleteModalTitle, 'Delete or Remove Bill', 'Action Trash icon opens Delete Bill confirmation dialog');
+    await cdp.eval(`document.querySelector('button[onclick*="confirmDeleteBill"][onclick*="\\'permanent\\'"]').click()`);
+    await waitOnline();
+    assert.strictEqual(
+      sheetsMap['SALES LOG']._rows.some(r => String(r[1] || '').trim() === createdBillId),
+      false,
+      'Deleted duplicate bill removed from Sheet SALES LOG'
+    );
+
+    // Click Restore Dashboard -> restores earlier today bills cleanly
+    await cdp.eval(`document.querySelector('#dashboard-cleared-banner button[onclick*="restoreDashboardView"]').click()`);
+    const afterRestoreBanner = await cdp.eval(`Boolean(document.getElementById('dashboard-cleared-banner'))`);
+    assert.strictEqual(afterRestoreBanner, false, 'Restore Dashboard removes cleared banner and restores view');
+
+    // Now test Clear for All Users -> syncs CLEAR_DASHBOARD_ALL -> Restore for All Users
+    await cdp.eval(`document.querySelector('button[onclick="openClearDashboardDialog()"]').click()`);
+    await cdp.eval(`document.querySelector('button[onclick="confirmClearDashboardView(\\'all\\')"]').click()`);
+    await waitOnline();
+    const allClearedBannerText = await cdp.eval(`document.getElementById('dashboard-cleared-banner') ? document.getElementById('dashboard-cleared-banner').innerText : ''`);
+    assert.ok(allClearedBannerText.includes('Dashboard Cleared for All Users'), 'All Users banner displayed cleanly');
+    const serverMetaAfterAllClear = await cdp.eval(`fetch((state.settings.googleSheetUrl || DEFAULT_GOOGLE_SHEET_URL) + '?action=GET_ALL&force=1').then(r => r.json()).then(d => d.globalDashboardMeta)`);
+    assert.ok(serverMetaAfterAllClear && serverMetaAfterAllClear.dashboardClearedAt, 'Global Dashboard clear persisted on Google Sheet backend for all users');
+
+    // Click Restore Dashboard -> opens two-scope restore modal -> choose Restore for All Users
+    await cdp.eval(`document.querySelector('#dashboard-cleared-banner button[onclick*="restoreDashboardView"]').click()`);
+    assert.strictEqual(await cdp.eval(`document.getElementById('restore-dash-title') ? document.getElementById('restore-dash-title').innerText.trim() : ''`), 'Restore Dashboard Data');
+    await cdp.eval(`document.querySelector('button[onclick="restoreDashboardView(\\'all\\')"]').click()`);
+    await waitOnline();
+    assert.strictEqual(await cdp.eval(`Boolean(document.getElementById('dashboard-cleared-banner'))`), false, 'Restore for All Users clears banner cleanly');
+    passLog('E2E-26', 'Dashboard Clear/Restore (Current User & All Users) & Action Trash Delete verified end-to-end in Chromium');
 
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 

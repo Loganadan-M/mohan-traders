@@ -15,6 +15,7 @@ var API_VERSION = 8;
 var CACHE_KEY_ALL = 'GET_ALL_PAYLOAD_V8';
 var CACHE_TTL_SEC = 15;
 var PROP_SYNC_VER = 'SYNC_VERSION';
+var PROP_GLOBAL_DASHBOARD_META = 'GLOBAL_DASHBOARD_META_V1';
 var SHARED_SESSION_CACHE_PREFIX = 'SHARED_SESSION_V1_';
 var SHARED_SESSION_TTL_SEC = 21600;
 var SHARED_SESSION_META_PROP = 'SHARED_SESSION_META_V1';
@@ -183,9 +184,10 @@ function buildGetAllPayload_(ss, forceSheetRead, preRead) {
     products: getProductsFromData_(matrices.prodData),
     shops: getShopsFromData_(matrices.shopsData, matrices.tgData),
     dailyTaken: getDailyTakenFromData_(matrices.dtData),
-    salesLog: getSalesLogFromData_(matrices.logData),
-    payments: getPaymentsLogFromData_(matrices.payData),
+    salesLog: getSalesLogFromData_(matrices.logData, (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : ''),
+    payments: getPaymentsLogFromData_(matrices.payData, (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : ''),
     suppliers: getSuppliersFromData_(matrices.supData),
+    globalDashboardMeta: getGlobalDashboardMeta_(),
     timestamp: new Date().toISOString()
   };
   setCachedAllPayload_(payload);
@@ -368,6 +370,12 @@ function dispatchSheetMutation_(ss, data) {
     return addSupplier(ss, data.supplier);
   } else if (action === 'RECORD_SALE') {
     return recordSale(ss, data.sale);
+  } else if (action === 'DELETE_SALE') {
+    return deleteSale(ss, data.saleId || data.id, data);
+  } else if (action === 'CLEAR_DASHBOARD_ALL') {
+    return clearDashboardAllUsers(ss, data);
+  } else if (action === 'RESTORE_DASHBOARD_ALL') {
+    return restoreDashboardAllUsers(ss, data);
   } else if (action === 'UPDATE_DAILY_TAKEN') {
     return updateDailyTaken(ss, data.items, data.reconcileWarehouse);
   } else if (action === 'ADD_DAILY_GOOD') {
@@ -378,6 +386,10 @@ function dispatchSheetMutation_(ss, data) {
     return updateDailyTaken(ss, data.items, true);
   } else if (action === 'RESET_DAILY_GOODS') {
     return resetDailyGoods(ss);
+  } else if (action === 'CLEAR_DASHBOARD_ALL') {
+    clearDashboardAllUsers(null, data);
+  } else if (action === 'RESTORE_DASHBOARD_ALL') {
+    restoreDashboardAllUsers(null, data);
   } else if (action === 'RECORD_PAYMENT') {
     return recordPayment(ss, data.payment);
   } else if (action === 'SYNC_ALL') {
@@ -421,7 +433,26 @@ function doPost(e) {
         } else if (action === 'RESET_SHARED_SESSION') {
           return resetSharedSession_(ss);
         }
-        return dispatchSheetMutation_(ss, data);
+        var mutOpId = data && data.opId ? String(data.opId).trim() : '';
+        if (mutOpId && wasMutationOpProcessed_(mutOpId)) {
+          return {
+            status: 'success',
+            duplicate: true,
+            opId: mutOpId,
+            message: 'Duplicate request ignored (already applied)',
+            products: getProducts(ss, true),
+            shops: getShops(ss, true),
+            dailyTaken: getDailyTaken(ss, true),
+            salesLog: getSalesLog(ss),
+            payments: getPaymentsLog(ss),
+            timestamp: new Date().toISOString()
+          };
+        }
+        var mutRes = dispatchSheetMutation_(ss, data);
+        if (mutOpId && mutRes && mutRes.status === 'success') {
+          markMutationOpProcessed_(mutOpId);
+        }
+        return mutRes;
       });
     }
 
@@ -438,6 +469,103 @@ function doPost(e) {
 }
 
 // ----------------- HELPER FUNCTIONS -----------------
+
+function wasMutationOpProcessed_(opId) {
+  if (!opId || typeof CacheService === 'undefined') return false;
+  try {
+    return Boolean(CacheService.getScriptCache().get('MUT_OP_V1_' + opId));
+  } catch (e) {
+    return false;
+  }
+}
+
+function markMutationOpProcessed_(opId) {
+  if (!opId || typeof CacheService === 'undefined') return;
+  try {
+    CacheService.getScriptCache().put('MUT_OP_V1_' + opId, '1', 300);
+  } catch (e) {}
+}
+
+function getGlobalDashboardMeta_() {
+  var defMeta = {
+    dashboardClearedAt: null,
+    dashboardClearedBillIds: [],
+    dashboardClearedPaymentIds: [],
+    clearedBy: '',
+    updatedAt: null
+  };
+  if (typeof PropertiesService === 'undefined') return defMeta;
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty(PROP_GLOBAL_DASHBOARD_META);
+    if (!raw) return defMeta;
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return defMeta;
+    return {
+      dashboardClearedAt: parsed.dashboardClearedAt || null,
+      dashboardClearedBillIds: Array.isArray(parsed.dashboardClearedBillIds) ? parsed.dashboardClearedBillIds : [],
+      dashboardClearedPaymentIds: Array.isArray(parsed.dashboardClearedPaymentIds) ? parsed.dashboardClearedPaymentIds : [],
+      clearedBy: parsed.clearedBy ? String(parsed.clearedBy) : '',
+      updatedAt: parsed.updatedAt || null
+    };
+  } catch (e) {
+    return defMeta;
+  }
+}
+
+function setGlobalDashboardMeta_(meta) {
+  var clean = {
+    dashboardClearedAt: (meta && meta.dashboardClearedAt) ? String(meta.dashboardClearedAt) : null,
+    dashboardClearedBillIds: (meta && Array.isArray(meta.dashboardClearedBillIds)) ? meta.dashboardClearedBillIds.slice(-300) : [],
+    dashboardClearedPaymentIds: (meta && Array.isArray(meta.dashboardClearedPaymentIds)) ? meta.dashboardClearedPaymentIds.slice(-300) : [],
+    clearedBy: (meta && meta.clearedBy) ? String(meta.clearedBy) : '',
+    updatedAt: (meta && meta.updatedAt) ? String(meta.updatedAt) : new Date().toISOString()
+  };
+  if (typeof PropertiesService !== 'undefined') {
+    try {
+      PropertiesService.getScriptProperties().setProperty(PROP_GLOBAL_DASHBOARD_META, JSON.stringify(clean));
+    } catch (e) {}
+  }
+  return clean;
+}
+
+function clearDashboardAllUsers(ss, data) {
+  var opts = data || {};
+  var clearMs = resolveAuthoritativeEventMs_(opts.clearedAt);
+  var nowIso = new Date().toISOString();
+  var meta = setGlobalDashboardMeta_({
+    dashboardClearedAt: new Date(clearMs).toISOString(),
+    dashboardClearedBillIds: Array.isArray(opts.clearedBillIds) ? opts.clearedBillIds : [],
+    dashboardClearedPaymentIds: Array.isArray(opts.clearedPaymentIds) ? opts.clearedPaymentIds : [],
+    clearedBy: opts.clientId ? String(opts.clientId) : '',
+    updatedAt: nowIso
+  });
+  invalidateAllCache_();
+  return {
+    status: 'success',
+    message: 'Dashboard cleared for all connected devices (Google Sheet data preserved)',
+    globalDashboardMeta: meta,
+    timestamp: nowIso
+  };
+}
+
+function restoreDashboardAllUsers(ss, data) {
+  var opts = data || {};
+  var nowIso = new Date().toISOString();
+  var meta = setGlobalDashboardMeta_({
+    dashboardClearedAt: null,
+    dashboardClearedBillIds: [],
+    dashboardClearedPaymentIds: [],
+    clearedBy: opts.clientId ? String(opts.clientId) : '',
+    updatedAt: nowIso
+  });
+  invalidateAllCache_();
+  return {
+    status: 'success',
+    message: 'Dashboard restored for all connected devices',
+    globalDashboardMeta: meta,
+    timestamp: nowIso
+  };
+}
 
 function normalizeName_(val) {
   return String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -1609,9 +1737,10 @@ function ensureSalesLogSheet_(ss) {
   return logSheet;
 }
 
-function getSalesLogFromData_(data) {
+function getSalesLogFromData_(data, sheetTz) {
   if (!data || data.length <= 1) return [];
   var logs = [];
+  var tz = sheetTz || '';
   var hdr4 = String(data[0][4] || '').trim().toLowerCase();
   var hdr10 = String(data[0][10] || '').trim().toLowerCase();
   var isLegacy = hdr4 !== 'product name' && (hdr4 === 'items count' || hdr4 === 'items summary' || hdr10 === '');
@@ -1623,7 +1752,7 @@ function getSalesLogFromData_(data) {
       var legacyVal = row[4];
       var isNum = legacyVal !== '' && legacyVal !== null && !isNaN(Number(legacyVal));
       logs.push({
-        date: normalizeLogDateToIst_(row[0]),
+        date: normalizeLogDateToIst_(row[0], tz),
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
@@ -1639,7 +1768,7 @@ function getSalesLogFromData_(data) {
       });
     } else {
       logs.push({
-        date: normalizeLogDateToIst_(row[0]),
+        date: normalizeLogDateToIst_(row[0], tz),
         id: row[1] ? String(row[1]) : '',
         shopName: row[2] ? String(row[2]) : '',
         area: row[3] ? String(row[3]) : '',
@@ -1661,17 +1790,19 @@ function getSalesLogFromData_(data) {
 function getSalesLog(ss) {
   var logSheet = ss.getSheetByName('SALES LOG');
   if (!logSheet || logSheet.getLastRow() <= 1) return [];
-  return getSalesLogFromData_(logSheet.getDataRange().getValues());
+  var sheetTz = (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : '';
+  return getSalesLogFromData_(logSheet.getDataRange().getValues(), sheetTz);
 }
 
-function getPaymentsLogFromData_(data) {
+function getPaymentsLogFromData_(data, sheetTz) {
   if (!data || data.length <= 1) return [];
   var payments = [];
+  var tz = sheetTz || '';
   for (var r = 1; r < data.length; r++) {
     var row = data[r];
     if (!row[0] && !row[1] && !row[2]) continue;
     payments.push({
-      date: normalizeLogDateToIst_(row[0]),
+      date: normalizeLogDateToIst_(row[0], tz),
       id: row[1] ? String(row[1]) : '',
       shopName: row[2] ? String(row[2]) : '',
       amount: Number(row[3]) || 0,
@@ -1686,7 +1817,8 @@ function getPaymentsLogFromData_(data) {
 function getPaymentsLog(ss) {
   var paySheet = ss.getSheetByName('PAYMENTS LOG');
   if (!paySheet || paySheet.getLastRow() <= 1) return [];
-  return getPaymentsLogFromData_(paySheet.getDataRange().getValues());
+  var sheetTz = (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : '';
+  return getPaymentsLogFromData_(paySheet.getDataRange().getValues(), sheetTz);
 }
 
 function getSuppliersFromData_(data) {
@@ -1843,16 +1975,35 @@ function formatIstDateTime_(dateOrMs) {
   );
 }
 
-function normalizeLogDateToIst_(val) {
+function normalizeLogDateToIst_(val, sheetTz) {
   if (!val) return '';
   if (val instanceof Date) {
-    return isNaN(val.getTime()) ? '' : formatIstDateTime_(val.getTime());
+    var ms = val.getTime();
+    if (isNaN(ms)) return '';
+    if (typeof Utilities !== 'undefined' && typeof Utilities.formatDate === 'function' && sheetTz) {
+      try {
+        var wall = Utilities.formatDate(val, sheetTz, 'yyyy-MM-dd HH:mm:ss');
+        var wm = wall.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/);
+        if (wm) {
+          var istMs = Date.UTC(
+            Number(wm[1]),
+            Number(wm[2]) - 1,
+            Number(wm[3]),
+            Number(wm[4]),
+            Number(wm[5]),
+            Number(wm[6])
+          ) - IST_OFFSET_MS_;
+          return formatIstDateTime_(istMs);
+        }
+      } catch (e) {}
+    }
+    return formatIstDateTime_(ms);
   }
   var s = String(val).trim();
   if (!s) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  var ms = parseFlexibleIstDateMs_(s);
-  return isNaN(ms) ? s : formatIstDateTime_(ms);
+  var pMs = parseFlexibleIstDateMs_(s);
+  return isNaN(pMs) ? s : formatIstDateTime_(pMs);
 }
 
 function resolveAuthoritativeEventMs_(rawDate) {
@@ -1871,6 +2022,27 @@ function recordSale(ss, sale) {
   var logSheet = ensureSalesLogSheet_(ss);
   var dtSheet = ss.getSheetByName('DAILY TAKEN');
   var prodSheet = ss.getSheetByName('PRODUCT RATE');
+
+  var existingLogRows = logSheet.getLastRow();
+  if (existingLogRows > 1) {
+    var idValues = logSheet.getRange(2, 2, existingLogRows - 1, 1).getValues();
+    for (var ei = 0; ei < idValues.length; ei++) {
+      if (String(idValues[ei][0] || '').trim() === billId) {
+        return {
+          status: 'success',
+          duplicate: true,
+          message: 'Sale ' + billId + ' already recorded (duplicate retry skipped)',
+          saleId: billId,
+          shopKey: normalizeShopKey_(sale.shopKey),
+          products: prodSheet ? getProducts(ss, true) : [],
+          shops: getShops(ss, true),
+          dailyTaken: getDailyTaken(ss, true),
+          salesLog: getSalesLog(ss),
+          timestamp: new Date().toISOString()
+        };
+      }
+    }
+  }
 
   var items = (sale.items && sale.items.length) ? sale.items : [];
   var dateStr = formatIstDateTime_(resolveAuthoritativeEventMs_(sale.date));
@@ -2052,6 +2224,10 @@ function recordSale(ss, sale) {
 
   if (logRowsToAppend.length > 0) {
     var logNextRow = logSheet.getLastRow() + 1;
+    var logDateRange = logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 1);
+    if (typeof logDateRange.setNumberFormat === 'function') {
+      logDateRange.setNumberFormat('@');
+    }
     logSheet.getRange(logNextRow, 1, logRowsToAppend.length, 13).setValues(logRowsToAppend);
   }
 
@@ -2073,12 +2249,178 @@ function recordSale(ss, sale) {
   };
 }
 
+function deleteSale(ss, saleId, opts) {
+  var billId = String(saleId || '').trim();
+  if (!billId) throw new Error('Sale ID is required for deletion');
+  var options = opts || {};
+  var logSheet = ss.getSheetByName('SALES LOG');
+  var dtSheet = ss.getSheetByName('DAILY TAKEN');
+  var prodSheet = ss.getSheetByName('PRODUCT RATE');
+  if (!logSheet || logSheet.getLastRow() <= 1) {
+    return {
+      status: 'success',
+      deletedCount: 0,
+      saleId: billId,
+      message: 'Sale ' + billId + ' was not found in Sales Log',
+      products: prodSheet ? getProducts(ss, true) : [],
+      shops: getShops(ss, true),
+      dailyTaken: getDailyTaken(ss, true),
+      salesLog: [],
+      timestamp: new Date().toISOString()
+    };
+  }
+
+  var logData = logSheet.getDataRange().getValues();
+  var hdr4 = String(logData[0][4] || '').trim().toLowerCase();
+  var hdr10 = String(logData[0][10] || '').trim().toLowerCase();
+  var isLegacy = hdr4 !== 'product name' && (hdr4 === 'items count' || hdr4 === 'items summary' || hdr10 === '');
+
+  var rowNumsToDelete = [];
+  var shopName = '';
+  var shopArea = '';
+  var shopKey = '';
+  var sumProductTotal = 0;
+  var sumPaid = 0;
+  var qtyByNorm = {};
+
+  for (var r = 1; r < logData.length; r++) {
+    var row = logData[r];
+    if (String(row[1] || '').trim() !== billId) continue;
+    rowNumsToDelete.push(r + 1);
+    if (!shopName && row[2]) shopName = String(row[2]).trim();
+    if (!shopArea && row[3]) shopArea = String(row[3]).trim();
+    if (!shopKey && !isLegacy && row.length > 11 && row[11]) shopKey = normalizeShopKey_(row[11]);
+
+    if (isLegacy) {
+      sumProductTotal += Number(row[5]) || 0;
+      sumPaid += Number(row[6]) || 0;
+    } else {
+      var prodName = row[4] ? String(row[4]).trim() : '';
+      var qty = Math.max(0, Number(row[5]) || 0);
+      sumProductTotal += Number(row[7]) || 0;
+      sumPaid += Number(row[8]) || 0;
+      if (prodName && qty > 0) {
+        var normP = normalizeName_(prodName);
+        qtyByNorm[normP] = (qtyByNorm[normP] || 0) + qty;
+      }
+    }
+  }
+
+  if (rowNumsToDelete.length === 0) {
+    return {
+      status: 'success',
+      deletedCount: 0,
+      saleId: billId,
+      message: 'Sale ' + billId + ' already removed from Sales Log',
+      products: prodSheet ? getProducts(ss, true) : [],
+      shops: getShops(ss, true),
+      dailyTaken: getDailyTaken(ss, true),
+      salesLog: getSalesLog(ss),
+      timestamp: new Date().toISOString()
+    };
+  }
+
+  if (options.reverseInventory !== false && dtSheet && dtSheet.getLastRow() > 1) {
+    ensureDailyTakenHeaders_(dtSheet, false);
+    var dtData = dtSheet.getDataRange().getValues();
+    var dtDirtyRows = [];
+    var dtSalesVals = {};
+    var dtRetVals = {};
+    var dtSpVals = {};
+
+    for (var dr = 1; dr < dtData.length; dr++) {
+      var dtBrand = dtData[dr][1];
+      if (!dtBrand || normalizeName_(dtBrand) === 'total') continue;
+      var nKey = normalizeName_(dtBrand);
+      var restoreQty = qtyByNorm[nKey] || 0;
+      if (restoreQty <= 0) continue;
+
+      var curRate = Number(dtData[dr][2]) || 0;
+      var curTaken = Number(dtData[dr][3]) || 0;
+      var curSales = Number(dtData[dr][4]) || 0;
+      var nextSales = Math.max(0, curSales - restoreQty);
+      var nextReturn = Math.max(0, curTaken - nextSales);
+      var nextSalesPrice = Number((curRate * nextSales).toFixed(4));
+
+      dtData[dr][4] = nextSales;
+      dtData[dr][5] = nextReturn;
+      dtData[dr][6] = nextSalesPrice;
+      dtSalesVals[dr] = nextSales;
+      dtRetVals[dr] = nextReturn;
+      dtSpVals[dr] = nextSalesPrice;
+      dtDirtyRows.push(dr);
+    }
+
+    if (dtDirtyRows.length > 0) {
+      var dtFormulas = readFormulas_(dtSheet, 1, 1, dtData.length, 7);
+      batchWriteColumn_(dtSheet, 5, dtDirtyRows, dtSalesVals, null, 0);
+      batchWriteColumn_(dtSheet, 6, dtDirtyRows, dtRetVals, dtFormulas, 5);
+      batchWriteColumn_(dtSheet, 7, dtDirtyRows, dtSpVals, dtFormulas, 6);
+    }
+  }
+
+  if (options.reverseBalance !== false && (shopName || shopKey)) {
+    var shopSheet = ss.getSheetByName('SHOPS');
+    if (shopSheet) {
+      ensureShopsHeaders_(shopSheet, false);
+      var shopData = shopSheet.getDataRange().getValues();
+      var shopMeta = computeShopsMetadata_(shopData);
+      var shopMatch = findShopEntry_(shopMeta, shopKey, shopName, shopArea, options.landmark);
+      if (shopMatch) {
+        var nextBal;
+        if (options.nextShopBalance !== undefined && options.nextShopBalance !== null && !isNaN(Number(options.nextShopBalance))) {
+          nextBal = Math.max(0, Number(Number(options.nextShopBalance).toFixed(2)));
+        } else {
+          var deltaAdded = Number((sumProductTotal - sumPaid).toFixed(2));
+          nextBal = Math.max(0, Number(((shopMatch.previousBalance || 0) - deltaAdded).toFixed(2)));
+        }
+        shopSheet.getRange(shopMatch.rowNum, 5).setValue(nextBal);
+      }
+    }
+  }
+
+  for (var di = rowNumsToDelete.length - 1; di >= 0; di--) {
+    logSheet.deleteRow(rowNumsToDelete[di]);
+  }
+
+  SpreadsheetApp.flush();
+  return {
+    status: 'success',
+    message: 'Deleted bill ' + billId + ' (' + rowNumsToDelete.length + ' row(s))',
+    deletedCount: rowNumsToDelete.length,
+    saleId: billId,
+    products: prodSheet ? getProducts(ss, true) : [],
+    shops: getShops(ss, true),
+    dailyTaken: getDailyTaken(ss, true),
+    salesLog: getSalesLog(ss),
+    timestamp: new Date().toISOString()
+  };
+}
+
 function recordPayment(ss, payment) {
   if (!payment) throw new Error('Payment payload is required');
   if (!payment.shopName && !payment.shopKey) throw new Error('Shop name or Shop ID is required');
   var amt = Number(payment.amount) || 0;
   if (isNaN(amt) || amt <= 0) throw new Error('Payment amount must be greater than 0');
+  var payId = String(payment.id || ('PAY-' + Date.now())).trim();
   var paySheet = ensurePaymentsLogSheet_(ss, true, false);
+  var existingPayRows = paySheet.getLastRow();
+  if (existingPayRows > 1) {
+    var existingPayIds = paySheet.getRange(2, 2, existingPayRows - 1, 1).getValues();
+    for (var pi = 0; pi < existingPayIds.length; pi++) {
+      if (String(existingPayIds[pi][0] || '').trim() === payId) {
+        return {
+          status: 'success',
+          duplicate: true,
+          message: 'Payment ' + payId + ' already recorded (duplicate retry skipped)',
+          shopKey: normalizeShopKey_(payment.shopKey),
+          shops: getShops(ss, true),
+          payments: getPaymentsLog(ss),
+          timestamp: new Date().toISOString()
+        };
+      }
+    }
+  }
   var nextBal = (payment && payment.remainingBalance !== undefined && payment.remainingBalance !== '' && !isNaN(Number(payment.remainingBalance)))
     ? Math.max(0, Number(Number(payment.remainingBalance).toFixed(2)))
     : null;
@@ -2092,15 +2434,20 @@ function recordPayment(ss, payment) {
     payment.landmark
   ) || normalizeShopKey_(payment.shopKey);
 
-  paySheet.appendRow([
+  var payNextRow = paySheet.getLastRow() + 1;
+  var payDateRange = paySheet.getRange(payNextRow, 1, 1, 1);
+  if (typeof payDateRange.setNumberFormat === 'function') {
+    payDateRange.setNumberFormat('@');
+  }
+  paySheet.getRange(payNextRow, 1, 1, 7).setValues([[
     formatIstDateTime_(resolveAuthoritativeEventMs_(payment.date)),
-    sanitizeSheetCell_(payment.id || ('PAY-' + Date.now())),
+    sanitizeSheetCell_(payId),
     sanitizeSheetCell_(payment.shopName),
     amt,
     sanitizeSheetCell_(payment.notes || ''),
     sanitizeSheetCell_(payment.mode || 'Cash'),
     sanitizeSheetCell_(resolvedShopKey)
-  ]);
+  ]]);
 
   SpreadsheetApp.flush();
   return {
@@ -2540,14 +2887,15 @@ function loadSharedSessionProps_() {
 function buildBaselineSessionData_(ss) {
   ensureAllSheetHeaders_(ss, false);
   var matrices = readAllSheetMatrices_(ss, false);
+  var sheetTz = (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : '';
   return {
     baseSyncVersion: matrices.token,
     data: {
       products: getProductsFromData_(matrices.prodData),
       shops: getShopsFromData_(matrices.shopsData, matrices.tgData),
       dailyTaken: getDailyTakenFromData_(matrices.dtData),
-      salesLog: getSalesLogFromData_(matrices.logData),
-      payments: getPaymentsLogFromData_(matrices.payData),
+      salesLog: getSalesLogFromData_(matrices.logData, sheetTz),
+      payments: getPaymentsLogFromData_(matrices.payData, sheetTz),
       suppliers: getSuppliersFromData_(matrices.supData)
     }
   };
@@ -2910,6 +3258,11 @@ function applyOpToSessionData_(snap, data) {
     var sale = data.sale;
     if (!sale) throw new Error('Sale payload is required');
     var billId = String(sale.id || ('BILL-' + Date.now())).trim();
+    for (var dupS = 0; dupS < snap.salesLog.length; dupS++) {
+      if (String((snap.salesLog[dupS] && snap.salesLog[dupS].id) || '').trim() === billId) {
+        return;
+      }
+    }
     var items = (sale.items && sale.items.length) ? sale.items : [];
     var dateIso = formatIstDateTime_(resolveAuthoritativeEventMs_(sale.date));
     var prevBal = Math.max(0, Number(sale.previousBalance) || 0);
@@ -3021,10 +3374,73 @@ function applyOpToSessionData_(snap, data) {
         });
       }
     }
+  } else if (action === 'DELETE_SALE') {
+    var delBillId = String(data.saleId || data.id || '').trim();
+    if (!delBillId) throw new Error('Sale ID is required for deletion');
+    var remSalesLog = [];
+    var dShopName = '';
+    var dShopArea = '';
+    var dShopKey = '';
+    var dSubTotal = 0;
+    var dPaid = 0;
+    var dQtyByNorm = {};
+    var dFound = 0;
+    for (var dli = 0; dli < snap.salesLog.length; dli++) {
+      var lr = snap.salesLog[dli];
+      if (lr && String(lr.id || '').trim() === delBillId) {
+        dFound++;
+        if (!dShopName && lr.shopName) dShopName = lr.shopName;
+        if (!dShopArea && lr.area) dShopArea = lr.area;
+        if (!dShopKey && lr.shopKey) dShopKey = normalizeShopKey_(lr.shopKey);
+        dSubTotal += Number(lr.total) || 0;
+        dPaid += Number(lr.amountPaid) || 0;
+        if (lr.productName && (Number(lr.qty) || 0) > 0) {
+          var dnKey = normalizeName_(lr.productName);
+          dQtyByNorm[dnKey] = (dQtyByNorm[dnKey] || 0) + (Number(lr.qty) || 0);
+        }
+      } else {
+        remSalesLog.push(lr);
+      }
+    }
+    snap.salesLog = remSalesLog;
+    if (dFound > 0) {
+      if (data.reverseInventory !== false) {
+        for (var ddt = 0; ddt < snap.dailyTaken.length; ddt++) {
+          var sdt = snap.dailyTaken[ddt];
+          var rq = dQtyByNorm[normalizeName_(sdt.productName)] || 0;
+          if (rq > 0) {
+            sdt.sales = Math.max(0, (Number(sdt.sales) || 0) - rq);
+            sdt.return = Math.max(0, (Number(sdt.taken) || 0) - sdt.sales);
+            sdt.salesPrice = roundSession4_((Number(sdt.rate) || 0) * sdt.sales);
+          }
+        }
+      }
+      if (data.reverseBalance !== false && (dShopName || dShopKey)) {
+        var dsIdx = findShopIndexInSession_(snap.shops, dShopKey, dShopName, dShopArea, data.landmark);
+        if (dsIdx !== -1) {
+          if (data.nextShopBalance !== undefined && data.nextShopBalance !== null && !isNaN(Number(data.nextShopBalance))) {
+            snap.shops[dsIdx].previousBalance = Math.max(0, roundSession2_(data.nextShopBalance));
+          } else {
+            var dsDelta = roundSession2_(dSubTotal - dPaid);
+            snap.shops[dsIdx].previousBalance = Math.max(0, roundSession2_((Number(snap.shops[dsIdx].previousBalance) || 0) - dsDelta));
+          }
+        }
+      }
+    }
+  } else if (action === 'CLEAR_DASHBOARD_ALL') {
+    clearDashboardAllUsers(null, data);
+  } else if (action === 'RESTORE_DASHBOARD_ALL') {
+    restoreDashboardAllUsers(null, data);
   } else if (action === 'RECORD_PAYMENT') {
     var pay = data.payment;
     if (!pay) throw new Error('Payment payload is required');
     if (!pay.shopName && !pay.shopKey) throw new Error('Shop name or Shop ID is required');
+    var payId = String(pay.id || ('PAY-' + Date.now())).trim();
+    for (var dupP = 0; dupP < snap.payments.length; dupP++) {
+      if (String((snap.payments[dupP] && snap.payments[dupP].id) || '').trim() === payId) {
+        return;
+      }
+    }
     var payAmt = Number(pay.amount) || 0;
     if (isNaN(payAmt) || payAmt <= 0) throw new Error('Payment amount must be greater than 0');
     var nextPayBal = (pay.remainingBalance !== undefined && pay.remainingBalance !== '' && !isNaN(Number(pay.remainingBalance)))
@@ -3039,7 +3455,7 @@ function applyOpToSessionData_(snap, data) {
     }
     snap.payments.push({
       date: formatIstDateTime_(resolveAuthoritativeEventMs_(pay.date)),
-      id: pay.id || ('PAY-' + Date.now()),
+      id: payId,
       shopName: pay.shopName || '',
       amount: payAmt,
       notes: pay.notes || '',
@@ -3087,6 +3503,7 @@ function buildSharedSessionResponse_(session, extras) {
     salesLog: session.data.salesLog,
     payments: session.data.payments,
     suppliers: session.data.suppliers,
+    globalDashboardMeta: getGlobalDashboardMeta_(),
     timestamp: new Date().toISOString()
   };
   if (extras) {

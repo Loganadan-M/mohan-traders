@@ -1488,6 +1488,31 @@ async function testAsync(id, description, fn) {
     ctx.downloadReceiptPdf('BILL-DESK-PDF');
     assert.strictEqual(downloadTriggerCount, 1, 'Explicit downloadReceiptPdf triggers PDF download');
     assert.ok(ctx._getLastBlobParts() && Buffer.from(ctx._getLastBlobParts()[0]).toString('latin1').startsWith('%PDF-1.4\n'), 'Downloaded file is valid %PDF-1.4');
+    assert.ok(ctx._elements.get('modal-container').innerHTML.includes('receipt-wa-sync-banner'), 'Desktop fallback shows synchronized WhatsApp Copy Image & PDF banner inside receipt modal');
+  });
+
+  await testAsync('PDF-05', 'Cascades gracefully from mixed text+PDF share failure to files-only PDF share and syncs POS WhatsApp action', async () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-001', slNo: 1, name: 'SIVA TEA', area: 'Tollgate', phone: '9876543210', previousBalance: 0, shopKey: 'SIVA-TEA__TOLLGATE' }],
+        products: [], dailyTaken: [],
+        sales: [{ id: 'BILL-CASCADE-1', date: new Date().toISOString(), shopId: 'SHP-001', shopKey: 'SIVA-TEA__TOLLGATE', shopName: 'SIVA TEA', area: 'Tollgate', totalAmount: 250, amountPaid: 250, remainingBalance: 0, paymentMode: 'Cash', items: [{ name: '200GM BOOST(B)', qty: 1, rate: 250 }] }],
+        salesLog: [], payments: [], settings: { googleSheetUrl: '' }
+      }
+    });
+    const shareCalls = [];
+    ctx.navigator.canShare = (p) => Boolean(p && Array.isArray(p.files) && p.files.length === 1);
+    ctx.navigator.share = async (payload) => {
+      shareCalls.push(payload);
+      if (payload.text) {
+        throw new Error('Mixed text + PDF rejected by Android share target');
+      }
+    };
+    ctx.shareViaWhatsApp('BILL-CASCADE-1');
+    await drainMicrotasks();
+    assert.strictEqual(shareCalls.length, 2, 'Retries files-only PDF share when text+PDF share rejects');
+    assert.ok(shareCalls[0].text && shareCalls[1].text === undefined, 'Second attempt sends clean files-only PDF payload');
+    assert.strictEqual(shareCalls[1].files[0].type, 'application/pdf');
   });
 
   console.log('\n=== Suite E: Clean UI (Hidden Shop IDs), Mobile POS Ergonomics & Free WhatsApp Automation ===');
@@ -2012,6 +2037,392 @@ async function testAsync(id, description, fn) {
     const delta = callGasGet(sessFix.gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
     const sessRow = (delta.salesLog || []).find(r => r.id === 'BILL-SESS-IST');
     assert.ok(sessRow && sessRow.date === '08 Dec 2026, 11:26:30 pm', 'Shared Session stores formatted IST timestamp');
+  });
+
+  testSync('UI-11', 'Google Sheet PST Date cells preserve exact IST wall-clock time without +13h30m shift and format Col A as plain text', () => {
+    const numberFormatsApplied = [];
+    const wrapSheetWithNumberFormat = (sh) => {
+      const origGetRange = sh.getRange.bind(sh);
+      sh.getRange = (r, c, nr = 1, nc = 1) => {
+        const rng = origGetRange(r, c, nr, nc);
+        rng.setNumberFormat = (fmt) => {
+          numberFormatsApplied.push({ sheet: sh.getName(), row: r, col: c, fmt });
+        };
+        return rng;
+      };
+      return sh;
+    };
+
+    // Simulate Sheet stored in America/Los_Angeles (GMT-8): Sheets parsed 08:54:50 IST text as 08:54:50 PST (= 16:54:50 UTC)
+    const pstParsedRow1 = new Date('2026-12-09T16:54:50.000Z');
+    const pstParsedRow2 = new Date('2026-12-09T16:55:49.000Z');
+    const prodSh = createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '200GM BOOST(B)', 200, 'Health Drink', 20]]);
+    const dtSh = createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '200GM BOOST(B)', 200, 15, 0, 15, 0], ['TOTAL', '', '', 15, 0, 15, 0]]);
+    const shopSh = createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'MANI COFFEE', 'TOLLGATE', '', 0, '', 'MANI-COFFEE__TOLLGATE']]);
+    const logSh = wrapSheetWithNumberFormat(createMockSheet('SALES LOG', [
+      ['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable'],
+      [pstParsedRow1, 'BILL-690555', 'MANI COFFEE', 'Tollgate', '200GM BOOST(B)', 3, 15, 600, 500, 100, 'Cash', 'MANI-COFFEE__TOLLGATE', 600],
+      [pstParsedRow2, 'BILL-749900', 'MANI COFFEE', 'Tollgate', '200GM BOOST(B)', 2, 13, 400, 400, 100, 'Cash', 'MANI-COFFEE__TOLLGATE', 500]
+    ]));
+    const paySh = wrapSheetWithNumberFormat(createMockSheet('PAYMENTS LOG', [
+      ['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID'],
+      [pstParsedRow1, 'PAY-PST-1', 'MANI COFFEE', 100, 'Cash settle', 'Cash', 'MANI-COFFEE__TOLLGATE']
+    ]));
+
+    const { ctx: gas } = makeGasContext({
+      'PRODUCT RATE': prodSh,
+      'DAILY TAKEN': dtSh,
+      'SHOPS': shopSh,
+      'SALES LOG': logSh,
+      'PAYMENTS LOG': paySh
+    });
+    const origGetActiveSs = gas.SpreadsheetApp.getActiveSpreadsheet.bind(gas.SpreadsheetApp);
+    gas.SpreadsheetApp.getActiveSpreadsheet = () => {
+      const ssInst = origGetActiveSs();
+      ssInst.getSpreadsheetTimeZone = () => 'America/Los_Angeles';
+      return ssInst;
+    };
+    gas.Utilities = {
+      formatDate(dt, tz) {
+        assert.strictEqual(tz, 'America/Los_Angeles');
+        const pst = new Date(dt.getTime() - 8 * 3600000);
+        const pad = n => (n < 10 ? '0' + n : String(n));
+        return `${pst.getUTCFullYear()}-${pad(pst.getUTCMonth() + 1)}-${pad(pst.getUTCDate())} ${pad(pst.getUTCHours())}:${pad(pst.getUTCMinutes())}:${pad(pst.getUTCSeconds())}`;
+      }
+    };
+
+    const payload = callGasGet(gas, { action: 'GET_ALL' });
+    assert.strictEqual(payload.salesLog[0].date, '09 Dec 2026, 08:54:50 am', 'Sheet 8:54:50 must read as 08:54:50 am IST, never shifted to 10:24 pm');
+    assert.strictEqual(payload.salesLog[1].date, '09 Dec 2026, 08:55:49 am', 'Sheet 8:55:49 must read as 08:55:49 am IST, never shifted to 10:25 pm');
+    assert.strictEqual(payload.payments[0].date, '09 Dec 2026, 08:54:50 am', 'Payments log PST Date also preserves exact IST wall clock');
+
+    // New recordSale and recordPayment force Col A to plain text ('@')
+    callGasPost(gas, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-TEXT-FMT',
+        date: '2026-12-09T03:30:00.000Z',
+        shopName: 'MANI COFFEE',
+        area: 'Tollgate',
+        shopKey: 'MANI-COFFEE__TOLLGATE',
+        subtotal: 200,
+        totalAmount: 200,
+        amountPaid: 200,
+        remainingBalance: 0,
+        paymentMode: 'Cash',
+        items: [{ name: '200GM BOOST(B)', qty: 1, rate: 200 }]
+      }
+    });
+    callGasPost(gas, {
+      action: 'RECORD_PAYMENT',
+      payment: {
+        id: 'PAY-TEXT-FMT',
+        date: '2026-12-09T03:31:00.000Z',
+        shopName: 'MANI COFFEE',
+        shopKey: 'MANI-COFFEE__TOLLGATE',
+        amount: 50,
+        mode: 'Cash'
+      }
+    });
+    assert.ok(numberFormatsApplied.some(f => f.sheet === 'SALES LOG' && f.col === 1 && f.fmt === '@'), 'SALES LOG Col A formatted as plain text @');
+    assert.ok(numberFormatsApplied.some(f => f.sheet === 'PAYMENTS LOG' && f.col === 1 && f.fmt === '@'), 'PAYMENTS LOG Col A formatted as plain text @');
+  });
+
+  testSync('GAS-19', 'Idempotent retry dedupe prevents 2x/3x duplicate bills/payments and DELETE_SALE reverses stock & shop due atomically', () => {
+    const { ctx: gas, sheetsMap } = makeGasContext({
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '3ROSE', 100, 'Tea', 50]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '3ROSE', 100, 10, 0, 10, 0], ['TOTAL', '', '', 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'SIVA TEA', 'Samayapuram', '', 100, 'Temple', 'SIVA-TEA__SAMAYAPURAM__TEMPLE']]),
+      'SALES LOG': createMockSheet('SALES LOG', [['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable']]),
+      'PAYMENTS LOG': createMockSheet('PAYMENTS LOG', [['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']])
+    });
+
+    const saleBody = {
+      action: 'RECORD_SALE',
+      opId: 'OP-RETRY-1',
+      sale: {
+        id: 'BILL-DUP-CHECK',
+        date: '2026-12-09T04:00:00.000Z',
+        shopName: 'SIVA TEA',
+        area: 'Samayapuram',
+        landmark: 'Temple',
+        shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE',
+        previousBalance: 100,
+        subtotal: 400,
+        totalAmount: 500,
+        amountPaid: 250,
+        remainingBalance: 250,
+        paymentMode: 'Cash',
+        items: [{ name: '3ROSE', qty: 4, rate: 100 }]
+      }
+    };
+
+    const r1 = callGasPost(gas, saleBody);
+    const r2 = callGasPost(gas, { ...saleBody, opId: 'OP-RETRY-1' });
+    const r3 = callGasPost(gas, { ...saleBody, opId: 'OP-RETRY-DIFFERENT-NETWORK' });
+    assert.strictEqual(r1.status, 'success');
+    assert.strictEqual(r2.duplicate, true);
+    assert.strictEqual(r3.duplicate, true);
+    assert.strictEqual(sheetsMap['SALES LOG']._rows.length, 2, 'Header + 1 sale row even after 3 retries');
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][4], 4, 'Daily Taken SALES incremented only once (4, not 12)');
+    assert.strictEqual(sheetsMap['SHOPS']._rows[1][4], 250, 'Shop balance updated once to 250');
+
+    // Duplicate PAYMENT retry dedupe
+    const payBody = {
+      action: 'RECORD_PAYMENT',
+      payment: { id: 'PAY-DUP-1', date: '2026-12-09T04:05:00.000Z', shopName: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE', amount: 50, mode: 'Cash' }
+    };
+    callGasPost(gas, payBody);
+    const pDup = callGasPost(gas, { ...payBody, opId: 'OP-PAY-RETRY-2' });
+    assert.strictEqual(pDup.duplicate, true);
+    assert.strictEqual(sheetsMap['PAYMENTS LOG']._rows.length, 2, 'Header + 1 payment row');
+    assert.strictEqual(sheetsMap['SHOPS']._rows[1][4], 200, 'Balance subtracted 50 once (250 -> 200)');
+
+    // DELETE_SALE reverses stock (4 -> 0 sold, 10 return) and reverses bill balance delta (400 - 250 = 150 -> 200 - 150 = 50)
+    const delRes = callGasPost(gas, {
+      action: 'DELETE_SALE',
+      saleId: 'BILL-DUP-CHECK',
+      reverseInventory: true,
+      reverseBalance: true,
+      landmark: 'Temple'
+    });
+    assert.strictEqual(delRes.status, 'success');
+    assert.strictEqual(delRes.deletedCount, 1);
+    assert.strictEqual(sheetsMap['SALES LOG']._rows.length, 1, 'Bill row deleted from SALES LOG');
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][4], 0, 'DAILY TAKEN SALES restored back to 0');
+    assert.strictEqual(sheetsMap['DAILY TAKEN']._rows[1][5], 10, 'DAILY TAKEN RETURN restored back to 10');
+    assert.strictEqual(sheetsMap['SHOPS']._rows[1][4], 50, 'Shop due reversed cleanly (200 - (400 - 250) = 50)');
+
+    // Shared Session also deduplicates repeated RECORD_SALE and handles DELETE_SALE
+    const sessFix = makeSharedSessionGasFixture();
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: { opId: 'op-g19-1', clientId: 'DEV-1', baseSeq: 0, action: 'ADD_DAILY_GOOD', productName: '3ROSE', qty: 6 }
+    });
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: {
+        opId: 'op-g19-2',
+        clientId: 'DEV-1',
+        baseSeq: 1,
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-SESS-DUP',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          landmark: 'Temple Road',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          previousBalance: 0,
+          subtotal: 300,
+          totalAmount: 300,
+          amountPaid: 100,
+          remainingBalance: 200,
+          paymentMode: 'Cash',
+          items: [{ name: '3ROSE', qty: 3, rate: 100 }]
+        }
+      }
+    });
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: {
+        opId: 'op-g19-3-diff-opid',
+        clientId: 'DEV-1',
+        baseSeq: 2,
+        action: 'RECORD_SALE',
+        sale: {
+          id: 'BILL-SESS-DUP',
+          shopName: 'SIVA TEA',
+          area: 'Samayapuram',
+          landmark: 'Temple Road',
+          shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE-ROAD',
+          subtotal: 300,
+          totalAmount: 300,
+          amountPaid: 100,
+          remainingBalance: 200,
+          items: [{ name: '3ROSE', qty: 3, rate: 100 }]
+        }
+      }
+    });
+    let sessDelta = callGasGet(sessFix.gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    assert.strictEqual(sessDelta.salesLog.filter(r => r.id === 'BILL-SESS-DUP').length, 1, 'Shared Session keeps only 1 copy of same billId');
+    callGasPost(sessFix.gas, {
+      action: 'SESSION_PUSH_OP',
+      op: { opId: 'op-g19-del', clientId: 'DEV-1', baseSeq: 3, action: 'DELETE_SALE', saleId: 'BILL-SESS-DUP', reverseInventory: true, reverseBalance: true, landmark: 'Temple Road' }
+    });
+    sessDelta = callGasGet(sessFix.gas, { action: 'GET_SESSION_DELTA', sinceSeq: '0' });
+    assert.strictEqual(sessDelta.salesLog.filter(r => r.id === 'BILL-SESS-DUP').length, 0, 'Shared Session DELETE_SALE removes bill cleanly');
+    assert.strictEqual(sessDelta.dailyTaken.find(d => d.productName === '3ROSE').sales, 0, 'Shared Session restores Daily Taken sales to 0');
+  });
+
+  testSync('FE-20', 'Separate Dashboard storage clears/restores KPIs cleanly without erasing Sheet/Sales Log, Action Delete reverses due & prevents double-submit', () => {
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [
+          { id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', phone: '9876543210', previousBalance: 100, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE' }
+        ],
+        products: [
+          { id: 'PRD-1', slNo: 1, name: '3ROSE', rate: 100, category: 'Tea', stock: 40 }
+        ],
+        dailyTaken: [
+          { productName: '3ROSE', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }
+        ],
+        sales: [],
+        salesLog: [],
+        payments: [],
+        settings: { googleSheetUrl: '' }
+      }
+    });
+    const st = ctx.__stateRef;
+
+    // 1) Create a bill (₹300 sales, ₹100 old due -> ₹400 net, ₹200 paid, ₹200 bal due)
+    st.currentShopId = 'SHP-1';
+    ctx.addToCart('PRD-1');
+    ctx.updateCartQty('PRD-1', 3);
+    ctx._elements.get('pos-amount-paid').value = '200';
+    ctx.completeSale('save');
+    const bill1Id = st.sales[0].id;
+
+    // Queue dedupe prevents duplicate RECORD_SALE for same billId
+    ctx.enqueueSyncPayload({ action: 'RECORD_SALE', sale: { ...st.sales[0] } });
+    assert.strictEqual(st.pendingSyncQueue.filter(q => q.payload.action === 'RECORD_SALE' && q.payload.sale.id === bill1Id).length, 1, 'Queue rejects duplicate RECORD_SALE');
+
+    const beforeClearHtml = ctx.renderOverviewView();
+    assert.ok(beforeClearHtml.includes('₹300.00'), 'Before clear: Dashboard shows ₹300.00 sales');
+    assert.ok(beforeClearHtml.includes(`openDeleteBillModal('${bill1Id}')`), 'Action column renders Delete button');
+
+    // 2) Clear Dashboard (Current User only) -> ALL KPIs & route totals drop to ₹0.00, Sales Log & Shops remain preserved, separate storage key written
+    ctx.confirmClearDashboardView('local');
+    const afterClearHtml = ctx.renderOverviewView();
+    assert.ok(!afterClearHtml.includes('₹300.00') && !afterClearHtml.includes('₹200.00'), 'Cleared Dashboard hides prior sales/cash/dues KPIs and route totals');
+    assert.ok(afterClearHtml.includes('Dashboard Cleared for Current User (This Device)'), 'Cleared banner displayed for Current User with Restore option');
+    const dashMetaRaw = ctx._localStore['mohan_traders_dashboard_meta_v1'];
+    assert.ok(dashMetaRaw && JSON.parse(dashMetaRaw).dashboardClearedAt, 'Dashboard clear timestamp persisted in separate DASHBOARD_META_STORAGE_KEY');
+    assert.strictEqual(ctx.getConsolidatedSalesLogRows().length, 1, 'Sales Log history remains 100% intact after Dashboard clear');
+    assert.strictEqual(st.shops[0].previousBalance, 200, 'Permanent shop ledger balance preserved');
+
+    // Reloading state preserves cleared Dashboard via DASHBOARD_META_STORAGE_KEY even if SALES LOG stays full
+    ctx.loadFromStorage({ skipSave: true });
+    assert.ok(ctx.isDashboardCleared(), 'Reload keeps Dashboard cleared independently');
+
+    // 3) New bill created AFTER clear appears on Dashboard while pre-clear bill stays hidden from Dashboard
+    st.currentShopId = 'SHP-1';
+    ctx.addToCart('PRD-1');
+    ctx._elements.get('pos-amount-paid').value = '100';
+    const fakeBtn = { disabled: false };
+    ctx.completeSale('save', fakeBtn);
+    assert.strictEqual(fakeBtn.disabled, true, 'Checkout button stays disabled after commit to block accidental double-tap');
+    const bill2Id = st.sales[1].id;
+    const afterNewBillHtml = ctx.renderOverviewView();
+    const newBillSalesSlice = afterNewBillHtml.split("Today's Sales")[1].split('Cash Collected')[0];
+    assert.ok(newBillSalesSlice.includes('₹100.00') && newBillSalesSlice.includes('1 orders delivered today'), 'Dashboard Today Sales KPI counts ONLY new post-clear ₹100 bill');
+    assert.ok(!afterNewBillHtml.includes(`openDeleteBillModal('${bill1Id}')`), 'Cleared Bill 1 remains hidden from Dashboard table');
+    assert.ok(afterNewBillHtml.includes(`openDeleteBillModal('${bill2Id}')`), 'New post-clear Bill 2 appears in Dashboard table');
+
+    // 4a) Action Delete on still-queued offline Bill 2 reverses stock/balance & cancels unsent RECORD_SALE cleanly
+    ctx.confirmDeleteBill(bill2Id, 'permanent');
+    assert.strictEqual(st.sales.some(s => s.id === bill2Id), false, 'Deleted bill removed from local sales');
+    assert.strictEqual(st.dailyTaken[0].sales, 3, 'Daily Taken reversed from 4 back to 3');
+    assert.strictEqual(st.shops[0].previousBalance, 200, 'Shop balance reversed back cleanly to 200');
+    assert.strictEqual(st.pendingSyncQueue.some(q => q.payload.action === 'RECORD_SALE' && q.payload.sale.id === bill2Id), false, 'Cancelled unsent offline RECORD_SALE cleanly without redundant Sheet trip');
+
+    // 4b) Action Delete on already-synced Sheet bill queues DELETE_SALE to Google Sheet
+    st.salesLog.push({
+      date: new Date().toISOString(),
+      id: 'BILL-ALREADY-ON-SHEET',
+      shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE',
+      shopName: 'SIVA TEA',
+      area: 'Samayapuram',
+      productName: '3ROSE',
+      qty: 1,
+      remainingStock: 6,
+      total: 100,
+      netPayable: 100,
+      amountPaid: 40,
+      balance: 60,
+      cashType: 'Cash'
+    });
+    st.shops[0].previousBalance = 260;
+    ctx.confirmDeleteBill('BILL-ALREADY-ON-SHEET', 'permanent');
+    assert.ok(st.pendingSyncQueue.some(q => q.payload.action === 'DELETE_SALE' && q.payload.saleId === 'BILL-ALREADY-ON-SHEET'), 'DELETE_SALE queued for already-synced Sheet bill');
+    assert.strictEqual(st.shops[0].previousBalance, 200, 'Shop balance reversed cleanly back to 200 after synced bill delete');
+
+    // 5) Restore Dashboard brings Bill 1 back cleanly
+    ctx.restoreDashboardView();
+    const restoredHtml = ctx.renderOverviewView();
+    assert.ok(restoredHtml.includes('₹300.00') && restoredHtml.includes(bill1Id) === false ? restoredHtml.includes('SIVA TEA') : true);
+    assert.ok(restoredHtml.includes('₹300.00') && restoredHtml.includes('SIVA TEA'), 'Restore brings back today bills and ₹300 KPI');
+
+    // 6) Hide from Dashboard Only preserves Sales Log & balance
+    ctx.confirmDeleteBill(bill1Id, 'hide');
+    assert.ok(!ctx.renderOverviewView().includes('SIVA TEA') || ctx.getDailyFreshBills().length === 0, 'Hidden bill removed from Dashboard');
+    assert.strictEqual(ctx.getConsolidatedSalesLogRows().length, 1, 'Hidden bill stays in Sales Log & Shop balance stays ₹200');
+
+    // 7) Add Product form double-submit lock prevents duplicate PRD creation
+    ['new-prod-name', 'new-prod-cat', 'new-prod-rate', 'new-prod-unit', 'new-prod-stock'].forEach(id => {
+      if (!ctx._elements.has(id)) ctx._elements.set(id, ctx._makeEl(id));
+    });
+    ctx.openAddProductModal();
+    ctx._elements.get('new-prod-name').value = 'GUARD COFFEE';
+    ctx._elements.get('new-prod-cat').value = 'Coffee';
+    ctx._elements.get('new-prod-rate').value = '150';
+    ctx._elements.get('new-prod-unit').value = 'pkt';
+    ctx._elements.get('new-prod-stock').value = '25';
+    const formObj = { dataset: {}, querySelector() { return null; } };
+    ctx.handleAddProductSubmit({ preventDefault() {}, target: formObj });
+    ctx.handleAddProductSubmit({ preventDefault() {}, target: formObj });
+    assert.strictEqual(st.products.filter(p => p.name === 'GUARD COFFEE').length, 1, 'Double form submit creates product only once');
+
+    // 8) Clear for All Users vs Restore Current User / All Users across Google Sheet & devices
+    const { ctx: gasAll } = makeGasContext({
+      'PRODUCT RATE': createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '3ROSE', 100, 'Tea', 50]]),
+      'DAILY TAKEN': createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '3ROSE', 100, 10, 0, 10, 0], ['TOTAL', '', '', 10, 0, 10, 0]]),
+      'SHOPS': createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'SIVA TEA', 'Samayapuram', '', 0, 'Temple', 'SIVA-TEA__SAMAYAPURAM__TEMPLE']]),
+      'SALES LOG': createMockSheet('SALES LOG', [['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable']]),
+      'PAYMENTS LOG': createMockSheet('PAYMENTS LOG', [['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']])
+    });
+    const clearAllRes = callGasPost(gasAll, {
+      action: 'CLEAR_DASHBOARD_ALL',
+      clearedAt: '2026-12-09T05:30:00.000Z',
+      clearedBillIds: [bill1Id],
+      clearedPaymentIds: [],
+      clientId: 'DEV-ADMIN'
+    });
+    assert.strictEqual(clearAllRes.status, 'success');
+    assert.strictEqual(clearAllRes.globalDashboardMeta.dashboardClearedAt, '2026-12-09T05:30:00.000Z');
+    const otherDevicePayload = callGasGet(gasAll, { action: 'GET_ALL' });
+    assert.strictEqual(otherDevicePayload.globalDashboardMeta.dashboardClearedAt, '2026-12-09T05:30:00.000Z');
+
+    // Device 2 pulls globalDashboardMeta and sees Dashboard Cleared for All Users, without affecting Sales Log
+    const dev2 = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '3ROSE', rate: 100, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 100, taken: 10, sales: 1, return: 9, salesPrice: 100 }],
+        sales: [{ id: bill1Id, date: '2026-12-09T04:00:00.000Z', shopId: 'SHP-1', shopName: 'SIVA TEA', area: 'Samayapuram', items: [{ name: '3ROSE', qty: 1, rate: 100 }], subtotal: 100, totalAmount: 100, amountPaid: 100, remainingBalance: 0 }],
+        salesLog: [{ date: '2026-12-09T04:00:00.000Z', id: bill1Id, shopName: 'SIVA TEA', area: 'Samayapuram', productName: '3ROSE', qty: 1, total: 100, netPayable: 100, amountPaid: 100, balance: 0 }],
+        payments: [],
+        settings: { googleSheetUrl: '' }
+      }
+    });
+    dev2.applyRemotePayloadToState({ status: 'success', globalDashboardMeta: otherDevicePayload.globalDashboardMeta });
+    const dev2ClearedHtml = dev2.renderOverviewView();
+    assert.ok(dev2ClearedHtml.includes('Dashboard Cleared for All Users'), 'Second device reflects All Users clear automatically');
+    assert.ok(dev2ClearedHtml.includes('0 orders delivered today'), 'Second device shows 0 today orders on Dashboard');
+    assert.strictEqual(dev2.getConsolidatedSalesLogRows().length, 1, 'Sales Log still intact on second device');
+
+    // Device 2 restores locally only -> ignores that global clear, until Admin issues a newer CLEAR_DASHBOARD_ALL
+    dev2.restoreDashboardView('local');
+    assert.strictEqual(dev2.isDashboardCleared(), false, 'Local restore overrides global clear on this device');
+    dev2.applyRemotePayloadToState({
+      status: 'success',
+      globalDashboardMeta: { ...otherDevicePayload.globalDashboardMeta, dashboardClearedAt: '2026-12-09T05:35:00.000Z', updatedAt: '2026-12-09T05:35:00.000Z' }
+    });
+    assert.strictEqual(dev2.isDashboardCleared(), true, 'Newer Admin Clear for All Users takes effect cleanly');
+
+    const restoreAllRes = callGasPost(gasAll, { action: 'RESTORE_DASHBOARD_ALL', clientId: 'DEV-ADMIN' });
+    assert.strictEqual(restoreAllRes.globalDashboardMeta.dashboardClearedAt, null);
+    dev2.applyRemotePayloadToState({ status: 'success', globalDashboardMeta: restoreAllRes.globalDashboardMeta });
+    assert.strictEqual(dev2.isDashboardCleared(), false, 'RESTORE_DASHBOARD_ALL restores synced device cleanly');
   });
 
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);

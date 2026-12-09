@@ -20,6 +20,96 @@ function getBillProductSales(sale) {
   return roundMoney(sale.totalAmount);
 }
 
+function getHiddenBillIdSet() {
+  return new Set(
+    (state.settings && Array.isArray(state.settings.hiddenBillIds) ? state.settings.hiddenBillIds : [])
+      .filter(Boolean)
+      .map(id => String(id).trim())
+  );
+}
+
+function getDeletedBillIdSet() {
+  return new Set(
+    (state.settings && Array.isArray(state.settings.deletedBillIds) ? state.settings.deletedBillIds : [])
+      .filter(Boolean)
+      .map(id => String(id).trim())
+  );
+}
+
+function isGlobalClearActive() {
+  const gAt = state.settings && state.settings.globalDashboardClearedAt;
+  if (!gAt) return false;
+  return state.settings.localRestoreAfterGlobalAt !== gAt;
+}
+
+function getDashboardClearScope() {
+  const hasLocal = Boolean(state.settings && state.settings.dashboardClearedAt);
+  const hasGlobal = isGlobalClearActive();
+  if (hasLocal && hasGlobal) return 'both';
+  if (hasGlobal) return 'all';
+  if (hasLocal) return 'local';
+  return null;
+}
+
+function isDashboardCleared() {
+  return Boolean(getDashboardClearScope());
+}
+
+function getEffectiveDashboardRules() {
+  const rules = [];
+  if (state.settings && state.settings.dashboardClearedAt) {
+    const lDt = parseFlexibleDate(state.settings.dashboardClearedAt);
+    rules.push({
+      clearSec: lDt ? Math.floor(lDt.getTime() / 1000) : 0,
+      clearedBillIds: new Set(Array.isArray(state.settings.dashboardClearedBillIds) ? state.settings.dashboardClearedBillIds.map(x => String(x).trim()) : []),
+      clearedPaymentIds: new Set(Array.isArray(state.settings.dashboardClearedPaymentIds) ? state.settings.dashboardClearedPaymentIds.map(x => String(x).trim()) : [])
+    });
+  }
+  if (isGlobalClearActive()) {
+    const gDt = parseFlexibleDate(state.settings.globalDashboardClearedAt);
+    rules.push({
+      clearSec: gDt ? Math.floor(gDt.getTime() / 1000) : 0,
+      clearedBillIds: new Set(Array.isArray(state.settings.globalDashboardClearedBillIds) ? state.settings.globalDashboardClearedBillIds.map(x => String(x).trim()) : []),
+      clearedPaymentIds: new Set(Array.isArray(state.settings.globalDashboardClearedPaymentIds) ? state.settings.globalDashboardClearedPaymentIds.map(x => String(x).trim()) : [])
+    });
+  }
+  return rules;
+}
+
+function isBillVisibleAfterDashboardClear(sale) {
+  const rules = getEffectiveDashboardRules();
+  if (rules.length === 0) return true;
+  if (!sale) return false;
+  const sid = String(sale.id || '').trim();
+  const saleDt = parseFlexibleDate(sale.date);
+  const saleSec = saleDt ? Math.floor(saleDt.getTime() / 1000) : null;
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    if (sid && r.clearedBillIds.has(sid)) return false;
+    if (r.clearSec > 0) {
+      if (saleSec === null || saleSec < r.clearSec) return false;
+    }
+  }
+  return true;
+}
+
+function isPaymentVisibleAfterDashboardClear(payment) {
+  const rules = getEffectiveDashboardRules();
+  if (rules.length === 0) return true;
+  if (!payment) return false;
+  const pid = String(payment.id || '').trim();
+  const payDt = parseFlexibleDate(payment.date);
+  const paySec = payDt ? Math.floor(payDt.getTime() / 1000) : null;
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    if (pid && r.clearedPaymentIds.has(pid)) return false;
+    if (r.clearSec > 0) {
+      if (paySec === null || paySec < r.clearSec) return false;
+    }
+  }
+  return true;
+}
+
 function getMergedBills(options = {}) {
   const localSales = Array.isArray(state.sales) ? state.sales : [];
   const salesLogRows = Array.isArray(state.salesLog) ? state.salesLog : [];
@@ -220,10 +310,24 @@ function getMergedBills(options = {}) {
   withOrder.sort((a, b) => (a.ms !== b.ms ? a.ms - b.ms : a.idx - b.idx));
 
   let resultList = withOrder.map(x => x.sale);
+  const deletedSet = getDeletedBillIdSet();
+  if (deletedSet.size > 0) {
+    resultList = resultList.filter(s => !s || !s.id || !deletedSet.has(String(s.id).trim()));
+  }
+  if (!options.includeHidden && !options.ignoreRecentReset) {
+    const hiddenSet = getHiddenBillIdSet();
+    if (hiddenSet.size > 0) {
+      resultList = resultList.filter(s => !s || !s.id || !hiddenSet.has(String(s.id).trim()));
+    }
+  }
+  if (options.respectDashboardClear) {
+    resultList = resultList.filter(s => isBillVisibleAfterDashboardClear(s));
+  }
   if (options.respectRecentReset && state.settings && state.settings.recentListResetAt) {
     const recentResetMs = Date.parse(state.settings.recentListResetAt);
     if (!Number.isNaN(recentResetMs)) {
       resultList = resultList.filter(s => {
+        if (options.respectDashboardClear && !isBillVisibleAfterDashboardClear(s)) return false;
         const dt = parseFlexibleDate(s.date);
         return dt ? dt.getTime() >= recentResetMs : true;
       });
@@ -248,7 +352,7 @@ function getDailyFreshBills() {
   const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
   const resetMs = resetDt ? resetDt.getTime() : 0;
 
-  return getMergedBills({ respectRecentReset: true })
+  return getMergedBills({ respectRecentReset: true, respectDashboardClear: true })
     .filter(s => {
       const saleDate = parseFlexibleDate(s.date);
       if (!saleDate) return false;
@@ -261,12 +365,13 @@ function getDailyFreshBills() {
 }
 
 function getEarlierTodayBillsCount() {
+  if (isDashboardCleared()) return 0;
   const syncedToday = getSyncedNow();
   const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
   const resetMs = resetDt ? resetDt.getTime() : 0;
   if (!resetMs || Number.isNaN(resetMs)) return 0;
 
-  return getMergedBills({ respectRecentReset: true }).filter(s => {
+  return getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).filter(s => {
     const saleDate = parseFlexibleDate(s.date);
     if (!saleDate) return false;
     return isDashboardTodayDate(saleDate, syncedToday) && saleDate.getTime() < resetMs;
@@ -274,7 +379,7 @@ function getEarlierTodayBillsCount() {
 }
 
 function getRecentBills() {
-  return getMergedBills({ respectRecentReset: true }).slice(-50).reverse();
+  return getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).slice(-50).reverse();
 }
 
 function setHomeBillsView(view) {
@@ -320,7 +425,8 @@ function openFreshListDialog() {
   }
 
   const dailyCount = getDailyFreshBills().length;
-  const totalMergedCount = getMergedBills({ respectRecentReset: true }).length;
+  const totalMergedCount = getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).length;
+  const dashCleared = isDashboardCleared();
 
   dialog.innerHTML = `
     <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 p-6 space-y-4">
@@ -348,13 +454,31 @@ function openFreshListDialog() {
           <p class="text-slate-600">Clears the ${dailyCount} bill(s) currently shown in Fresh List (Daily) so new deliveries start cleanly. Older bills remain in Recent List and Sales Log.</p>
         </button>
 
-        <button type="button" onclick="confirmClearAllBillsHistory()" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/50 hover:bg-rose-50 transition space-y-1">
-          <div class="font-bold text-rose-900 flex items-center justify-between">
-            <span>Clear Fresh &amp; Recent Bills View (${totalMergedCount})</span>
-            <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">Device Reset</span>
+        <button type="button" onclick="confirmClearDashboardView('local')" class="w-full text-left p-3.5 rounded-xl border border-amber-200 bg-amber-50/50 hover:bg-amber-50 transition space-y-1">
+          <div class="font-bold text-amber-900 flex items-center justify-between">
+            <span>Clear Dashboard — Current User (${totalMergedCount})</span>
+            <span class="px-2 py-0.5 text-[10px] rounded-full bg-amber-600 text-white">This Device Only</span>
           </div>
-          <p class="text-slate-600">Resets both Daily Fresh List and Recent List on this device cleanly for a brand-new billing cycle (Google Sheet Sales Log rows stay intact).</p>
+          <p class="text-slate-600">Clears Dashboard totals, route stats &amp; bills on this device only using separate storage. Other users &amp; Google Sheet stay intact.</p>
         </button>
+
+        <button type="button" onclick="confirmClearDashboardView('all')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/50 hover:bg-rose-50 transition space-y-1">
+          <div class="font-bold text-rose-900 flex items-center justify-between">
+            <span>Clear Dashboard — All Users (${totalMergedCount})</span>
+            <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">All Devices</span>
+          </div>
+          <p class="text-slate-600">Clears Dashboard view across every synced mobile &amp; desktop. Google Sheet Sales Log &amp; Shop ledgers stay safely preserved.</p>
+        </button>
+
+        ${dashCleared ? `
+          <button type="button" onclick="closeFreshListDialog(); restoreDashboardView('auto');" class="w-full text-left p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/60 hover:bg-emerald-50 transition space-y-1">
+            <div class="font-bold text-emerald-900 flex items-center justify-between">
+              <span>Restore Cleared Dashboard Data</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-emerald-600 text-white">Restore View</span>
+            </div>
+            <p class="text-slate-600">Brings back all of today's sales metrics, dues, route stats &amp; bills onto the Dashboard.</p>
+          </button>
+        ` : ''}
       </div>
 
       <div class="pt-1 flex justify-end">
@@ -409,17 +533,349 @@ function restoreTodayBillsInFreshList() {
   showToast('Restored all delivery bills from today.');
 }
 
-function confirmClearAllBillsHistory() {
-  const nowIso = new Date().toISOString();
-  state.sales = [];
+function openClearDashboardDialog() {
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+  const totalCount = getMergedBills({ includeHidden: true }).length;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="clear-dash-title">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+        </button>
+
+        <div class="flex items-start gap-3">
+          <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
+            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-5 h-5" aria-hidden="true"></i>')}
+          </div>
+          <div>
+            <h2 id="clear-dash-title" class="text-base font-bold text-slate-900">Clear Dashboard View</h2>
+            <p class="text-xs text-slate-500 mt-0.5">Choose whether to clear this device only or every user's synced Dashboard. Google Sheet &amp; Sales Log records remain safe.</p>
+          </div>
+        </div>
+
+        <div class="space-y-2.5 text-xs">
+          <button type="button" onclick="confirmClearDashboardView('local')" class="w-full text-left p-3.5 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 transition space-y-1">
+            <div class="font-bold text-blue-900 flex items-center justify-between">
+              <span>Clear for Current User (This Device Only)</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white">Local View</span>
+            </div>
+            <p class="text-slate-600">Resets all Dashboard KPIs, route totals &amp; ${totalCount} bill(s) on this device only. Other mobiles &amp; Google Sheet are untouched.</p>
+          </button>
+
+          <button type="button" onclick="confirmClearDashboardView('all')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition space-y-1">
+            <div class="font-bold text-rose-900 flex items-center justify-between">
+              <span>Clear for All Users (All Connected Devices)</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">All Users</span>
+            </div>
+            <p class="text-slate-600">Syncs a shared Dashboard clear across every mobile &amp; desktop for a fresh shift while preserving Google Sheet SALES LOG &amp; Shop ledgers.</p>
+          </button>
+        </div>
+
+        <div class="pt-1 flex justify-end">
+          <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
+        </div>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function openRestoreDashboardDialog() {
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="restore-dash-title">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+        </button>
+
+        <div>
+          <h2 id="restore-dash-title" class="text-base font-bold text-slate-900">Restore Dashboard Data</h2>
+          <p class="text-xs text-slate-500 mt-0.5">This Dashboard was cleared for All Users. Choose how to restore:</p>
+        </div>
+
+        <div class="space-y-2.5 text-xs">
+          <button type="button" onclick="restoreDashboardView('local')" class="w-full text-left p-3.5 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 transition space-y-1">
+            <div class="font-bold text-blue-900 flex items-center justify-between">
+              <span>Restore for Current User Only</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white">This Device</span>
+            </div>
+            <p class="text-slate-600">Shows today's sales &amp; bills on this device only while other devices stay cleared.</p>
+          </button>
+
+          <button type="button" onclick="restoreDashboardView('all')" class="w-full text-left p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/60 hover:bg-emerald-50 transition space-y-1">
+            <div class="font-bold text-emerald-900 flex items-center justify-between">
+              <span>Restore for All Users (All Devices)</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-emerald-600 text-white">All Users</span>
+            </div>
+            <p class="text-slate-600">Restores Dashboard totals &amp; today's bills across every connected mobile and desktop.</p>
+          </button>
+        </div>
+
+        <div class="pt-1 flex justify-end">
+          <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
+        </div>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function confirmClearDashboardView(scope = 'local') {
+  const clearScope = scope === 'all' ? 'all' : 'local';
+  const syncedMs = getSyncedNow().getTime();
+  const clearMs = Math.max(Date.now(), syncedMs);
+  const nowIso = new Date(clearMs).toISOString();
+
+  const curBills = getMergedBills({ includeHidden: true });
+  const curBillIds = curBills.map(b => b && String(b.id || '').trim()).filter(Boolean);
+  const curPayIds = (state.payments || []).map(p => p && String(p.id || '').trim()).filter(Boolean);
+
+  if (clearScope === 'all') {
+    const gBillSet = new Set(Array.isArray(state.settings.globalDashboardClearedBillIds) ? state.settings.globalDashboardClearedBillIds : []);
+    curBillIds.forEach(id => gBillSet.add(id));
+    const gPaySet = new Set(Array.isArray(state.settings.globalDashboardClearedPaymentIds) ? state.settings.globalDashboardClearedPaymentIds : []);
+    curPayIds.forEach(id => gPaySet.add(id));
+
+    state.settings.globalDashboardClearedAt = nowIso;
+    state.settings.globalDashboardClearedBillIds = Array.from(gBillSet).slice(-300);
+    state.settings.globalDashboardClearedPaymentIds = Array.from(gPaySet).slice(-300);
+    state.settings.globalDashboardUpdatedAt = nowIso;
+    state.settings.localRestoreAfterGlobalAt = null;
+  }
+
+  const clearedBillIds = new Set(Array.isArray(state.settings.dashboardClearedBillIds) ? state.settings.dashboardClearedBillIds : []);
+  curBillIds.forEach(id => clearedBillIds.add(id));
+
+  const clearedPayIds = new Set(Array.isArray(state.settings.dashboardClearedPaymentIds) ? state.settings.dashboardClearedPaymentIds : []);
+  curPayIds.forEach(id => clearedPayIds.add(id));
+
+  state.settings.dashboardClearedAt = nowIso;
+  state.settings.dashboardClearedBillIds = Array.from(clearedBillIds).slice(-300);
+  state.settings.dashboardClearedPaymentIds = Array.from(clearedPayIds).slice(-300);
   state.settings.dailyListResetAt = nowIso;
   state.settings.recentListResetAt = nowIso;
   state.homeBillsView = 'daily';
   saveToStorage();
   closeFreshListDialog();
+  closeModal();
   renderCurrentTab();
   if (window.lucide) window.lucide.createIcons();
-  showToast('Home bills lists cleared on this device for a fresh start.');
+
+  if (clearScope === 'all') {
+    syncWithGoogleSheet(
+      {
+        action: 'CLEAR_DASHBOARD_ALL',
+        clearedAt: nowIso,
+        clearedBillIds: state.settings.globalDashboardClearedBillIds,
+        clearedPaymentIds: state.settings.globalDashboardClearedPaymentIds,
+        clientId: typeof getSharedSessionClientId === 'function' ? getSharedSessionClientId() : ''
+      },
+      { successMessage: 'Dashboard cleared for ALL users & connected devices (Sheet data preserved)!' }
+    );
+    showToast('Dashboard cleared for ALL users! Syncing clear state (Sheet & Sales Log stay safe).');
+  } else {
+    showToast('Dashboard cleared for current user on this device! Google Sheet & Sales Log stay safe.');
+  }
+}
+
+function confirmClearAllBillsHistory() {
+  confirmClearDashboardView('local');
+}
+
+function restoreDashboardView(scope = 'auto') {
+  const globalActive = isGlobalClearActive();
+  if (scope === 'auto' && globalActive) {
+    openRestoreDashboardDialog();
+    return;
+  }
+
+  const restoreScope = scope === 'all' ? 'all' : 'local';
+  state.settings.dashboardClearedAt = null;
+  state.settings.dashboardClearedBillIds = [];
+  state.settings.dashboardClearedPaymentIds = [];
+  state.settings.dailyListResetAt = null;
+  state.settings.recentListResetAt = null;
+  state.settings.hiddenBillIds = [];
+  state.homeBillsView = 'daily';
+
+  if (restoreScope === 'all') {
+    state.settings.globalDashboardClearedAt = null;
+    state.settings.globalDashboardClearedBillIds = [];
+    state.settings.globalDashboardClearedPaymentIds = [];
+    state.settings.globalDashboardUpdatedAt = new Date().toISOString();
+    state.settings.localRestoreAfterGlobalAt = null;
+  } else if (state.settings.globalDashboardClearedAt) {
+    state.settings.localRestoreAfterGlobalAt = state.settings.globalDashboardClearedAt;
+  }
+
+  saveToStorage();
+  closeModal();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  if (restoreScope === 'all') {
+    syncWithGoogleSheet(
+      {
+        action: 'RESTORE_DASHBOARD_ALL',
+        clientId: typeof getSharedSessionClientId === 'function' ? getSharedSessionClientId() : ''
+      },
+      { successMessage: 'Dashboard data restored across ALL connected devices!' }
+    );
+    showToast('Restored Dashboard for all users — syncing...');
+  } else {
+    showToast('Dashboard data restored on this device from saved Sales Log & Sheet records.');
+  }
+}
+
+function openDeleteBillModal(saleId) {
+  const sale = getMergedBills({ includeHidden: true, ignoreRecentReset: true }).find(s => s && s.id === saleId) ||
+    (state.sales || []).find(s => s && s.id === saleId);
+  if (!sale) {
+    showToast('Bill not found.', true);
+    return;
+  }
+  const container = document.getElementById('modal-container');
+  if (!container) return;
+
+  const prodTotal = getBillProductSales(sale);
+  const netPayable = roundMoney(sale.totalAmount);
+  const dt = parseFlexibleDate(sale.date);
+  const dtLabel = dt ? formatDateTimeIST(dt) : (sale.displayDate || sale.date || '');
+  const itemsSummary = (sale.items || []).map(it => `${escapeHtml(it.name)} × ${it.qty}`).join(', ') || 'No item lines';
+
+  container.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="delete-bill-title">
+      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
+          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+        </button>
+
+        <div class="flex items-start gap-3">
+          <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
+            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-5 h-5" aria-hidden="true"></i>')}
+          </div>
+          <div>
+            <h2 id="delete-bill-title" class="text-base font-bold text-slate-900">Delete or Remove Bill</h2>
+            <p class="text-xs text-slate-500 mt-0.5">${escapeHtml(sale.id)} • ${escapeHtml(sale.shopName)}</p>
+          </div>
+        </div>
+
+        <div class="bg-slate-50 rounded-xl border border-slate-200 p-3 text-xs space-y-1">
+          <div class="flex justify-between">
+            <span class="text-slate-500">Time (IST):</span>
+            <span class="font-medium text-slate-800">${escapeHtml(dtLabel)}</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-slate-500">Products:</span>
+            <span class="font-medium text-slate-800 text-right">${itemsSummary}</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-slate-500">Bill Total / Paid:</span>
+            <span class="font-bold text-slate-900">₹${formatCurrency(prodTotal)} / <span class="text-emerald-700">₹${formatCurrency(sale.amountPaid)}</span> (Net: ₹${formatCurrency(netPayable)})</span>
+          </div>
+        </div>
+
+        <div class="space-y-2 text-xs">
+          <button type="button" onclick="confirmDeleteBill('${safeJsArg(sale.id)}', 'permanent')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-100 transition space-y-1">
+            <div class="font-bold text-rose-900 flex items-center justify-between">
+              <span>Delete Bill &amp; Reverse Stock / Balance</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">Full Delete</span>
+            </div>
+            <p class="text-slate-600">Removes duplicate or mistaken bill from Dashboard, Sales Log &amp; Google Sheet, returns sold units to Daily Goods, and reverses shop due impact.</p>
+          </button>
+
+          <button type="button" onclick="confirmDeleteBill('${safeJsArg(sale.id)}', 'hide')" class="w-full text-left p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition space-y-1">
+            <div class="font-bold text-slate-800 flex items-center justify-between">
+              <span>Hide from Dashboard Only</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-slate-200 text-slate-700">Keeps Sheet</span>
+            </div>
+            <p class="text-slate-500">Removes only from Dashboard screen while leaving Google Sheet, Sales Log &amp; shop balances untouched.</p>
+          </button>
+        </div>
+
+        <div class="pt-1 flex justify-end">
+          <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
+        </div>
+      </div>
+    </div>
+  `;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function confirmDeleteBill(saleId, mode = 'permanent') {
+  const cleanId = String(saleId || '').trim();
+  if (!cleanId) return false;
+  const sale = getMergedBills({ includeHidden: true, ignoreRecentReset: true }).find(s => s && String(s.id || '').trim() === cleanId) ||
+    (state.sales || []).find(s => s && String(s.id || '').trim() === cleanId);
+  if (!sale) {
+    closeModal();
+    return false;
+  }
+
+  if (mode === 'hide') {
+    const hidden = new Set(Array.isArray(state.settings.hiddenBillIds) ? state.settings.hiddenBillIds : []);
+    hidden.add(cleanId);
+    state.settings.hiddenBillIds = Array.from(hidden).slice(-250);
+    saveToStorage();
+    closeModal();
+    renderCurrentTab();
+    if (window.lucide) window.lucide.createIcons();
+    showToast(`Bill ${cleanId} hidden from Dashboard (Google Sheet & Sales Log preserved).`);
+    return true;
+  }
+
+  const deleted = new Set(Array.isArray(state.settings.deletedBillIds) ? state.settings.deletedBillIds : []);
+  deleted.add(cleanId);
+  state.settings.deletedBillIds = Array.from(deleted).slice(-250);
+
+  // Reverse Daily Taken sales qty for all items in deleted bill
+  (sale.items || []).forEach(it => {
+    const q = Math.max(0, Number(it && it.qty) || 0);
+    if (q <= 0 || !it.name) return;
+    const dt = (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === normalizeProductName(it.name));
+    if (dt) {
+      dt.sales = Math.max(0, (Number(dt.sales) || 0) - q);
+      dt.return = Math.max(0, (Number(dt.taken) || 0) - dt.sales);
+      dt.salesPrice = roundMoney(dt.sales * (Number(dt.rate) || Number(it.rate) || 0));
+    }
+  });
+
+  // Reverse shop due impact from deleted bill
+  const matchedShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+  const billSubTotal = getBillProductSales(sale);
+  const billPaid = Math.max(0, Number(sale.amountPaid) || 0);
+  if (matchedShop) {
+    const deltaAdded = roundMoney(billSubTotal - billPaid);
+    matchedShop.previousBalance = Math.max(0, roundMoney((Number(matchedShop.previousBalance) || 0) - deltaAdded));
+    matchedShop.totalPurchased = Math.max(0, roundMoney((Number(matchedShop.totalPurchased) || 0) - billSubTotal));
+    matchedShop.totalPaid = Math.max(0, roundMoney((Number(matchedShop.totalPaid) || 0) - billPaid));
+  }
+
+  state.sales = (state.sales || []).filter(s => !(s && String(s.id || '').trim() === cleanId));
+  state.salesLog = (state.salesLog || []).filter(r => !(r && String(r.id || '').trim() === cleanId));
+
+  saveToStorage();
+  closeModal();
+  renderCurrentTab();
+  if (window.lucide) window.lucide.createIcons();
+
+  syncWithGoogleSheet(
+    {
+      action: 'DELETE_SALE',
+      saleId: cleanId,
+      reverseInventory: true,
+      reverseBalance: true,
+      landmark: sale.landmark || ''
+    },
+    { successMessage: `Deleted bill ${cleanId} from Google Sheet & reversed balances!` }
+  );
+  showToast(`Deleted bill ${cleanId} and reversed stock/shop balance.`);
+  return true;
 }
 
 function computeTodayOutstandingDues(todaySalesList, todayPayments) {
@@ -509,12 +965,15 @@ function computeTodayOutstandingDues(todaySalesList, todayPayments) {
 
 function renderOverviewView() {
   const syncedNow = getSyncedNow();
-  const allMergedBills = getMergedBills();
-  const recentTotalCount = getMergedBills({ respectRecentReset: true }).length;
+  const dashCleared = isDashboardCleared();
+  const allMergedBills = getMergedBills({ respectDashboardClear: true });
+  const recentTotalCount = getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).length;
   const todaySalesList = allMergedBills.filter(s => isDashboardTodayDate(s.date, syncedNow));
   const todayRevenue = roundMoney(todaySalesList.reduce((acc, s) => acc + getBillProductSales(s), 0));
   const todayBillCash = roundMoney(todaySalesList.reduce((acc, s) => acc + (Number(s.amountPaid) || 0), 0));
-  const todayPaymentsList = (state.payments || []).filter(p => p && isDashboardTodayDate(p.date, syncedNow));
+  const todayPaymentsList = (state.payments || []).filter(
+    p => p && isDashboardTodayDate(p.date, syncedNow) && isPaymentVisibleAfterDashboardClear(p)
+  );
   const todayDueCollected = roundMoney(
     todayPaymentsList.reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
   );
@@ -605,6 +1064,22 @@ function renderOverviewView() {
               Session Settings
             </button>
           </div>
+        </div>
+      ` : ''}
+
+      ${dashCleared ? `
+        <div id="dashboard-cleared-banner" class="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="text-xs text-amber-950">
+            <span class="font-bold">
+              ${(getDashboardClearScope() === 'all' || getDashboardClearScope() === 'both')
+                ? 'Dashboard Cleared for All Users'
+                : 'Dashboard Cleared for Current User (This Device)'}
+            </span>
+            <span class="text-amber-800 block sm:inline sm:ml-2">Only bills created after clearing appear below. Google Sheet, Sales Log &amp; Shop ledgers remain preserved.</span>
+          </div>
+          <button type="button" onclick="restoreDashboardView('auto')" class="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-xl text-xs shadow-sm transition whitespace-nowrap">
+            Restore Dashboard
+          </button>
         </div>
       ` : ''}
 
@@ -731,6 +1206,11 @@ function renderOverviewView() {
               <i data-lucide="sparkles" class="w-4 h-4 text-emerald-400"></i>
               <span>Make Fresh List</span>
             </button>
+
+            <button type="button" onclick="openClearDashboardDialog()" title="Clear Dashboard for Current User or All Users without erasing Google Sheet data" class="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-xl text-xs transition active:scale-95">
+              ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-4 h-4" aria-hidden="true"></i>')}
+              <span>Clear Dashboard</span>
+            </button>
           </div>
         </div>
 
@@ -752,6 +1232,11 @@ function renderOverviewView() {
                 <button type="button" onclick="openQuickSale()" class="text-xs bg-blue-600 text-white px-3.5 py-2 rounded-lg font-semibold hover:bg-blue-700">
                   Create New Bill
                 </button>
+                ${dashCleared ? `
+                  <button type="button" onclick="restoreDashboardView('auto')" class="text-xs bg-amber-100 border border-amber-300 text-amber-900 px-3.5 py-2 rounded-lg font-semibold hover:bg-amber-200">
+                    Restore Dashboard
+                  </button>
+                ` : ''}
                 ${activeBillsView === 'daily' && earlierTodayCount > 0 ? `
                   <button type="button" onclick="restoreTodayBillsInFreshList()" class="text-xs bg-white border border-slate-300 text-slate-700 px-3.5 py-2 rounded-lg font-semibold hover:bg-slate-100">
                     Show Today's Earlier Bills (${earlierTodayCount})
@@ -812,6 +1297,9 @@ function renderOverviewView() {
                           </button>
                           <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
                             ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : '<i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>')}
+                          </button>
+                          <button type="button" onclick="openDeleteBillModal('${safeJsArg(sale.id)}')" title="Delete Bill" aria-label="Delete bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-rose-50 text-rose-600 rounded-lg">
+                            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-4 h-4" aria-hidden="true"></i>')}
                           </button>
                         </div>
                       </td>

@@ -764,22 +764,49 @@ function getReceiptPdfFilename(sale) {
   return `MohanaTraders_${cleanId}_${cleanShop}.pdf`;
 }
 
+function getReceiptPngFilename(sale) {
+  return getReceiptPdfFilename(sale).replace(/\.pdf$/i, '.png');
+}
+
 function createReceiptPdfFile(sale) {
   const vm = buildReceiptViewModel(sale);
+  const canvasRec = (() => {
+    try { return renderReceiptCanvas(vm); } catch (_) { return null; }
+  })();
   const bytes = generateReceiptPdfBytes(sale);
   const fileName = getReceiptPdfFilename(sale);
   const blob = new Blob([bytes], { type: 'application/pdf' });
   const file = typeof File !== 'undefined'
     ? new File([bytes], fileName, { type: 'application/pdf' })
     : blob;
+  const pngBlob = canvasRec ? canvasRec.getPngBlob() : null;
   lastGeneratedPdfRecord = {
     saleId: vm.billId,
     fileName,
     byteLength: bytes.length,
     model: vm,
+    pngBlob,
     textContent: ''
   };
-  return { file, blob, bytes, fileName, model: vm };
+  return { file, blob, bytes, fileName, model: vm, pngBlob };
+}
+
+function createReceiptImageFile(sale) {
+  const vm = buildReceiptViewModel(sale);
+  if (!vm) return null;
+  let canvasRec = null;
+  try {
+    canvasRec = renderReceiptCanvas(vm);
+  } catch (_) {
+    canvasRec = null;
+  }
+  const pngBlob = canvasRec ? canvasRec.getPngBlob() : null;
+  if (!pngBlob) return null;
+  const fileName = getReceiptPngFilename(sale);
+  const file = typeof File !== 'undefined'
+    ? new File([pngBlob], fileName, { type: 'image/png' })
+    : pngBlob;
+  return { file, blob: pngBlob, fileName, model: vm };
 }
 
 function triggerBlobDownload(blob, fileName) {
@@ -846,6 +873,43 @@ function buildReceiptShareSummaryText(vm) {
   return lines.join('\n');
 }
 
+function canSharePayload(payload) {
+  if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
+  if (typeof navigator.canShare !== 'function') return true;
+  try {
+    return Boolean(navigator.canShare(payload));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function copyReceiptImageToClipboardAsync(vmOrSaleId) {
+  try {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.write !== 'function' ||
+      typeof ClipboardItem === 'undefined'
+    ) {
+      return false;
+    }
+    let vm = vmOrSaleId;
+    if (typeof vmOrSaleId === 'string') {
+      const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === vmOrSaleId) ||
+        state.sales.find(s => s.id === vmOrSaleId);
+      vm = sale ? buildReceiptViewModel(sale) : null;
+    }
+    if (!vm) return false;
+    const canvasRec = renderReceiptCanvas(vm);
+    const pngBlob = canvasRec ? canvasRec.getPngBlob() : null;
+    if (!pngBlob) return false;
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function copyReceiptImageToClipboard(vm) {
   try {
     if (
@@ -866,6 +930,23 @@ function copyReceiptImageToClipboard(vm) {
   }
 }
 
+async function copyReceiptImageAction(saleId) {
+  const ok = await copyReceiptImageToClipboardAsync(saleId);
+  if (typeof showToast === 'function') {
+    showToast(
+      ok
+        ? 'Bill receipt image copied! Switch to WhatsApp and press Paste (Ctrl+V).'
+        : 'Clipboard image copy unavailable on this browser — use "PDF Bill" to save & attach.',
+      !ok
+    );
+  }
+  const btn = typeof document !== 'undefined' ? document.getElementById('receipt-copy-img-btn') : null;
+  if (btn && ok) {
+    btn.textContent = 'Copied! Paste in WhatsApp';
+  }
+  return ok;
+}
+
 function shareReceiptAsPdf(saleId) {
   const sale = getMergedBills({ ignoreRecentReset: true }).find(s => s.id === saleId) ||
     state.sales.find(s => s.id === saleId);
@@ -879,46 +960,104 @@ function shareReceiptAsPdf(saleId) {
     : `https://api.whatsapp.com/send?text=${encodeURIComponent(summaryText)}`;
 
   const openCleanWhatsAppChat = () => {
-    const copiedImage = copyReceiptImageToClipboard(pdf.model);
-    if (typeof showToast === 'function') {
-      showToast(
-        copiedImage
-          ? `Bill image copied & ${pdf.model.shopName}'s WhatsApp opened — press Paste to attach!`
-          : `Opened ${pdf.model.shopName}'s WhatsApp chat! (Use "PDF Bill" if you want a PDF download.)`
-      );
-    }
     if (typeof window !== 'undefined' && typeof window.open === 'function') {
       window.open(waDirectUrl, '_blank');
     }
+    if (typeof viewReceipt === 'function' && typeof document !== 'undefined' && document.getElementById('modal-container')) {
+      viewReceipt(sale.id, { waSyncBanner: true, waDirectUrl });
+    }
+    if (typeof showToast === 'function') {
+      showToast(
+        `Opened ${pdf.model.shopName}'s WhatsApp chat — tap Copy Image or PDF Bill right on screen to attach the synced bill.`
+      );
+    }
   };
 
-  // Web Share Level 2 attaches the PDF File straight into WhatsApp with ZERO local file download
-  const canShareFiles = Boolean(
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function' &&
-    typeof File !== 'undefined' &&
-    (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [pdf.file] }))
-  );
-
-  if (canShareFiles) {
+  const tryShareImageFallback = () => {
+    if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File === 'undefined') {
+      openCleanWhatsAppChat();
+      return;
+    }
+    const pngInfo = createReceiptImageFile(sale);
+    if (!pngInfo) {
+      openCleanWhatsAppChat();
+      return;
+    }
+    const pngPayloadFull = { title: shareTitle, text: summaryText, files: [pngInfo.file] };
+    const pngPayloadFileOnly = { files: [pngInfo.file] };
+    const chosenPngPayload = canSharePayload(pngPayloadFull)
+      ? pngPayloadFull
+      : (canSharePayload(pngPayloadFileOnly) ? pngPayloadFileOnly : null);
+    if (!chosenPngPayload) {
+      openCleanWhatsAppChat();
+      return;
+    }
     try {
-      Promise.resolve(
-        navigator.share({
-          title: shareTitle,
-          text: summaryText,
-          files: [pdf.file]
-        })
-      ).catch(err => {
+      Promise.resolve(navigator.share(chosenPngPayload)).catch(err => {
         if (err && err.name === 'AbortError') return;
         openCleanWhatsAppChat();
       });
-      return pdf;
     } catch (_) {
-      // Fall through cleanly without downloading
+      openCleanWhatsAppChat();
+    }
+  };
+
+  // Web Share Level 2 attaches the PDF File straight into WhatsApp with ZERO local file download.
+  // Cascading fallbacks handle Android/WhatsApp quirks (text+PDF rejected -> files-only PDF -> Print PNG -> Synced Desktop WA panel).
+  const hasFileShareApi = Boolean(
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof File !== 'undefined'
+  );
+
+  if (hasFileShareApi) {
+    const pdfPayloadFull = { title: shareTitle, text: summaryText, files: [pdf.file] };
+    const pdfPayloadFileOnly = { files: [pdf.file] };
+    const canPdfFull = canSharePayload(pdfPayloadFull);
+    const canPdfFileOnly = canPdfFull || canSharePayload(pdfPayloadFileOnly);
+
+    if (canPdfFileOnly) {
+      const initialPayload = canPdfFull ? pdfPayloadFull : pdfPayloadFileOnly;
+      try {
+        Promise.resolve(navigator.share(initialPayload)).catch(err => {
+          if (err && err.name === 'AbortError') return;
+          if (canPdfFull && canSharePayload(pdfPayloadFileOnly)) {
+            Promise.resolve(navigator.share(pdfPayloadFileOnly)).catch(err2 => {
+              if (err2 && err2.name === 'AbortError') return;
+              tryShareImageFallback();
+            });
+            return;
+          }
+          tryShareImageFallback();
+        });
+        return pdf;
+      } catch (_) {
+        // Continue to image / clean chat fallback
+      }
+    }
+
+    // Device Share Sheet rejected application/pdf upfront -> try crisp Print Receipt PNG image directly into WhatsApp!
+    const pngInfo = createReceiptImageFile(sale);
+    if (pngInfo) {
+      const pngFull = { title: shareTitle, text: summaryText, files: [pngInfo.file] };
+      const pngOnly = { files: [pngInfo.file] };
+      const chosenPng = canSharePayload(pngFull) ? pngFull : (canSharePayload(pngOnly) ? pngOnly : null);
+      if (chosenPng) {
+        try {
+          Promise.resolve(navigator.share(chosenPng)).catch(err => {
+            if (err && err.name === 'AbortError') return;
+            openCleanWhatsAppChat();
+          });
+          return pdf;
+        } catch (_) {
+          // Fall through cleanly without downloading
+        }
+      }
     }
   }
 
-  // Fallback (Desktop / non-HTTPS LAN): NO automatic PDF download — copy print image to clipboard + open WhatsApp composer
+  // Fallback (Desktop Chrome / Edge / non-HTTPS LAN): NO unwanted auto-download of PDF —
+  // open WhatsApp composer + show synced Receipt Modal bar with 1-click Copy Bill Image & Download PDF!
   openCleanWhatsAppChat();
   return pdf;
 }
