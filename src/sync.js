@@ -329,6 +329,105 @@ async function syncDiffFallbackToSheet() {
   }
 }
 
+function applyRemoteDeltaToState(delta) {
+  if (!delta || typeof delta !== 'object') return;
+
+  const updatedProductsList = [];
+  if (delta.updatedProduct && typeof delta.updatedProduct === 'object') updatedProductsList.push(delta.updatedProduct);
+  if (Array.isArray(delta.updatedProducts)) updatedProductsList.push(...delta.updatedProducts);
+  updatedProductsList.forEach(rp => {
+    if (!rp || !rp.name) return;
+    const norm = normalizeProductName(rp.name);
+    const localProd = (state.products || []).find(p => normalizeProductName(p.name) === norm);
+    if (localProd) {
+      if (rp.rate !== undefined) localProd.rate = Number(rp.rate) || 0;
+      if (rp.stock !== undefined) localProd.stock = Math.max(0, Number(rp.stock) || 0);
+      if (rp.category) localProd.category = rp.category;
+    }
+  });
+
+  if (Array.isArray(delta.updatedDailyTaken) && delta.updatedDailyTaken.length > 0) {
+    delta.updatedDailyTaken.forEach(rd => {
+      if (!rd || !rd.productName) return;
+      const norm = normalizeProductName(rd.productName);
+      const localDt = (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === norm);
+      if (localDt) {
+        if (rd.rate !== undefined) localDt.rate = Number(rd.rate) || 0;
+        if (rd.taken !== undefined) localDt.taken = Number(rd.taken) || 0;
+        if (rd.sales !== undefined) localDt.sales = Number(rd.sales) || 0;
+        if (rd.return !== undefined) localDt.return = Number(rd.return) || 0;
+        if (rd.salesPrice !== undefined) localDt.salesPrice = Number(rd.salesPrice) || 0;
+      } else {
+        if (!Array.isArray(state.dailyTaken)) state.dailyTaken = [];
+        state.dailyTaken.push({ ...rd });
+      }
+    });
+  }
+
+  const updatedShopsList = [];
+  if (delta.updatedShop && typeof delta.updatedShop === 'object') updatedShopsList.push(delta.updatedShop);
+  if (Array.isArray(delta.updatedShops)) updatedShopsList.push(...delta.updatedShops);
+  updatedShopsList.forEach(rs => {
+    if (!rs) return;
+    const oldKey = normalizeShopKey(delta.oldShopKey || rs.oldShopKey);
+    const rsKey = normalizeShopKey(rs.shopKey || delta.newShopKey);
+    const match = (oldKey && (state.shops || []).find(s => normalizeShopKey(s.shopKey) === oldKey)) ||
+      resolveMatchingShop(rs.name, rs.area, rsKey, rs.landmark);
+    if (match) {
+      if (rs.name) match.name = rs.name;
+      if (rs.area) match.area = normalizeAreaName(rs.area);
+      if (rs.landmark !== undefined) match.landmark = rs.landmark;
+      if (rs.phone !== undefined) match.phone = rs.phone;
+      if (rsKey) match.shopKey = rsKey;
+      if (rs.previousBalance !== undefined) match.previousBalance = Number(rs.previousBalance) || 0;
+    }
+  });
+
+  if (delta.deletedSaleId) {
+    const delId = String(delta.deletedSaleId).trim();
+    if (Array.isArray(state.salesLog)) {
+      state.salesLog = state.salesLog.filter(r => !(r && String(r.id || '').trim() === delId));
+    }
+    if (Array.isArray(state.sales)) {
+      state.sales = state.sales.filter(s => !(s && String(s.id || '').trim() === delId));
+    }
+    if (Array.isArray(state.settings && state.settings.deletedBillIds)) {
+      state.settings.deletedBillIds = state.settings.deletedBillIds.filter(id => String(id) !== delId);
+    }
+  }
+
+  if (Array.isArray(delta.appendedSalesLog) && delta.appendedSalesLog.length > 0) {
+    const addedIds = new Set(delta.appendedSalesLog.map(r => r && String(r.id || '').trim()).filter(Boolean));
+    if (!Array.isArray(state.salesLog)) state.salesLog = [];
+    state.salesLog = [
+      ...state.salesLog.filter(r => !(r && addedIds.has(String(r.id || '').trim()))),
+      ...delta.appendedSalesLog
+    ];
+    if (Array.isArray(state.sales)) {
+      state.sales.forEach(s => {
+        if (s && s.id && addedIds.has(String(s.id).trim())) {
+          s._syncedToSheet = true;
+        }
+      });
+    }
+  }
+
+  if (delta.appendedPayment && delta.appendedPayment.id) {
+    const rp = delta.appendedPayment;
+    if (!Array.isArray(state.payments)) state.payments = [];
+    const matched = resolveMatchingShop(rp.shopName, '', rp.shopKey);
+    const idx = state.payments.findIndex(p => p && p.id === rp.id);
+    const normPay = {
+      ...rp,
+      shopId: matched ? matched.id : '',
+      area: matched ? matched.area : '',
+      _syncedToSheet: true
+    };
+    if (idx !== -1) state.payments[idx] = { ...state.payments[idx], ...normPay };
+    else state.payments.push(normPay);
+  }
+}
+
 function applyRemotePayloadToState(result) {
   if (!result || result.status !== 'success') return;
   syncServerClockFromResponse(result);
@@ -377,6 +476,10 @@ function applyRemotePayloadToState(result) {
     ) {
       state.settings.localRestoreAfterGlobalAt = null;
     }
+  }
+
+  if (result.delta && typeof result.delta === 'object') {
+    applyRemoteDeltaToState(result.delta);
   }
 
   if (hasPendingCatalogWrites()) return;
@@ -674,13 +777,24 @@ function flushSyncQueue(options = {}) {
               }
             }
             lastSuccessRes = res;
+            if (res && res.delta) {
+              applyRemoteDeltaToState(res.delta);
+            }
             if (typeof syncSharedSessionMetaFromResponse === 'function') {
               syncSharedSessionMetaFromResponse(res);
             }
             if (!res || (res.syncVersion === undefined && res.sessionSeq === undefined)) {
               lastFlushNeedsFullPull = true;
             }
-            if (!useSharedSession && entry.payload.action === 'RECORD_SALE' && (!res || !Array.isArray(res.dailyTaken))) {
+            const handledDailyTakenOnServer = Boolean(
+              res && (
+                Array.isArray(res.dailyTaken) ||
+                (res.delta && Array.isArray(res.delta.updatedDailyTaken)) ||
+                Number(res.version) >= 8 ||
+                res.duplicate
+              )
+            );
+            if (!useSharedSession && entry.payload.action === 'RECORD_SALE' && !handledDailyTakenOnServer) {
               lastFlushNeedsFullPull = true;
               try {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
@@ -781,6 +895,7 @@ function flushSyncQueue(options = {}) {
         updateSyncStatusBadge();
         const hasRemoteStateArrays = Boolean(
           lastSuccessRes && (
+            lastSuccessRes.delta ||
             lastSuccessRes.globalDashboardMeta ||
             Array.isArray(lastSuccessRes.products) ||
             Array.isArray(lastSuccessRes.shops) ||

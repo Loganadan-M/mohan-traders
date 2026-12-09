@@ -2425,6 +2425,75 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(dev2.isDashboardCleared(), false, 'RESTORE_DASHBOARD_ALL restores synced device cleanly');
   });
 
+  testSync('PERF-01', 'Code.gs Phase 1: write operations return compact deltas and avoid redundant full-sheet reads/flushes', () => {
+    let prodReadCount = 0;
+    let flushCount = 0;
+    const prodSh = createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '3ROSE', 100, 'Tea', 50]]);
+    const origProdDataRange = prodSh.getDataRange.bind(prodSh);
+    prodSh.getDataRange = () => {
+      prodReadCount++;
+      return origProdDataRange();
+    };
+    const dtSh = createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '3ROSE', 100, 10, 0, 10, 0], ['TOTAL', '', '', 10, 0, 10, 0]]);
+    const shopSh = createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'SIVA TEA', 'Samayapuram', '', 0, 'Temple', 'SIVA-TEA__SAMAYAPURAM__TEMPLE']]);
+    const logSh = createMockSheet('SALES LOG', [['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable']]);
+    const paySh = createMockSheet('PAYMENTS LOG', [['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']]);
+    const supSh = createMockSheet('SUPPLIERS', [['SL', 'SUPPLIER ID', 'NAME', 'CONTACT PERSON', 'PHONE', 'ADDRESS', 'PRODUCTS SUPPLIED']]);
+
+    const { ctx: gas } = makeGasContext({
+      'PRODUCT RATE': prodSh,
+      'DAILY TAKEN': dtSh,
+      'SHOPS': shopSh,
+      'SALES LOG': logSh,
+      'PAYMENTS LOG': paySh,
+      'SUPPLIERS': supSh
+    });
+    gas.SpreadsheetApp.flush = () => { flushCount++; };
+
+    const saleRes = callGasPost(gas, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-PERF-1',
+        shopName: 'SIVA TEA',
+        area: 'Samayapuram',
+        landmark: 'Temple',
+        shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE',
+        previousBalance: 0,
+        subtotal: 200,
+        totalAmount: 200,
+        amountPaid: 150,
+        remainingBalance: 50,
+        paymentMode: 'Cash',
+        items: [{ name: '3ROSE', qty: 2, rate: 100 }]
+      }
+    });
+    assert.strictEqual(saleRes.status, 'success');
+    assert.strictEqual(prodReadCount, 0, 'RECORD_SALE covered by DAILY TAKEN reads PRODUCT RATE 0 times');
+    assert.strictEqual(flushCount, 0, 'RECORD_SALE skips redundant SpreadsheetApp.flush()');
+    assert.strictEqual(saleRes.products, undefined, 'RECORD_SALE omits full products array');
+    assert.strictEqual(saleRes.shops, undefined, 'RECORD_SALE omits full shops array');
+    assert.strictEqual(saleRes.salesLog, undefined, 'RECORD_SALE omits full salesLog array');
+    assert.ok(saleRes.delta && saleRes.delta.updatedShop && saleRes.delta.updatedShop.previousBalance === 50, 'RECORD_SALE returns compact delta');
+    assert.strictEqual(saleRes.delta.updatedDailyTaken[0].sales, 2);
+
+    // Frontend applies delta response cleanly
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '3ROSE', rate: 100, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [],
+        salesLog: [],
+        payments: [],
+        settings: { googleSheetUrl: '' }
+      }
+    });
+    ctx.applyRemotePayloadToState(saleRes);
+    assert.strictEqual(ctx.__stateRef.shops[0].previousBalance, 50);
+    assert.strictEqual(ctx.__stateRef.dailyTaken[0].sales, 2);
+    assert.strictEqual(ctx.__stateRef.salesLog[0].id, 'BILL-PERF-1');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);
