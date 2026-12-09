@@ -2425,6 +2425,172 @@ async function testAsync(id, description, fn) {
     assert.strictEqual(dev2.isDashboardCleared(), false, 'RESTORE_DASHBOARD_ALL restores synced device cleanly');
   });
 
+  testSync('PERF-01', 'Code.gs Phase 1: write operations return compact deltas and avoid redundant full-sheet reads/flushes', () => {
+    let prodReadCount = 0;
+    let flushCount = 0;
+    const prodSh = createMockSheet('PRODUCT RATE', [['SL', 'BRAND', 'RATE', 'CATEGORY', 'WAREHOUSE STOCK'], [1, '3ROSE', 100, 'Tea', 50]]);
+    const origProdDataRange = prodSh.getDataRange.bind(prodSh);
+    prodSh.getDataRange = () => {
+      prodReadCount++;
+      return origProdDataRange();
+    };
+    const dtSh = createMockSheet('DAILY TAKEN', [['SL', 'BRAND', 'RATE', 'TAKEN', 'SALES', 'RETURN', 'SALES PRICE'], [1, '3ROSE', 100, 10, 0, 10, 0], ['TOTAL', '', '', 10, 0, 10, 0]]);
+    const shopSh = createMockSheet('SHOPS', [['SL', 'NAME', 'AREA', 'PHONE', 'PREVIOUS BALANCE', 'LANDMARK', 'SHOP ID'], [1, 'SIVA TEA', 'Samayapuram', '', 0, 'Temple', 'SIVA-TEA__SAMAYAPURAM__TEMPLE']]);
+    const logSh = createMockSheet('SALES LOG', [['Date', 'ID', 'Shop', 'Area', 'Product Name', 'Quantity Purchased', 'Remaining in Stock', 'Total', 'Amount Paid', 'Balance', 'Cash Type', 'Shop ID', 'Net Payable']]);
+    const paySh = createMockSheet('PAYMENTS LOG', [['Date', 'Payment ID', 'Shop Name', 'Amount Paid', 'Notes', 'Mode', 'Shop ID']]);
+    const supSh = createMockSheet('SUPPLIERS', [['SL', 'SUPPLIER ID', 'NAME', 'CONTACT PERSON', 'PHONE', 'ADDRESS', 'PRODUCTS SUPPLIED']]);
+
+    const { ctx: gas } = makeGasContext({
+      'PRODUCT RATE': prodSh,
+      'DAILY TAKEN': dtSh,
+      'SHOPS': shopSh,
+      'SALES LOG': logSh,
+      'PAYMENTS LOG': paySh,
+      'SUPPLIERS': supSh
+    });
+    gas.SpreadsheetApp.flush = () => { flushCount++; };
+
+    const saleRes = callGasPost(gas, {
+      action: 'RECORD_SALE',
+      sale: {
+        id: 'BILL-PERF-1',
+        shopName: 'SIVA TEA',
+        area: 'Samayapuram',
+        landmark: 'Temple',
+        shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE',
+        previousBalance: 0,
+        subtotal: 200,
+        totalAmount: 200,
+        amountPaid: 150,
+        remainingBalance: 50,
+        paymentMode: 'Cash',
+        items: [{ name: '3ROSE', qty: 2, rate: 100 }]
+      }
+    });
+    assert.strictEqual(saleRes.status, 'success');
+    assert.strictEqual(prodReadCount, 0, 'RECORD_SALE covered by DAILY TAKEN reads PRODUCT RATE 0 times');
+    assert.strictEqual(flushCount, 0, 'RECORD_SALE skips redundant SpreadsheetApp.flush()');
+    assert.strictEqual(saleRes.products, undefined, 'RECORD_SALE omits full products array');
+    assert.strictEqual(saleRes.shops, undefined, 'RECORD_SALE omits full shops array');
+    assert.strictEqual(saleRes.salesLog, undefined, 'RECORD_SALE omits full salesLog array');
+    assert.ok(saleRes.delta && saleRes.delta.updatedShop && saleRes.delta.updatedShop.previousBalance === 50, 'RECORD_SALE returns compact delta');
+    assert.strictEqual(saleRes.delta.updatedDailyTaken[0].sales, 2);
+
+    // Frontend applies delta response cleanly
+    const ctx = makeAppContext({
+      initialStorage: {
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE' }],
+        products: [{ id: 'PRD-1', slNo: 1, name: '3ROSE', rate: 100, category: 'Tea', stock: 50 }],
+        dailyTaken: [{ productName: '3ROSE', rate: 100, taken: 10, sales: 0, return: 10, salesPrice: 0 }],
+        sales: [],
+        salesLog: [],
+        payments: [],
+        settings: { googleSheetUrl: '' }
+      }
+    });
+    ctx.applyRemotePayloadToState(saleRes);
+    assert.strictEqual(ctx.__stateRef.shops[0].previousBalance, 50);
+    assert.strictEqual(ctx.__stateRef.dailyTaken[0].sales, 2);
+    assert.strictEqual(ctx.__stateRef.salesLog[0].id, 'BILL-PERF-1');
+  });
+
+  testSync('PERF-02', 'Phase 2: inline SVG icons replace Lucide CDN & partial DOM updaters avoid full rebuilds', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const ROOT = path.resolve(__dirname, '..');
+    const frontendPaths = ['index.html', 'app.js', ...fs.readdirSync(path.join(ROOT, 'src')).map(f => path.join('src', f))];
+    for (const rel of frontendPaths) {
+      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      assert.ok(!src.includes('unpkg.com/lucide'), `${rel} must not load external Lucide CDN`);
+      assert.ok(!src.includes('data-lucide='), `${rel} must not contain runtime data-lucide tags`);
+      assert.ok(!src.includes('lucide.createIcons'), `${rel} must not invoke runtime lucide.createIcons scans`);
+    }
+
+    const ctx = makeAppContext();
+    const views = [
+      ctx.renderOverviewView(),
+      ctx.renderDailyGoodsView(),
+      ctx.renderPOSView(),
+      ctx.renderSalesLogView(),
+      ctx.renderProductsView(),
+      ctx.renderShopsView(),
+      ctx.renderSuppliersView(),
+      ctx.renderSettingsView()
+    ];
+    for (const html of views) {
+      assert.ok(html.includes('<svg'), 'Rendered view includes inline SVG icons');
+      assert.ok(!html.includes('data-lucide'), 'Rendered view has zero data-lucide nodes');
+    }
+    assert.ok(views[0].includes('id="home-bills-section"'), 'Overview wraps bills panel for partial DOM swaps');
+    assert.ok(views[2].includes('id="pos-shop-info-container"'), 'POS wraps shop info card for partial DOM swaps');
+    assert.ok(views[5].includes('id="shops-summary-strip"'), 'Shops view wraps summary strip for partial DOM swaps');
+    assert.ok(views[1].includes('id="daily-wh-tbody"'), 'Daily Goods wraps warehouse tbody for category partial swaps');
+  });
+
+  await testAsync('PERF-03', 'Phase 3: Vite/Tailwind static build config, GitHub Pages deploy workflow & warm localStorage GET_IF_CHANGED boot', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const ROOT = path.resolve(__dirname, '..');
+
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    assert.ok(!indexHtml.includes('cdn.tailwindcss.com'), 'index.html must not load Tailwind Play CDN');
+    assert.ok(indexHtml.includes('tailwind.min.css'), 'index.html links prebuilt minified Tailwind stylesheet');
+    assert.ok(fs.existsSync(path.join(ROOT, 'tailwind.min.css')), 'Prebuilt tailwind.min.css exists');
+
+    const viteCfg = fs.readFileSync(path.join(ROOT, 'vite.config.js'), 'utf8');
+    assert.ok(viteCfg.includes("'/mohan-traders/'"), 'vite.config.js sets base to /mohan-traders/');
+
+    const deployYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'deploy.yml'), 'utf8');
+    assert.ok(deployYml.includes('npm ci && npm run build'), 'deploy.yml builds with npm ci && npm run build');
+    assert.ok(deployYml.includes("path: 'dist'"), 'deploy.yml deploys dist/ to GitHub Pages');
+
+    const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
+    assert.ok(/node_modules/m.test(gitignore) && /dist/m.test(gitignore), '.gitignore ignores node_modules and dist');
+
+    // Warm-cache startup renders immediately and fires background GET_IF_CHANGED instead of GET_ALL&force=1
+    const fetchedUrls = [];
+    const warmCtx = makeAppContext({
+      initialStorage: {
+        products: [{ id: 'PRD-1', slNo: 1, name: '3ROSE', rate: 100, category: 'Tea', stock: 50 }],
+        shops: [{ id: 'SHP-1', slNo: 1, name: 'SIVA TEA', area: 'Samayapuram', landmark: 'Temple', previousBalance: 0, shopKey: 'SIVA-TEA__SAMAYAPURAM__TEMPLE' }],
+        dailyTaken: [{ productName: '3ROSE', rate: 100, taken: 5, sales: 0, return: 5, salesPrice: 0 }],
+        sales: [],
+        salesLog: [],
+        payments: [],
+        settings: {
+          googleSheetUrl: 'https://mock.gas/exec',
+          sheetSyncVersion: '99',
+          lastSync: '2026-12-09T05:00:00.000Z'
+        }
+      },
+      fetchImpl: async (url) => {
+        fetchedUrls.push(String(url));
+        return {
+          json: async () => ({ status: 'success', changed: false, syncVersion: '99', serverTime: '2026-12-09T06:00:00.000Z' })
+        };
+      }
+    });
+    const scheduled = [];
+    warmCtx.setTimeout = (fn, ms) => {
+      if (ms === 0) scheduled.push(fn);
+      return scheduled.length + 1;
+    };
+    warmCtx.initApp();
+    const immediateHtml = warmCtx.document.getElementById('main-content').innerHTML;
+    assert.ok(immediateHtml.includes("Today's Sales") && immediateHtml.includes('New Delivery Bill'), 'Warm cache renders UI synchronously before network returns');
+    assert.ok(!immediateHtml.includes('Wholesale Route Operations') && !immediateHtml.includes('Mohana Traders Dashboard'), 'Dark-blue hero banner wording removed from Dashboard');
+    assert.ok(!immediateHtml.includes('openClearDashboardDialog'), 'Standalone Clear Dashboard button removed from Daily Bills header');
+    assert.ok(immediateHtml.indexOf('id="dashboard-kpi-grid"') < immediateHtml.indexOf('id="dashboard-quick-actions"'), 'KPI summary cards appear above Quick Action buttons');
+    assert.strictEqual(fetchedUrls.length, 0, 'Network calls deferred off initial paint frame');
+    assert.strictEqual(scheduled.length, 1, 'Background refresh scheduled after initial render');
+
+    scheduled[0]();
+    await drainMicrotasks(warmCtx);
+    assert.ok(fetchedUrls.some(u => u.includes('action=GET_IF_CHANGED&since=99')), 'Warm cache startup refreshes via GET_IF_CHANGED');
+    assert.ok(!fetchedUrls.some(u => u.includes('action=GET_ALL')), 'Warm cache startup skips redundant GET_ALL dump');
+    assert.ok(!fetchedUrls.some(u => u.includes('action=PING')), 'Warm cache startup skips redundant PING call');
+  });
+
   console.log(`\nSummary: ${passedCount} passed, ${failures.length} failed.`);
   if (failures.length > 0) {
     process.exit(1);

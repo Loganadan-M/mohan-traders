@@ -1092,7 +1092,8 @@ function extractCardVal(text, label) {
     });
     passLog('E2E-25', 'Sales Log renders latest purchase on top with IST (+05:30) formatting in Chromium');
 
-    // E2E-26: Clear Dashboard (separate storage), Preserve Sales Log, Restore Dashboard & Action Delete Bill
+    // E2E-26: Verify cleaned Dashboard/Header/Footer across 1024px Desktop & 360px Mobile + Clear/Restore/Delete
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
     await cdp.eval(`(() => {
       switchTab('overview');
     })()`);
@@ -1103,16 +1104,78 @@ function extractCardVal(text, label) {
     }))()`);
     assert.ok(beforeClearOverview.logCount >= 1, 'Sales Log has existing rows before Dashboard clear');
 
-    // Open Clear Dashboard dialog -> verify Current User & All Users options -> test Current User clear first
-    await cdp.eval(`document.querySelector('button[onclick="openClearDashboardDialog()"]').click()`);
+    // Verify desktop 1024px header (no wrapping/clipping), KPI-above-actions, footer & zero Clear Dashboard button
+    const dashLayout = await cdp.eval(`(() => {
+      const text = document.getElementById('main-content').innerText || '';
+      const kpi = document.getElementById('dashboard-kpi-grid');
+      const qa = document.getElementById('dashboard-quick-actions');
+      const kpiRect = kpi ? kpi.getBoundingClientRect() : null;
+      const qaRect = qa ? qa.getBoundingClientRect() : null;
+      const header = document.querySelector('header');
+      const footer = document.querySelector('footer');
+      const hRect = header ? header.getBoundingClientRect() : null;
+      const headerNavWrapped = Array.from(document.querySelectorAll('[data-nav-tab]')).some(btn => {
+        const r = btn.getBoundingClientRect();
+        return r.height > 48 || (hRect && r.bottom > hRect.bottom + 1);
+      });
+      const brandSub = document.querySelector('header p');
+      const brandSubClipped = Boolean(brandSub && hRect && brandSub.getBoundingClientRect().bottom > hRect.bottom + 1);
+      const syncPill = document.getElementById('live-sync-pill');
+      const syncPillClipped = Boolean(syncPill && hRect && syncPill.getBoundingClientRect().bottom > hRect.bottom + 1);
+      return {
+        hasHeroHeading: text.includes('Mohana Traders Dashboard') || text.includes('Wholesale Route Operations'),
+        hasClearBtn: Boolean(document.querySelector('button[onclick="openClearDashboardDialog()"]')),
+        hasFreshBtn: Boolean(document.querySelector('button[onclick="openFreshListDialog()"]')),
+        kpiAboveActions: Boolean(kpiRect && qaRect && kpiRect.bottom <= qaRect.top + 2),
+        headerNavWrapped,
+        brandSubClipped,
+        syncPillClipped,
+        hasDesktopFooter: Boolean(footer && footer.offsetParent !== null && (footer.innerText || '').includes('Tollgate')),
+        docOverflowDesktop: document.documentElement.scrollWidth <= window.innerWidth + 1
+      };
+    })()`);
+    assert.strictEqual(dashLayout.hasHeroHeading, false, 'Top dark-blue hero banner removed cleanly');
+    assert.strictEqual(dashLayout.hasClearBtn, false, 'Standalone red Clear Dashboard button removed cleanly');
+    assert.strictEqual(dashLayout.hasFreshBtn, true, 'Make Fresh List button preserved in Daily Bills header');
+    assert.strictEqual(dashLayout.kpiAboveActions, true, 'KPI summary cards appear cleanly above quick-action buttons');
+    assert.strictEqual(dashLayout.headerNavWrapped, false, 'Desktop navigation tabs fit cleanly inside header without 2-line wrapping or clipping');
+    assert.strictEqual(dashLayout.brandSubClipped, false, 'Header route subtitle stays inside header bounds without bleeding below');
+    assert.strictEqual(dashLayout.syncPillClipped, false, 'Sync status pill stays neatly inside header bounds');
+    assert.strictEqual(dashLayout.hasDesktopFooter, true, 'Desktop footer displays route details cleanly at page bottom');
+    assert.strictEqual(dashLayout.docOverflowDesktop, true, 'Zero horizontal overflow on 1024px desktop');
+
+    // Also verify 360px mobile header, 2x2 quick-actions grid & bottom nav clearance
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await new Promise(r => setTimeout(r, 80));
+    const mobDashCheck = await cdp.eval(`(() => {
+      const hRect = document.querySelector('header').getBoundingClientRect();
+      const brand = document.querySelector('header span');
+      const bNav = document.querySelector('.mobile-bottom-nav');
+      const qaBtns = Array.from(document.querySelectorAll('#dashboard-quick-actions button'));
+      const distinctTops = new Set(qaBtns.map(b => Math.round(b.getBoundingClientRect().top / 10)));
+      return {
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        headerClean: hRect.height <= 76 && (!brand || brand.getBoundingClientRect().bottom <= hRect.bottom + 1),
+        bottomNavVisible: Boolean(bNav && getComputedStyle(bNav).display !== 'none' && bNav.getBoundingClientRect().height >= 44),
+        qaIsTwoRows: distinctTops.size === 2
+      };
+    })()`);
+    assert.strictEqual(mobDashCheck.overflow, false, '360px mobile Dashboard has zero horizontal overflow');
+    assert.strictEqual(mobDashCheck.headerClean, true, '360px mobile header stays compact without spilling below border');
+    assert.strictEqual(mobDashCheck.bottomNavVisible, true, 'Mobile bottom nav bar visible at 360px');
+    assert.strictEqual(mobDashCheck.qaIsTwoRows, true, 'Quick action buttons wrap cleanly into a 2x2 grid on 360px mobile');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // Open Make Fresh List dialog -> verify Current User & All Users options -> test Current User clear first
+    await cdp.eval(`document.querySelector('button[onclick="openFreshListDialog()"]').click()`);
     const clearModalInfo = await cdp.eval(`(() => ({
-      title: document.getElementById('clear-dash-title') ? document.getElementById('clear-dash-title').innerText.trim() : '',
-      hasLocal: Boolean(document.querySelector('button[onclick="confirmClearDashboardView(\\'local\\')"]')),
-      hasAll: Boolean(document.querySelector('button[onclick="confirmClearDashboardView(\\'all\\')"]'))
+      title: document.getElementById('fresh-dialog-title') ? document.getElementById('fresh-dialog-title').innerText.trim() : '',
+      hasLocal: Boolean(document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'local\\')"]')),
+      hasAll: Boolean(document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'all\\')"]'))
     }))()`);
-    assert.strictEqual(clearModalInfo.title, 'Clear Dashboard View', 'Clear Dashboard button opens scope selection dialog');
+    assert.strictEqual(clearModalInfo.title, 'Start a Fresh Bills List', 'Make Fresh List button opens fresh/clear options dialog');
     assert.ok(clearModalInfo.hasLocal && clearModalInfo.hasAll, 'Dialog offers both Current User and All Users options');
-    await cdp.eval(`document.querySelector('button[onclick="confirmClearDashboardView(\\'local\\')"]').click()`);
+    await cdp.eval(`document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'local\\')"]').click()`);
     const clearedCheck = await cdp.eval(`(() => ({
       dashBanner: Boolean(document.getElementById('dashboard-cleared-banner')),
       dashMeta: JSON.parse(localStorage.getItem('mohan_traders_dashboard_meta_v1') || '{}'),
@@ -1166,9 +1229,9 @@ function extractCardVal(text, label) {
     const afterRestoreBanner = await cdp.eval(`Boolean(document.getElementById('dashboard-cleared-banner'))`);
     assert.strictEqual(afterRestoreBanner, false, 'Restore Dashboard removes cleared banner and restores view');
 
-    // Now test Clear for All Users -> syncs CLEAR_DASHBOARD_ALL -> Restore for All Users
-    await cdp.eval(`document.querySelector('button[onclick="openClearDashboardDialog()"]').click()`);
-    await cdp.eval(`document.querySelector('button[onclick="confirmClearDashboardView(\\'all\\')"]').click()`);
+    // Now test Clear for All Users via Make Fresh List -> syncs CLEAR_DASHBOARD_ALL -> Restore for All Users
+    await cdp.eval(`document.querySelector('button[onclick="openFreshListDialog()"]').click()`);
+    await cdp.eval(`document.querySelector('#fresh-list-dialog button[onclick="confirmClearDashboardView(\\'all\\')"]').click()`);
     await waitOnline();
     const allClearedBannerText = await cdp.eval(`document.getElementById('dashboard-cleared-banner') ? document.getElementById('dashboard-cleared-banner').innerText : ''`);
     assert.ok(allClearedBannerText.includes('Dashboard Cleared for All Users'), 'All Users banner displayed cleanly');
@@ -1182,6 +1245,283 @@ function extractCardVal(text, label) {
     await waitOnline();
     assert.strictEqual(await cdp.eval(`Boolean(document.getElementById('dashboard-cleared-banner'))`), false, 'Restore for All Users clears banner cleanly');
     passLog('E2E-26', 'Dashboard Clear/Restore (Current User & All Users) & Action Trash Delete verified end-to-end in Chromium');
+
+    // E2E-27: Verify Vite + Tailwind production bundle (dist/ served at /mohan-traders/) & warm-cache GET_IF_CHANGED startup
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const distDir = path.join(ROOT, 'dist');
+    if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      require('child_process').execSync('npm run build', { cwd: ROOT, stdio: 'pipe' });
+    }
+    const distHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+    assert.ok(!distHtml.includes('cdn.tailwindcss.com'), 'Production dist/index.html excludes Tailwind CDN');
+    assert.ok(!distHtml.includes('unpkg.com/lucide'), 'Production dist/index.html excludes Lucide CDN');
+    assert.ok(!distHtml.includes('src="src/core.js"'), 'Production dist/index.html excludes unbundled source scripts');
+    assert.strictEqual((distHtml.match(/<script\b/gi) || []).length, 1, 'Production dist/index.html loads single bundled JS file');
+    assert.ok(/\/mohan-traders\/assets\/app-[a-f0-9]+\.js/.test(distHtml), 'Production bundle path uses /mohan-traders/ base');
+
+    const distGetActions = [];
+    const distServer = require('node:http').createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/mock-gas') {
+        if (req.method === 'GET') {
+          const params = Object.fromEntries(u.searchParams.entries());
+          distGetActions.push(params.action || '');
+          const out = gasCtx.doGet({ parameter: params });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(out._str);
+          return;
+        }
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+          const out = gasCtx.doPost({ postData: { contents: body } });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(out._str);
+        });
+        return;
+      }
+      let subPath = u.pathname === '/mohan-traders' || u.pathname === '/mohan-traders/'
+        ? 'index.html'
+        : u.pathname.replace(/^\/mohan-traders\//, '').replace(/^\//, '');
+      const full = path.resolve(distDir, decodeURIComponent(subPath));
+      if (!full.startsWith(path.resolve(distDir)) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(full);
+      const ct = ext === '.html' ? 'text/html; charset=utf-8'
+        : ext === '.js' ? 'application/javascript; charset=utf-8'
+        : ext === '.css' ? 'text/css; charset=utf-8'
+        : ext === '.svg' ? 'image/svg+xml'
+        : 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': ct });
+      fs.createReadStream(full).pipe(res);
+    });
+    await new Promise(resolve => distServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const distPort = distServer.address().port;
+      const distBase = `http://127.0.0.1:${distPort}`;
+      const distGasUrl = `${distBase}/mock-gas`;
+      await cdp.send('Page.navigate', { url: `${distBase}/mohan-traders/index.html` });
+      await waitStateReady();
+      await waitOnline();
+      await cdp.eval(`state.settings.googleSheetUrl = ${JSON.stringify(distGasUrl)}; saveToStorage();`);
+      await cdp.eval(`autoSyncFromSheet(true, { forceFresh: true })`);
+      await waitOnline();
+      await cdp.eval(`saveToStorage()`);
+      distGetActions.length = 0;
+
+      await cdp.send('Page.reload', { ignoreCache: true });
+      await waitStateReady();
+      assert.ok(await cdp.eval(`Boolean(document.getElementById('dashboard-kpi-grid') && document.getElementById('dashboard-quick-actions'))`), 'Warm production cache renders immediately');
+      for (let i = 0; i < 60 && distGetActions.length === 0; i++) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      await waitOnline();
+
+      assert.ok(distGetActions.includes('GET_IF_CHANGED'), `Production warm reload fetches lightweight GET_IF_CHANGED (got ${JSON.stringify(distGetActions)})`);
+      assert.strictEqual(distGetActions.includes('GET_ALL'), false, 'Production warm reload skips heavy GET_ALL dump');
+      assert.strictEqual(distGetActions.includes('PING'), false, 'Production warm reload skips duplicate PING');
+      assert.strictEqual(await cdp.eval(`getComputedStyle(document.body).display`), 'flex', 'Minified CSS bundle styles apply on dist build');
+      await cdp.eval(`switchTab('pos')`);
+      assert.ok(await cdp.eval(`document.getElementById('main-content').innerText.includes('Select Customer / Shop')`), 'Bundled interactive navigation works');
+      await cdp.eval(`switchTab('overview')`);
+      passLog('E2E-27', 'Production Vite+Tailwind dist bundle & warm-cache GET_IF_CHANGED boot verified in Chromium');
+    } finally {
+      distServer.close();
+    }
+
+    // E2E-28: Multi-breakpoint responsive layout audit across Mobile (360x800), Tablet (768x1024), and Desktop (1440x900)
+    await cdp.send('Page.navigate', { url: `${baseUrl}/index.html` });
+    await waitStateReady();
+    await waitOnline();
+
+    const responsiveViewports = [
+      { name: 'Mobile-360', width: 360, height: 800, dpr: 2, mobile: true },
+      { name: 'Tablet-768', width: 768, height: 1024, dpr: 1, mobile: false },
+      { name: 'Desktop-1440', width: 1440, height: 900, dpr: 1, mobile: false }
+    ];
+    const allTabs = ['overview', 'daily-load', 'pos', 'sales-log', 'products', 'shops', 'suppliers', 'settings'];
+
+    for (const vp of responsiveViewports) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: vp.dpr,
+        mobile: vp.mobile
+      });
+      await new Promise(r => setTimeout(r, 80));
+
+      for (const tabId of allTabs) {
+        await cdp.eval(`switchTab(${JSON.stringify(tabId)})`);
+        await new Promise(r => setTimeout(r, 40));
+
+        const tabCheck = await cdp.eval(`(() => {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const docW = document.documentElement.clientWidth;
+          const scrollW = document.documentElement.scrollWidth;
+          const issues = [];
+
+          if (scrollW > docW + 1) {
+            issues.push('page-overflow:' + scrollW + '>' + docW);
+          }
+
+          const header = document.querySelector('header');
+          if (header) {
+            const hr = header.getBoundingClientRect();
+            if (hr.right > vw + 1) issues.push('header-right:' + Math.round(hr.right));
+            const headerBtns = Array.from(header.querySelectorAll('a, button')).filter(el => {
+              const s = getComputedStyle(el);
+              if (s.display === 'none' || s.visibility === 'hidden') return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && !el.closest('nav');
+            });
+            for (let i = 0; i < headerBtns.length; i++) {
+              const a = headerBtns[i].getBoundingClientRect();
+              if (a.right > vw + 1 || a.left < -1) issues.push('header-btn-bounds:' + Math.round(a.left) + '..' + Math.round(a.right));
+              for (let j = i + 1; j < headerBtns.length; j++) {
+                const b = headerBtns[j].getBoundingClientRect();
+                const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 2;
+                if (overlap) issues.push('header-btn-overlap');
+              }
+            }
+          }
+
+          const mobileNav = document.querySelector('.mobile-bottom-nav');
+          if (mobileNav && getComputedStyle(mobileNav).display !== 'none') {
+            const mr = mobileNav.getBoundingClientRect();
+            if (mr.bottom > vh + 1 || mr.right > vw + 1) issues.push('mobile-nav-bounds');
+          }
+
+          // Check mobile auto-zoom protection on visible inputs
+          if (vw < 640) {
+            const inputs = Array.from(document.querySelectorAll('main input:not([type="checkbox"]):not([type="radio"]), main select, main textarea')).filter(el => {
+              const s = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            });
+            for (const inp of inputs) {
+              const fs = parseFloat(getComputedStyle(inp).fontSize);
+              if (fs < 15.9) issues.push('small-input-font:' + inp.id + '=' + fs);
+            }
+          }
+
+          return { docW, scrollW, issues };
+        })()`);
+        assert.deepStrictEqual(
+          tabCheck.issues,
+          [],
+          `${vp.name} (${vp.width}x${vp.height}) tab "${tabId}" layout issues: ${JSON.stringify(tabCheck)}`
+        );
+      }
+
+      // Dashboard-specific layout checks (KPI grid columns, Quick Actions tap height/overlap, tables inside scroll wrappers)
+      await cdp.eval(`switchTab('overview')`);
+      await new Promise(r => setTimeout(r, 40));
+      const dashCheck = await cdp.eval(`(() => {
+        const vw = window.innerWidth;
+        const issues = [];
+        const kpis = Array.from(document.querySelectorAll('#dashboard-kpi-grid > div'));
+        if (kpis.length !== 4) issues.push('kpi-count:' + kpis.length);
+        const kpiRects = kpis.map(k => k.getBoundingClientRect());
+        kpiRects.forEach((r, idx) => {
+          if (r.right > vw + 1 || r.left < -1) issues.push('kpi-bounds:' + idx);
+        });
+        for (let i = 0; i < kpiRects.length; i++) {
+          for (let j = i + 1; j < kpiRects.length; j++) {
+            const a = kpiRects[i], b = kpiRects[j];
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 2) {
+              issues.push('kpi-overlap:' + i + '-' + j);
+            }
+          }
+        }
+        if (vw === 360 || vw === 768) {
+          if (Math.abs(kpiRects[0].top - kpiRects[1].top) > 6) issues.push('kpi-not-2col-row1');
+          if (kpiRects[2].top <= kpiRects[0].bottom - 4) issues.push('kpi-row2-overlap');
+        } else if (vw === 1440) {
+          if (Math.abs(kpiRects[0].top - kpiRects[3].top) > 6) issues.push('kpi-not-4col-desktop');
+        }
+
+        const qas = Array.from(document.querySelectorAll('#dashboard-quick-actions > button'));
+        if (qas.length !== 4) issues.push('qa-count:' + qas.length);
+        const qaRects = qas.map(b => b.getBoundingClientRect());
+        qaRects.forEach((r, idx) => {
+          if (r.height < 43.5) issues.push('qa-tap-height:' + idx + '=' + r.height);
+          if (r.right > vw + 1 || r.left < -1) issues.push('qa-bounds:' + idx);
+        });
+        for (let i = 0; i < qaRects.length; i++) {
+          for (let j = i + 1; j < qaRects.length; j++) {
+            const a = qaRects[i], b = qaRects[j];
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 2) {
+              issues.push('qa-overlap:' + i + '-' + j);
+            }
+          }
+        }
+        return issues;
+      })()`);
+      assert.deepStrictEqual(dashCheck, [], `${vp.name} dashboard grid/action issues: ${JSON.stringify(dashCheck)}`);
+
+      // Modal responsiveness checks: Add Shop, Add Product, Edit Price, Receipt modal
+      const modalChecks = await cdp.eval(`(async () => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const results = [];
+
+        function checkCurrentModal(label) {
+          const dialog = document.querySelector('#modal-container [role="dialog"] > div');
+          if (!dialog) return [label + ':missing'];
+          const dr = dialog.getBoundingClientRect();
+          const errs = [];
+          if (dr.width > vw + 1 || dr.left < -1 || dr.right > vw + 1) errs.push(label + ':width:' + Math.round(dr.width) + '/' + vw);
+          if (dr.height > vh * 0.92 + 2 || dr.bottom > vh + 1) errs.push(label + ':height:' + Math.round(dr.height) + '/' + vh);
+          const submitBtn = dialog.querySelector('button[type="submit"], button');
+          if (submitBtn) {
+            const sr = submitBtn.getBoundingClientRect();
+            if (sr.bottom > vh + 1) errs.push(label + ':btn-offscreen');
+          }
+          if (vw < 640) {
+            const inputs = Array.from(dialog.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]), select, textarea'));
+            for (const inp of inputs) {
+              const fs = parseFloat(getComputedStyle(inp).fontSize);
+              if (fs < 15.9) errs.push(label + ':small-input:' + inp.id + '=' + fs);
+            }
+          }
+          return errs;
+        }
+
+        openAddShopModal();
+        results.push(...checkCurrentModal('add-shop'));
+        closeModal();
+
+        openAddProductModal();
+        results.push(...checkCurrentModal('add-product'));
+        closeModal();
+
+        if (state.products && state.products[0]) {
+          openEditPriceModal(state.products[0].id);
+          results.push(...checkCurrentModal('edit-price'));
+          closeModal();
+        }
+
+        const anySale = (getMergedBills() || [])[0] || (state.sales || [])[0];
+        if (anySale) {
+          viewReceipt(anySale.id);
+          results.push(...checkCurrentModal('receipt'));
+          closeModal();
+        }
+        return results;
+      })()`);
+      assert.deepStrictEqual(modalChecks, [], `${vp.name} modal layout issues: ${JSON.stringify(modalChecks)}`);
+    }
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    passLog('E2E-28', 'Responsive layout verified across 360x800 mobile, 768x1024 tablet & 1440x900 desktop');
 
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 

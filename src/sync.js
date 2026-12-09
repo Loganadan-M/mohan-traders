@@ -329,6 +329,105 @@ async function syncDiffFallbackToSheet() {
   }
 }
 
+function applyRemoteDeltaToState(delta) {
+  if (!delta || typeof delta !== 'object') return;
+
+  const updatedProductsList = [];
+  if (delta.updatedProduct && typeof delta.updatedProduct === 'object') updatedProductsList.push(delta.updatedProduct);
+  if (Array.isArray(delta.updatedProducts)) updatedProductsList.push(...delta.updatedProducts);
+  updatedProductsList.forEach(rp => {
+    if (!rp || !rp.name) return;
+    const norm = normalizeProductName(rp.name);
+    const localProd = (state.products || []).find(p => normalizeProductName(p.name) === norm);
+    if (localProd) {
+      if (rp.rate !== undefined) localProd.rate = Number(rp.rate) || 0;
+      if (rp.stock !== undefined) localProd.stock = Math.max(0, Number(rp.stock) || 0);
+      if (rp.category) localProd.category = rp.category;
+    }
+  });
+
+  if (Array.isArray(delta.updatedDailyTaken) && delta.updatedDailyTaken.length > 0) {
+    delta.updatedDailyTaken.forEach(rd => {
+      if (!rd || !rd.productName) return;
+      const norm = normalizeProductName(rd.productName);
+      const localDt = (state.dailyTaken || []).find(d => normalizeProductName(d.productName) === norm);
+      if (localDt) {
+        if (rd.rate !== undefined) localDt.rate = Number(rd.rate) || 0;
+        if (rd.taken !== undefined) localDt.taken = Number(rd.taken) || 0;
+        if (rd.sales !== undefined) localDt.sales = Number(rd.sales) || 0;
+        if (rd.return !== undefined) localDt.return = Number(rd.return) || 0;
+        if (rd.salesPrice !== undefined) localDt.salesPrice = Number(rd.salesPrice) || 0;
+      } else {
+        if (!Array.isArray(state.dailyTaken)) state.dailyTaken = [];
+        state.dailyTaken.push({ ...rd });
+      }
+    });
+  }
+
+  const updatedShopsList = [];
+  if (delta.updatedShop && typeof delta.updatedShop === 'object') updatedShopsList.push(delta.updatedShop);
+  if (Array.isArray(delta.updatedShops)) updatedShopsList.push(...delta.updatedShops);
+  updatedShopsList.forEach(rs => {
+    if (!rs) return;
+    const oldKey = normalizeShopKey(delta.oldShopKey || rs.oldShopKey);
+    const rsKey = normalizeShopKey(rs.shopKey || delta.newShopKey);
+    const match = (oldKey && (state.shops || []).find(s => normalizeShopKey(s.shopKey) === oldKey)) ||
+      resolveMatchingShop(rs.name, rs.area, rsKey, rs.landmark);
+    if (match) {
+      if (rs.name) match.name = rs.name;
+      if (rs.area) match.area = normalizeAreaName(rs.area);
+      if (rs.landmark !== undefined) match.landmark = rs.landmark;
+      if (rs.phone !== undefined) match.phone = rs.phone;
+      if (rsKey) match.shopKey = rsKey;
+      if (rs.previousBalance !== undefined) match.previousBalance = Number(rs.previousBalance) || 0;
+    }
+  });
+
+  if (delta.deletedSaleId) {
+    const delId = String(delta.deletedSaleId).trim();
+    if (Array.isArray(state.salesLog)) {
+      state.salesLog = state.salesLog.filter(r => !(r && String(r.id || '').trim() === delId));
+    }
+    if (Array.isArray(state.sales)) {
+      state.sales = state.sales.filter(s => !(s && String(s.id || '').trim() === delId));
+    }
+    if (Array.isArray(state.settings && state.settings.deletedBillIds)) {
+      state.settings.deletedBillIds = state.settings.deletedBillIds.filter(id => String(id) !== delId);
+    }
+  }
+
+  if (Array.isArray(delta.appendedSalesLog) && delta.appendedSalesLog.length > 0) {
+    const addedIds = new Set(delta.appendedSalesLog.map(r => r && String(r.id || '').trim()).filter(Boolean));
+    if (!Array.isArray(state.salesLog)) state.salesLog = [];
+    state.salesLog = [
+      ...state.salesLog.filter(r => !(r && addedIds.has(String(r.id || '').trim()))),
+      ...delta.appendedSalesLog
+    ];
+    if (Array.isArray(state.sales)) {
+      state.sales.forEach(s => {
+        if (s && s.id && addedIds.has(String(s.id).trim())) {
+          s._syncedToSheet = true;
+        }
+      });
+    }
+  }
+
+  if (delta.appendedPayment && delta.appendedPayment.id) {
+    const rp = delta.appendedPayment;
+    if (!Array.isArray(state.payments)) state.payments = [];
+    const matched = resolveMatchingShop(rp.shopName, '', rp.shopKey);
+    const idx = state.payments.findIndex(p => p && p.id === rp.id);
+    const normPay = {
+      ...rp,
+      shopId: matched ? matched.id : '',
+      area: matched ? matched.area : '',
+      _syncedToSheet: true
+    };
+    if (idx !== -1) state.payments[idx] = { ...state.payments[idx], ...normPay };
+    else state.payments.push(normPay);
+  }
+}
+
 function applyRemotePayloadToState(result) {
   if (!result || result.status !== 'success') return;
   syncServerClockFromResponse(result);
@@ -377,6 +476,10 @@ function applyRemotePayloadToState(result) {
     ) {
       state.settings.localRestoreAfterGlobalAt = null;
     }
+  }
+
+  if (result.delta && typeof result.delta === 'object') {
+    applyRemoteDeltaToState(result.delta);
   }
 
   if (hasPendingCatalogWrites()) return;
@@ -674,13 +777,24 @@ function flushSyncQueue(options = {}) {
               }
             }
             lastSuccessRes = res;
+            if (res && res.delta) {
+              applyRemoteDeltaToState(res.delta);
+            }
             if (typeof syncSharedSessionMetaFromResponse === 'function') {
               syncSharedSessionMetaFromResponse(res);
             }
             if (!res || (res.syncVersion === undefined && res.sessionSeq === undefined)) {
               lastFlushNeedsFullPull = true;
             }
-            if (!useSharedSession && entry.payload.action === 'RECORD_SALE' && (!res || !Array.isArray(res.dailyTaken))) {
+            const handledDailyTakenOnServer = Boolean(
+              res && (
+                Array.isArray(res.dailyTaken) ||
+                (res.delta && Array.isArray(res.delta.updatedDailyTaken)) ||
+                Number(res.version) >= 8 ||
+                res.duplicate
+              )
+            );
+            if (!useSharedSession && entry.payload.action === 'RECORD_SALE' && !handledDailyTakenOnServer) {
               lastFlushNeedsFullPull = true;
               try {
                 await postToGoogleSheet({ action: 'UPDATE_DAILY_TAKEN', items: state.dailyTaken });
@@ -781,6 +895,7 @@ function flushSyncQueue(options = {}) {
         updateSyncStatusBadge();
         const hasRemoteStateArrays = Boolean(
           lastSuccessRes && (
+            lastSuccessRes.delta ||
             lastSuccessRes.globalDashboardMeta ||
             Array.isArray(lastSuccessRes.products) ||
             Array.isArray(lastSuccessRes.shops) ||
@@ -791,7 +906,6 @@ function flushSyncQueue(options = {}) {
         );
         if (lastSuccessRes && !lastFlushNeedsFullPull && !isInputFocusedInMain() && (hasRemoteStateArrays || state.currentTab === 'settings')) {
           renderCurrentTab();
-          if (window.lucide) window.lucide.createIcons();
         }
         return true;
       }
@@ -806,7 +920,6 @@ function flushSyncQueue(options = {}) {
       }
       if (state.currentTab === 'settings' && !isInputFocusedInMain()) {
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
       }
       return false;
     } finally {
@@ -878,7 +991,6 @@ async function saveAndTestConnection() {
       await autoSyncFromSheet(true, { forceFresh: true });
       if (state.currentTab === 'settings') {
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
       }
     } else {
       throw new Error(result.message || 'Connection test failed');
@@ -1026,7 +1138,6 @@ async function autoSyncFromSheet(silent = false, options = {}) {
 
         if (!silent || !isInputFocusedInMain()) {
           renderCurrentTab();
-          if (window.lucide) window.lucide.createIcons();
         }
         if (!silent) {
           showToast('Successfully refreshed latest data from Google Sheet!');
@@ -1113,19 +1224,47 @@ function updateSyncStatusBadge() {
   const dirtySheetCount = sharedActive ? (Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) : 0;
   const sessionSeq = sharedActive ? (Number(state.settings && state.settings.sharedSessionSeq) || 0) : 0;
 
+  const pillWrap = (bgCls, dotCls, fullText, mobileText) =>
+    `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${bgCls} whitespace-nowrap" title="${fullText}"><span class="w-2 h-2 rounded-full ${dotCls} shrink-0"></span><span class="hidden sm:inline">${fullText}</span><span class="sm:hidden">${mobileText}</span></span>`;
+
   if (state.syncStatus === 'syncing') {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200"><span class="w-2 h-2 rounded-full bg-blue-500 animate-sync"></span>${sharedActive ? 'Syncing Session...' : 'Syncing Sheet...'}</span>`;
+    pill.innerHTML = pillWrap(
+      'bg-blue-50 text-blue-700 border border-blue-200',
+      'bg-blue-500 animate-sync',
+      sharedActive ? 'Syncing Session...' : 'Syncing Sheet...',
+      'Syncing'
+    );
   } else if (state.syncStatus === 'error' || blockingCount > 0) {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-2 h-2 rounded-full bg-rose-500"></span>${blockingCount > 0 ? `Sync Pending (${blockingCount})` : 'Sync Error'}</span>`;
+    pill.innerHTML = pillWrap(
+      'bg-rose-50 text-rose-700 border border-rose-200',
+      'bg-rose-500',
+      blockingCount > 0 ? `Sync Pending (${blockingCount})` : 'Sync Error',
+      blockingCount > 0 ? `Pending (${blockingCount})` : 'Error'
+    );
   } else if (state.syncStatus === 'online') {
     if (sharedActive) {
       const sheetLabel = dirtySheetCount > 0 ? `${dirtySheetCount} Unsaved to Sheet` : 'Sheet Clean';
-      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"><span class="w-2 h-2 rounded-full bg-indigo-500 animate-sync"></span>Live #${sessionSeq} • ${sheetLabel}</span>`;
+      pill.innerHTML = pillWrap(
+        'bg-indigo-50 text-indigo-700 border border-indigo-200',
+        'bg-indigo-500 animate-sync',
+        `Live #${sessionSeq} • ${sheetLabel}`,
+        `Live #${sessionSeq}`
+      );
     } else {
       const note = pendingCount > 0 ? ' (Code.gs Update Needed)' : '';
-      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Sheet Synced${note}</span>`;
+      pill.innerHTML = pillWrap(
+        'bg-emerald-50 text-emerald-700 border border-emerald-200',
+        'bg-emerald-500',
+        `Sheet Synced${note}`,
+        'Synced'
+      );
     }
   } else {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200"><span class="w-2 h-2 rounded-full bg-amber-500"></span>Offline (Local)</span>`;
+    pill.innerHTML = pillWrap(
+      'bg-amber-50 text-amber-700 border border-amber-200',
+      'bg-amber-500',
+      'Offline (Local)',
+      'Offline'
+    );
   }
 }

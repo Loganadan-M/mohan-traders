@@ -24,9 +24,9 @@ function switchTab(tabName, options = {}) {
   document.querySelectorAll('[data-nav-tab]').forEach(el => {
     const tab = el.getAttribute('data-nav-tab');
     if (tab === normalizedTab) {
-      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm';
+      el.className = 'desktop-nav-tab flex-1 flex items-center justify-center gap-1.5 px-2 lg:px-3 py-1.5 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm whitespace-nowrap shrink-0';
     } else {
-      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition';
+      el.className = 'desktop-nav-tab flex-1 flex items-center justify-center gap-1.5 px-2 lg:px-3 py-1.5 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 transition whitespace-nowrap shrink-0';
     }
   });
 
@@ -40,10 +40,6 @@ function switchTab(tabName, options = {}) {
   });
 
   renderCurrentTab();
-
-  if (window.lucide) {
-    window.lucide.createIcons();
-  }
 
   saveToStorage();
 }
@@ -124,7 +120,6 @@ function setupEventListeners() {
       updateSyncStatusBadge();
       if (!isInputFocusedInMain()) {
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
       }
     }
   });
@@ -147,20 +142,36 @@ function initApp() {
   switchTab(state.currentTab, { skipHashUpdate: !window.location || !window.location.hash });
   updateSyncStatusBadge();
 
-  const bootUrl = (state.settings && state.settings.googleSheetUrl) || DEFAULT_GOOGLE_SHEET_URL;
-  if (bootUrl && typeof fetch === 'function') {
-    const sep = bootUrl.includes('?') ? '&' : '?';
-    fetch(`${bootUrl}${sep}action=PING&_t=${Date.now()}`, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }))
-      .then(r => r.json())
-      .then(res => {
-        if (res && res.status === 'success') {
-          syncServerClockFromResponse(res);
-        }
-      })
-      .catch(() => {});
-  }
+  const hasWarmCache = Boolean(
+    state.settings &&
+    state.settings.sheetSyncVersion &&
+    state.settings.lastSync &&
+    Array.isArray(state.products) && state.products.length > 0 &&
+    Array.isArray(state.shops) && state.shops.length > 0
+  );
 
-  autoSyncFromSheet(true, { forceFresh: true });
+  const runInitialBackgroundRefresh = () => {
+    if (hasWarmCache) {
+      // Cached state already rendered immediately; silently check lightweight GET_IF_CHANGED delta
+      autoSyncFromSheet(true);
+      return;
+    }
+    const bootUrl = (state.settings && state.settings.googleSheetUrl) || DEFAULT_GOOGLE_SHEET_URL;
+    if (bootUrl && typeof fetch === 'function') {
+      const sep = bootUrl.includes('?') ? '&' : '?';
+      fetch(`${bootUrl}${sep}action=PING&_t=${Date.now()}`, applyFetchTimeout({ mode: 'cors', credentials: 'omit', cache: 'no-store' }))
+        .then(r => r.json())
+        .then(res => {
+          if (res && res.status === 'success') {
+            syncServerClockFromResponse(res);
+          }
+        })
+        .catch(() => {});
+    }
+    autoSyncFromSheet(true, { forceFresh: true });
+  };
+
+  setTimeout(runInitialBackgroundRefresh, 0);
   scheduleAdaptivePoll();
 
   document.addEventListener('visibilitychange', () => {

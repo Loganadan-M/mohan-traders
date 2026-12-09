@@ -11,8 +11,12 @@ const STRICT_BACKEND_V8 = process.argv.includes('--strict');
     assert.strictEqual(r.status, 200, `Expected HTTP 200 from ${LIVE_PAGES_URL}, got ${r.status}`);
     return r.text();
   });
-  assert.ok(html.includes('src/core.js') && html.includes('src/sync.js'), 'GitHub Pages serves modular architecture');
-  console.log('[PASS] LIVE-PAGES: GitHub Pages returns 200 OK with modular script layout.');
+  assert.ok(
+    (html.includes('src/core.js') && html.includes('src/sync.js')) ||
+    (/assets\/.+\.js/i.test(html) && /assets\/.+\.css/i.test(html)),
+    'GitHub Pages serves either modular layout or Vite production bundle'
+  );
+  console.log('[PASS] LIVE-PAGES: GitHub Pages returns 200 OK with valid application scripts.');
 
   const ping = await fetch(`${LIVE_GAS_URL}?action=PING&_t=${Date.now()}`, { cache: 'no-store' }).then(r => r.json());
   assert.strictEqual(ping.status, 'success', `Apps Script PING failed: ${JSON.stringify(ping)}`);

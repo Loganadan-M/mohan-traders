@@ -19,6 +19,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies & build production assets
+        run: npm ci && npm run build
 
       - name: Run syntax check & regression test suite
         run: npm test

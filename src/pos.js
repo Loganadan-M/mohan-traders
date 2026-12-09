@@ -76,7 +76,7 @@ function renderPOSView() {
         <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
           <div class="flex items-center justify-between flex-wrap gap-2">
             <h2 class="font-bold text-slate-900 flex items-center gap-2">
-              <i data-lucide="user-check" class="w-5 h-5 text-blue-600"></i>
+              ${uiIcon('user-check', 'w-5 h-5 text-blue-600')}
               <span>Select Customer / Shop</span>
             </h2>
             <div class="flex flex-wrap gap-1 text-xs">
@@ -93,47 +93,18 @@ function renderPOSView() {
               <label for="pos-shop-search" id="pos-shop-count-label" class="text-xs font-semibold text-slate-500">Quick Search or Choose from ${filteredShops.length} Shops</label>
             </div>
             <div class="relative">
-              <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none" aria-hidden="true"></i>
-              <input type="text" id="pos-shop-search" value="${escapeHtml(state.posShopQuery || '')}" oninput="filterPOSShops(this.value)" placeholder="Filter shop name, landmark or phone..." aria-label="Filter customer shops" class="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
+              ${uiIcon('search', 'w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none')}
+              <input type="text" id="pos-shop-search" value="${escapeHtml(state.posShopQuery || '')}" oninput="filterPOSShops(this.value)" placeholder="Filter shop name, landmark or phone..." aria-label="Filter customer shops" class="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-9 py-2 text-base sm:text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <button type="button" id="pos-shop-search-clear" onclick="filterPOSShops('')" aria-label="Clear shop search" class="${state.posShopQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
             </div>
-            <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" aria-label="Select Customer Shop" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
+            <select id="pos-shop-select" onchange="onSelectPOSShop(this.value)" aria-label="Select Customer Shop" class="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium">
               ${renderPOSShopSelectOptionsHtml(filteredShops, currentShop, dupShopNames, currentShopMeta)}
             </select>
           </div>
 
-          ${currentShop ? `
-            <div class="p-3.5 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2.5">
-              <div class="space-y-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
-                  <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-white/90 border border-slate-200 text-slate-700">${escapeHtml(currentShopMeta.area)}</span>
-                  ${currentShopMeta.subLabel ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100/80 text-blue-800">${escapeHtml(currentShopMeta.subLabel)}</span>` : ''}
-                </div>
-                ${currentShop.phone ? `
-                  <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                    <a href="tel:${escapeHtml(currentShop.phone)}" class="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium">
-                      <i data-lucide="phone" class="w-3 h-3" aria-hidden="true"></i>
-                      <span>${escapeHtml(currentShop.phone)}</span>
-                    </a>
-                    ${shopPrevBalance > 0 && currentShopWaUrl ? `
-                      <a href="${escapeHtml(currentShopWaUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-semibold">
-                        <i data-lucide="message-circle" class="w-3 h-3" aria-hidden="true"></i>
-                        <span>Remind Due</span>
-                      </a>
-                    ` : ''}
-                  </div>
-                ` : ''}
-                ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-800">Pending Due will be added to today's bill</span>` : ''}
-              </div>
-              <div class="text-left sm:text-right shrink-0">
-                <span class="text-slate-600 block text-[11px]">Previous Balance Due:</span>
-                <span class="font-extrabold text-base ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
-                  ₹${formatCurrency(shopPrevBalance)}
-                </span>
-              </div>
-            </div>
-          ` : ''}
+          <div id="pos-shop-info-container">
+            ${renderPOSShopInfoBoxHtml(currentShop, dupShopNames, currentShopMeta)}
+          </div>
         </div>
 
         <!-- Daily Goods Picker (Taken Products Only) -->
@@ -141,14 +112,14 @@ function renderPOSView() {
           <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
             <div>
               <h2 class="font-bold text-slate-900 flex items-center gap-2">
-                <i data-lucide="package-check" class="w-5 h-5 text-emerald-600"></i>
+                ${uiIcon('package-check', 'w-5 h-5 text-emerald-600')}
                 <span>Daily Goods for Sale (${buyableAll.length} Taken)</span>
               </h2>
               <p class="text-[11px] text-slate-500">Only products marked as Taken in Daily Goods appear here.</p>
             </div>
             <div class="flex items-center gap-2 w-full sm:w-auto">
               <div class="relative flex-1 sm:flex-initial">
-                <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg pl-3 pr-8 py-1.5 text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <input type="text" id="pos-product-search" value="${escapeHtml(state.posSearchQuery || '')}" oninput="filterPOSProducts(this.value)" placeholder="Search taken product..." aria-label="Search taken product" class="bg-slate-50 border border-slate-300 rounded-lg pl-3 pr-8 py-1.5 text-base sm:text-xs w-full sm:w-48 focus:outline-none focus:ring-2 focus:ring-blue-500">
                 <button type="button" id="pos-product-search-clear" onclick="filterPOSProducts('')" aria-label="Clear product search" class="${state.posSearchQuery ? '' : 'hidden '}absolute right-1 top-1 px-1.5 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
               </div>
               <button type="button" onclick="switchTab('daily-goods')" class="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs whitespace-nowrap">
@@ -163,7 +134,7 @@ function renderPOSView() {
             `).join('')}
           </div>
 
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1" id="pos-product-grid">
+          <div class="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1" id="pos-product-grid">
             ${renderPOSProductCards(filteredBuyable, buyableAll.length)}
           </div>
         </div>
@@ -211,12 +182,12 @@ function renderPOSCheckoutInnerHtml(currentShop) {
                   <div class="font-bold text-slate-900">${escapeHtml(item.name)}</div>
                   <div class="text-slate-500">₹${item.rate} / ${escapeHtml(item.unit || 'pkt')}</div>
                 </div>
-                <div class="flex items-center gap-1">
+                <div class="flex items-center gap-1.5">
                   <button type="button" onclick="updateCartQty('${safeJsArg(item.productId)}', ${item.qty - 1})" aria-label="Decrease quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">-</button>
-                  <input type="number" min="1" step="1" inputmode="numeric" value="${item.qty}" onchange="updateCartQty('${safeJsArg(item.productId)}', this.value)" aria-label="Quantity of ${escapeHtml(item.name)}" class="w-12 text-center font-bold text-slate-900 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg py-1">
+                  <input type="number" min="1" step="1" inputmode="numeric" value="${item.qty}" onchange="updateCartQty('${safeJsArg(item.productId)}', this.value)" aria-label="Quantity of ${escapeHtml(item.name)}" class="w-12 text-center font-bold text-slate-900 text-base sm:text-sm bg-white border border-slate-200 rounded-lg py-1 tabular-nums">
                   <button type="button" onclick="updateCartQty('${safeJsArg(item.productId)}', ${item.qty + 1})" aria-label="Increase quantity of ${escapeHtml(item.name)}" class="w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center bg-white border border-slate-200 rounded-lg font-bold text-slate-700 hover:bg-slate-100 active:scale-95">+</button>
                 </div>
-                <div class="w-20 text-right font-bold text-slate-900 text-sm">
+                <div class="w-20 text-right font-bold text-slate-900 text-sm tabular-nums whitespace-nowrap">
                   ₹${formatCurrency(item.qty * item.rate)}
                 </div>
               </div>
@@ -224,18 +195,18 @@ function renderPOSCheckoutInnerHtml(currentShop) {
           </div>
 
           <!-- Billing Calculation Summary -->
-          <div class="border-t border-slate-200 pt-3 space-y-2 text-xs">
+          <div class="border-t border-slate-200 pt-3 space-y-2 text-xs tabular-nums">
             <div class="flex justify-between text-slate-600">
               <span>Today's Items Subtotal:</span>
-              <span class="font-bold text-slate-900 text-sm">₹${formatCurrency(cartSubtotal)}</span>
+              <span class="font-bold text-slate-900 text-sm whitespace-nowrap">₹${formatCurrency(cartSubtotal)}</span>
             </div>
             <div class="flex justify-between text-slate-600">
               <span>Shop Previous Due:</span>
-              <span class="font-bold ${shopPrevBalance > 0 ? 'text-amber-600' : 'text-slate-500'} text-sm">₹${formatCurrency(shopPrevBalance)}</span>
+              <span class="font-bold ${shopPrevBalance > 0 ? 'text-amber-600' : 'text-slate-500'} text-sm whitespace-nowrap">₹${formatCurrency(shopPrevBalance)}</span>
             </div>
             <div class="flex justify-between text-slate-900 font-extrabold text-base border-t border-slate-100 pt-2">
               <span>Total Payable (Bill + Due):</span>
-              <span class="text-blue-600">₹${formatCurrency(netTotalPayable)}</span>
+              <span class="text-blue-600 whitespace-nowrap">₹${formatCurrency(netTotalPayable)}</span>
             </div>
           </div>
 
@@ -243,9 +214,9 @@ function renderPOSCheckoutInnerHtml(currentShop) {
           <div class="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3">
             <div>
               <label for="pos-amount-paid" class="block text-xs font-bold text-slate-700 mb-1">Amount Paid (₹)</label>
-              <div class="flex gap-2">
-                <input type="number" step="any" min="0" inputmode="decimal" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${defaultPaid}" class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500">
-                <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700 whitespace-nowrap">Full (₹${formatCurrency(netTotalPayable)})</button>
+              <div class="flex flex-wrap sm:flex-nowrap gap-2">
+                <input type="number" step="any" min="0" inputmode="decimal" id="pos-amount-paid" oninput="updateChangeCalculation()" placeholder="Enter amount received" value="${defaultPaid}" class="flex-1 min-w-[140px] bg-white border border-slate-300 rounded-lg px-3 py-2 text-base sm:text-sm font-bold text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <button type="button" onclick="setFullPayment(${netTotalPayable})" class="px-3 py-2 bg-slate-200 hover:bg-slate-300 rounded-lg text-xs font-semibold text-slate-700 whitespace-nowrap tabular-nums">Full (₹${formatCurrency(netTotalPayable)})</button>
               </div>
               ${shopPrevBalance > 0 && cartSubtotal > 0 ? `
                 <div class="flex flex-wrap gap-1.5 mt-2">
@@ -290,6 +261,47 @@ function renderPOSCheckoutInnerHtml(currentShop) {
   `;
 }
 
+function renderPOSShopInfoBoxHtml(currentShop, dupShopNames, currentShopMeta) {
+  if (!currentShop) return '';
+  const meta = currentShopMeta || formatShopDisplayMeta(currentShop, dupShopNames || getShopDuplicateNameSet(state.shops));
+  const shopPrevBalance = roundMoney(currentShop.previousBalance);
+  const currentShopWaUrl = currentShop.phone
+    ? buildWhatsAppChatUrl(currentShop.phone, `Hello *${currentShop.name}*,\nCurrent pending balance with *Mohana Traders* is *₹${formatCurrency(currentShop.previousBalance)}*.\nThank you!\nMohana Traders • Ph: ${(state.settings && state.settings.phone) || DEFAULT_SHOP_PHONE}`)
+    : '';
+  return `
+    <div class="p-3.5 ${shopPrevBalance > 0 ? 'bg-amber-50 border-amber-300' : 'bg-blue-50/70 border-blue-200'} border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2.5">
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-bold text-slate-900 text-sm">${escapeHtml(currentShop.name)}</span>
+          <span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-white/90 border border-slate-200 text-slate-700">${escapeHtml(meta.area)}</span>
+          ${meta.subLabel ? `<span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-blue-100/80 text-blue-800">${escapeHtml(meta.subLabel)}</span>` : ''}
+        </div>
+        ${currentShop.phone ? `
+          <div class="flex flex-wrap items-center gap-2 text-[11px]">
+            <a href="tel:${escapeHtml(currentShop.phone)}" class="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium">
+              ${uiIcon('phone', 'w-3 h-3')}
+              <span>${escapeHtml(currentShop.phone)}</span>
+            </a>
+            ${shopPrevBalance > 0 && currentShopWaUrl ? `
+              <a href="${escapeHtml(currentShopWaUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-semibold">
+                ${uiIcon('message-circle', 'w-3 h-3')}
+                <span>Remind Due</span>
+              </a>
+            ` : ''}
+          </div>
+        ` : ''}
+        ${shopPrevBalance > 0 ? `<span class="block text-[11px] font-semibold text-amber-800">Pending Due will be added to today's bill</span>` : ''}
+      </div>
+      <div class="text-left sm:text-right shrink-0">
+        <span class="text-slate-600 block text-[11px]">Previous Balance Due:</span>
+        <span class="font-extrabold text-base ${shopPrevBalance > 0 ? 'text-amber-700' : 'text-emerald-600'}">
+          ₹${formatCurrency(shopPrevBalance)}
+        </span>
+      </div>
+    </div>
+  `;
+}
+
 function refreshPOSCartAndGridDOM() {
   const grid = document.getElementById('pos-product-grid');
   const checkoutCard = document.getElementById('pos-checkout-card');
@@ -300,7 +312,6 @@ function refreshPOSCartAndGridDOM() {
     return;
   }
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function getFilteredPOSShopsList() {
@@ -355,7 +366,6 @@ function filterPOSShops(val) {
     refocused.focus();
     refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function renderPOSProductCards(productsList, totalBuyableCount) {
@@ -366,7 +376,7 @@ function renderPOSProductCards(productsList, totalBuyableCount) {
         <p class="text-xs font-bold text-slate-800">No Daily Goods are marked as "Taken" yet.</p>
         <p class="text-[11px] text-slate-600">Choose products from Warehouse Stock in the Daily Goods page before creating a bill.</p>
         <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-xs shadow transition">
-          <i data-lucide="truck" class="w-3.5 h-3.5"></i>
+          ${uiIcon('truck', 'w-3.5 h-3.5')}
           <span>Open Daily Goods</span>
         </button>
       </div>
@@ -392,7 +402,7 @@ function renderPOSProductCards(productsList, totalBuyableCount) {
           </div>
           <div class="font-bold text-slate-900 text-xs mt-1 line-clamp-2 group-hover:text-blue-700">${escapeHtml(p.name)}</div>
         </div>
-        <div class="mt-2 flex items-center justify-between">
+        <div class="mt-2 flex items-center justify-between tabular-nums">
           <div>
             <span class="text-xs font-extrabold text-blue-600 block">₹${p.rate}</span>
             <span class="text-[10px] text-slate-400">Taken: ${p.takenQty}</span>
@@ -419,7 +429,6 @@ function setPOSRoute(route) {
   }
   saveToStorage();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function onSelectPOSShop(shopId) {
@@ -427,8 +436,16 @@ function onSelectPOSShop(shopId) {
   const shop = state.shops.find(s => s.id === shopId);
   state.currentShopKey = shop ? normalizeShopKey(shop.shopKey) : '';
   saveToStorage();
+  const infoBox = document.getElementById('pos-shop-info-container');
+  const checkoutCard = document.getElementById('pos-checkout-card');
+  if (infoBox && checkoutCard) {
+    const dupShopNames = getShopDuplicateNameSet(state.shops);
+    const currentShopMeta = shop ? formatShopDisplayMeta(shop, dupShopNames) : null;
+    infoBox.innerHTML = renderPOSShopInfoBoxHtml(shop || null, dupShopNames, currentShopMeta);
+    checkoutCard.innerHTML = renderPOSCheckoutInnerHtml(shop || null);
+    return;
+  }
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function onChangePaymentMode(mode) {
@@ -564,7 +581,6 @@ function filterPOSCategory(cat) {
   if (grid) {
     const cards = getFilteredPOSProducts();
     grid.innerHTML = renderPOSProductCards(cards);
-    if (cards.length === 0 && window.lucide) window.lucide.createIcons();
   }
 }
 
@@ -582,7 +598,6 @@ function filterPOSProducts(searchStr) {
   if (grid) {
     const cards = getFilteredPOSProducts();
     grid.innerHTML = renderPOSProductCards(cards);
-    if (cards.length === 0 && window.lucide) window.lucide.createIcons();
   }
 }
 
@@ -616,7 +631,6 @@ function completeSale(actionType, btnEl) {
       saveToStorage();
       alert('The selected shop is no longer in the directory (it may have been removed in Google Sheets). Please select a shop again.');
       renderCurrentTab();
-      if (window.lucide) window.lucide.createIcons();
       return;
     }
 
@@ -645,13 +659,11 @@ function completeSale(actionType, btnEl) {
       if (!dailyProd || dailyProd.takenQty <= 0) {
         alert(`"${item.name}" is not marked as Taken in Daily Goods today and cannot be billed.`);
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
         return;
       }
       if (requestedQtyByNorm[norm] > dailyProd.remainingBeforeCart) {
         alert(`Insufficient Daily Goods remaining for "${item.name}". Available to sell: ${dailyProd.remainingBeforeCart}, requested: ${requestedQtyByNorm[norm]}.`);
         renderCurrentTab();
-        if (window.lucide) window.lucide.createIcons();
         return;
       }
     }
@@ -761,13 +773,17 @@ function viewReceipt(saleId, options = {}) {
   const showWaSyncBanner = Boolean(options && options.waSyncBanner);
 
   modalContainer.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Sales Receipt">
-      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
-        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
-        </button>
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Sales Receipt">
+      <div class="bg-white rounded-2xl w-[95vw] sm:w-full sm:max-w-md max-h-[90vh] flex flex-col overflow-hidden shadow-2xl relative">
+        <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0 no-print">
+          <span class="text-sm font-bold text-slate-900 truncate">Bill Receipt • ${escapeHtml(vm.billId)}</span>
+          <button type="button" onclick="closeModal()" aria-label="Close modal" class="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg shrink-0">
+            ${uiIcon('x', 'w-5 h-5')}
+          </button>
+        </div>
 
-        <div id="printable-receipt" class="receipt-paper p-4 text-xs font-mono text-slate-800 space-y-2">
+        <div class="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4">
+        <div id="printable-receipt" class="receipt-paper p-4 text-xs font-mono text-slate-800 space-y-2 tabular-nums">
           <div class="text-center pb-2 border-b border-dashed border-slate-300">
             <h2 class="text-base font-extrabold uppercase tracking-wide">${escapeHtml(vm.businessName)}</h2>
             <p class="text-[10px] text-slate-600">${escapeHtml(vm.businessSubtitle)}</p>
@@ -860,29 +876,29 @@ function viewReceipt(saleId, options = {}) {
           </div>
         ` : ''}
 
-        <div class="flex flex-wrap gap-2 pt-2 no-print">
+        </div>
+
+        <div class="px-4 sm:px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex flex-wrap gap-2 shrink-0 no-print">
           <button type="button" onclick="window.print()" class="flex-1 min-w-[82px] py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('printer', 'w-4 h-4')}
             <span>Print</span>
           </button>
           <button type="button" onclick="copyReceiptImageAction('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[96px] py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5">
-            <i data-lucide="copy" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('copy', 'w-4 h-4')}
             <span>Copy Image</span>
           </button>
           <button type="button" onclick="downloadReceiptPdf('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[86px] py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="file-down" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('file-down', 'w-4 h-4')}
             <span>PDF Bill</span>
           </button>
           <button type="button" onclick="shareViaWhatsApp('${safeJsArg(vm.billId)}')" class="flex-1 min-w-[104px] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow">
-            <i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>
+            ${uiIcon('share-2', 'w-4 h-4')}
             <span>WhatsApp PDF</span>
           </button>
         </div>
       </div>
     </div>
   `;
-
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function shareViaWhatsApp(saleId) {

@@ -328,12 +328,21 @@ function getMergedBills(options = {}) {
     if (!Number.isNaN(recentResetMs)) {
       resultList = resultList.filter(s => {
         if (options.respectDashboardClear && !isBillVisibleAfterDashboardClear(s)) return false;
-        const dt = parseFlexibleDate(s.date);
-        return dt ? dt.getTime() >= recentResetMs : true;
+        return isBillOnOrAfterReset(s, null, recentResetMs);
       });
     }
   }
   return resultList;
+}
+
+function isBillOnOrAfterReset(sale, saleDate, resetMs) {
+  if (!resetMs || Number.isNaN(resetMs)) return true;
+  const dt = saleDate || parseFlexibleDate(sale && sale.date);
+  if (!dt) return true;
+  if (sale && sale._fromSheet) {
+    return Math.floor(dt.getTime() / 1000) >= Math.floor(resetMs / 1000);
+  }
+  return dt.getTime() >= resetMs;
 }
 
 function isDashboardTodayDate(dateVal, syncedToday) {
@@ -357,7 +366,7 @@ function getDailyFreshBills() {
       const saleDate = parseFlexibleDate(s.date);
       if (!saleDate) return false;
       if (!isDashboardTodayDate(saleDate, syncedToday)) return false;
-      if (resetMs && !Number.isNaN(resetMs) && saleDate.getTime() < resetMs) return false;
+      if (!isBillOnOrAfterReset(s, saleDate, resetMs)) return false;
       return true;
     })
     .slice()
@@ -374,7 +383,7 @@ function getEarlierTodayBillsCount() {
   return getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).filter(s => {
     const saleDate = parseFlexibleDate(s.date);
     if (!saleDate) return false;
-    return isDashboardTodayDate(saleDate, syncedToday) && saleDate.getTime() < resetMs;
+    return isDashboardTodayDate(saleDate, syncedToday) && !isBillOnOrAfterReset(s, saleDate, resetMs);
   }).length;
 }
 
@@ -382,11 +391,25 @@ function getRecentBills() {
   return getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).slice(-50).reverse();
 }
 
+function refreshHomeBillsSectionDOM() {
+  const sec = document.getElementById('home-bills-section');
+  if (sec) {
+    const activeEl = document.activeElement;
+    const preserveTabFocus = activeEl && activeEl.classList && activeEl.classList.contains('bills-tab');
+    sec.innerHTML = renderHomeBillsSectionHtml();
+    if (preserveTabFocus) {
+      const targetTab = document.getElementById(state.homeBillsView === 'recent' ? 'tab-bills-recent' : 'tab-bills-daily');
+      if (targetTab) targetTab.focus();
+    }
+    return;
+  }
+  renderCurrentTab();
+}
+
 function setHomeBillsView(view) {
   state.homeBillsView = view === 'recent' ? 'recent' : 'daily';
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshHomeBillsSectionDOM();
 }
 
 function handleBillsTabKeydown(e) {
@@ -433,7 +456,7 @@ function openFreshListDialog() {
       <div class="flex items-start justify-between gap-3">
         <div class="flex items-center gap-2.5">
           <div class="p-2 rounded-xl bg-blue-50 text-blue-600">
-            <i data-lucide="sparkles" class="w-5 h-5" aria-hidden="true"></i>
+            ${uiIcon('sparkles', 'w-5 h-5')}
           </div>
           <div>
             <h3 id="fresh-dialog-title" class="text-base font-bold text-slate-900">Start a Fresh Bills List</h3>
@@ -441,7 +464,7 @@ function openFreshListDialog() {
           </div>
         </div>
         <button type="button" onclick="closeFreshListDialog()" aria-label="Close dialog" class="text-slate-400 hover:text-slate-600 p-1 rounded-lg">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
+          ${uiIcon('x', 'w-5 h-5')}
         </button>
       </div>
 
@@ -503,7 +526,6 @@ function openFreshListDialog() {
     dialog.dataset.boundBackdrop = 'true';
   }
 
-  if (window.lucide) window.lucide.createIcons();
   dialog.showModal();
 }
 
@@ -515,12 +537,11 @@ function closeFreshListDialog() {
 }
 
 function confirmMakeFreshDailyList() {
-  state.settings.dailyListResetAt = new Date().toISOString();
+  state.settings.dailyListResetAt = getSyncedNow().toISOString();
   state.homeBillsView = 'daily';
   saveToStorage();
   closeFreshListDialog();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshHomeBillsSectionDOM();
   showToast('Fresh daily bills list started! New bills will appear cleanly here.');
 }
 
@@ -528,58 +549,8 @@ function restoreTodayBillsInFreshList() {
   state.settings.dailyListResetAt = null;
   state.homeBillsView = 'daily';
   saveToStorage();
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
+  refreshHomeBillsSectionDOM();
   showToast('Restored all delivery bills from today.');
-}
-
-function openClearDashboardDialog() {
-  const container = document.getElementById('modal-container');
-  if (!container) return;
-  const totalCount = getMergedBills({ includeHidden: true }).length;
-
-  container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="clear-dash-title">
-      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
-        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
-        </button>
-
-        <div class="flex items-start gap-3">
-          <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
-            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-5 h-5" aria-hidden="true"></i>')}
-          </div>
-          <div>
-            <h2 id="clear-dash-title" class="text-base font-bold text-slate-900">Clear Dashboard View</h2>
-            <p class="text-xs text-slate-500 mt-0.5">Choose whether to clear this device only or every user's synced Dashboard. Google Sheet &amp; Sales Log records remain safe.</p>
-          </div>
-        </div>
-
-        <div class="space-y-2.5 text-xs">
-          <button type="button" onclick="confirmClearDashboardView('local')" class="w-full text-left p-3.5 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 transition space-y-1">
-            <div class="font-bold text-blue-900 flex items-center justify-between">
-              <span>Clear for Current User (This Device Only)</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white">Local View</span>
-            </div>
-            <p class="text-slate-600">Resets all Dashboard KPIs, route totals &amp; ${totalCount} bill(s) on this device only. Other mobiles &amp; Google Sheet are untouched.</p>
-          </button>
-
-          <button type="button" onclick="confirmClearDashboardView('all')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition space-y-1">
-            <div class="font-bold text-rose-900 flex items-center justify-between">
-              <span>Clear for All Users (All Connected Devices)</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">All Users</span>
-            </div>
-            <p class="text-slate-600">Syncs a shared Dashboard clear across every mobile &amp; desktop for a fresh shift while preserving Google Sheet SALES LOG &amp; Shop ledgers.</p>
-          </button>
-        </div>
-
-        <div class="pt-1 flex justify-end">
-          <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
-        </div>
-      </div>
-    </div>
-  `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function openRestoreDashboardDialog() {
@@ -587,49 +558,47 @@ function openRestoreDashboardDialog() {
   if (!container) return;
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="restore-dash-title">
-      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
-        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
-        </button>
-
-        <div>
-          <h2 id="restore-dash-title" class="text-base font-bold text-slate-900">Restore Dashboard Data</h2>
-          <p class="text-xs text-slate-500 mt-0.5">This Dashboard was cleared for All Users. Choose how to restore:</p>
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="restore-dash-title">
+      <div class="bg-white rounded-2xl w-[95vw] sm:w-full sm:max-w-md max-h-[90vh] flex flex-col overflow-hidden shadow-2xl relative">
+        <div class="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
+          <div>
+            <h2 id="restore-dash-title" class="text-base font-bold text-slate-900">Restore Dashboard Data</h2>
+            <p class="text-xs text-slate-500 mt-0.5">This Dashboard was cleared for All Users. Choose how to restore:</p>
+          </div>
+          <button type="button" onclick="closeModal()" aria-label="Close modal" class="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg shrink-0">
+            ${uiIcon('x', 'w-5 h-5')}
+          </button>
         </div>
 
-        <div class="space-y-2.5 text-xs">
+        <div class="p-5 overflow-y-auto flex-1 space-y-2.5 text-xs">
           <button type="button" onclick="restoreDashboardView('local')" class="w-full text-left p-3.5 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 transition space-y-1">
-            <div class="font-bold text-blue-900 flex items-center justify-between">
+            <div class="font-bold text-blue-900 flex items-center justify-between gap-2">
               <span>Restore for Current User Only</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white">This Device</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-blue-600 text-white shrink-0">This Device</span>
             </div>
             <p class="text-slate-600">Shows today's sales &amp; bills on this device only while other devices stay cleared.</p>
           </button>
 
           <button type="button" onclick="restoreDashboardView('all')" class="w-full text-left p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/60 hover:bg-emerald-50 transition space-y-1">
-            <div class="font-bold text-emerald-900 flex items-center justify-between">
+            <div class="font-bold text-emerald-900 flex items-center justify-between gap-2">
               <span>Restore for All Users (All Devices)</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-emerald-600 text-white">All Users</span>
+              <span class="px-2 py-0.5 text-[10px] rounded-full bg-emerald-600 text-white shrink-0">All Users</span>
             </div>
             <p class="text-slate-600">Restores Dashboard totals &amp; today's bills across every connected mobile and desktop.</p>
           </button>
         </div>
 
-        <div class="pt-1 flex justify-end">
+        <div class="px-5 py-3.5 border-t border-slate-100 flex justify-end shrink-0 bg-slate-50/60">
           <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
         </div>
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function confirmClearDashboardView(scope = 'local') {
   const clearScope = scope === 'all' ? 'all' : 'local';
-  const syncedMs = getSyncedNow().getTime();
-  const clearMs = Math.max(Date.now(), syncedMs);
-  const nowIso = new Date(clearMs).toISOString();
+  const nowIso = getSyncedNow().toISOString();
 
   const curBills = getMergedBills({ includeHidden: true });
   const curBillIds = curBills.map(b => b && String(b.id || '').trim()).filter(Boolean);
@@ -664,7 +633,6 @@ function confirmClearDashboardView(scope = 'local') {
   closeFreshListDialog();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   if (clearScope === 'all') {
     syncWithGoogleSheet(
@@ -707,7 +675,7 @@ function restoreDashboardView(scope = 'auto') {
     state.settings.globalDashboardClearedAt = null;
     state.settings.globalDashboardClearedBillIds = [];
     state.settings.globalDashboardClearedPaymentIds = [];
-    state.settings.globalDashboardUpdatedAt = new Date().toISOString();
+    state.settings.globalDashboardUpdatedAt = getSyncedNow().toISOString();
     state.settings.localRestoreAfterGlobalAt = null;
   } else if (state.settings.globalDashboardClearedAt) {
     state.settings.localRestoreAfterGlobalAt = state.settings.globalDashboardClearedAt;
@@ -716,7 +684,6 @@ function restoreDashboardView(scope = 'auto') {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   if (restoreScope === 'all') {
     syncWithGoogleSheet(
@@ -749,62 +716,64 @@ function openDeleteBillModal(saleId) {
   const itemsSummary = (sale.items || []).map(it => `${escapeHtml(it.name)} × ${it.qty}`).join(', ') || 'No item lines';
 
   container.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="delete-bill-title">
-      <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
-        <button type="button" onclick="closeModal()" aria-label="Close modal" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1">
-          <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
-        </button>
-
-        <div class="flex items-start gap-3">
-          <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
-            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-5 h-5" aria-hidden="true"></i>')}
-          </div>
-          <div>
-            <h2 id="delete-bill-title" class="text-base font-bold text-slate-900">Delete or Remove Bill</h2>
-            <p class="text-xs text-slate-500 mt-0.5">${escapeHtml(sale.id)} • ${escapeHtml(sale.shopName)}</p>
-          </div>
-        </div>
-
-        <div class="bg-slate-50 rounded-xl border border-slate-200 p-3 text-xs space-y-1">
-          <div class="flex justify-between">
-            <span class="text-slate-500">Time (IST):</span>
-            <span class="font-medium text-slate-800">${escapeHtml(dtLabel)}</span>
-          </div>
-          <div class="flex justify-between">
-            <span class="text-slate-500">Products:</span>
-            <span class="font-medium text-slate-800 text-right">${itemsSummary}</span>
-          </div>
-          <div class="flex justify-between">
-            <span class="text-slate-500">Bill Total / Paid:</span>
-            <span class="font-bold text-slate-900">₹${formatCurrency(prodTotal)} / <span class="text-emerald-700">₹${formatCurrency(sale.amountPaid)}</span> (Net: ₹${formatCurrency(netPayable)})</span>
-          </div>
-        </div>
-
-        <div class="space-y-2 text-xs">
-          <button type="button" onclick="confirmDeleteBill('${safeJsArg(sale.id)}', 'permanent')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-100 transition space-y-1">
-            <div class="font-bold text-rose-900 flex items-center justify-between">
-              <span>Delete Bill &amp; Reverse Stock / Balance</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white">Full Delete</span>
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="delete-bill-title">
+      <div class="bg-white rounded-2xl w-[95vw] sm:w-full sm:max-w-md max-h-[90vh] flex flex-col overflow-hidden shadow-2xl relative">
+        <div class="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
+          <div class="flex items-start gap-3 min-w-0">
+            <div class="p-2.5 rounded-xl bg-rose-50 text-rose-600 shrink-0">
+              ${uiIcon('trash-2', 'w-5 h-5')}
             </div>
-            <p class="text-slate-600">Removes duplicate or mistaken bill from Dashboard, Sales Log &amp; Google Sheet, returns sold units to Daily Goods, and reverses shop due impact.</p>
-          </button>
-
-          <button type="button" onclick="confirmDeleteBill('${safeJsArg(sale.id)}', 'hide')" class="w-full text-left p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition space-y-1">
-            <div class="font-bold text-slate-800 flex items-center justify-between">
-              <span>Hide from Dashboard Only</span>
-              <span class="px-2 py-0.5 text-[10px] rounded-full bg-slate-200 text-slate-700">Keeps Sheet</span>
+            <div class="min-w-0">
+              <h2 id="delete-bill-title" class="text-base font-bold text-slate-900">Delete or Remove Bill</h2>
+              <p class="text-xs text-slate-500 mt-0.5 truncate">${escapeHtml(sale.id)} • ${escapeHtml(sale.shopName)}</p>
             </div>
-            <p class="text-slate-500">Removes only from Dashboard screen while leaving Google Sheet, Sales Log &amp; shop balances untouched.</p>
+          </div>
+          <button type="button" onclick="closeModal()" aria-label="Close modal" class="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg shrink-0">
+            ${uiIcon('x', 'w-5 h-5')}
           </button>
         </div>
 
-        <div class="pt-1 flex justify-end">
+        <div class="p-5 overflow-y-auto flex-1 space-y-4">
+          <div class="bg-slate-50 rounded-xl border border-slate-200 p-3 text-xs space-y-1.5">
+            <div class="flex justify-between gap-2">
+              <span class="text-slate-500 shrink-0">Time (IST):</span>
+              <span class="font-medium text-slate-800 text-right">${escapeHtml(dtLabel)}</span>
+            </div>
+            <div class="flex justify-between gap-2">
+              <span class="text-slate-500 shrink-0">Products:</span>
+              <span class="font-medium text-slate-800 text-right break-words">${itemsSummary}</span>
+            </div>
+            <div class="flex justify-between gap-2 tabular-nums">
+              <span class="text-slate-500 shrink-0">Bill Total / Paid:</span>
+              <span class="font-bold text-slate-900 text-right">₹${formatCurrency(prodTotal)} / <span class="text-emerald-700">₹${formatCurrency(sale.amountPaid)}</span> (Net: ₹${formatCurrency(netPayable)})</span>
+            </div>
+          </div>
+
+          <div class="space-y-2 text-xs">
+            <button type="button" onclick="confirmDeleteBill('${safeJsArg(sale.id)}', 'permanent')" class="w-full text-left p-3.5 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-100 transition space-y-1">
+              <div class="font-bold text-rose-900 flex items-center justify-between gap-2">
+                <span>Delete Bill &amp; Reverse Stock / Balance</span>
+                <span class="px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white shrink-0">Full Delete</span>
+              </div>
+              <p class="text-slate-600">Removes duplicate or mistaken bill from Dashboard, Sales Log &amp; Google Sheet, returns sold units to Daily Goods, and reverses shop due impact.</p>
+            </button>
+
+            <button type="button" onclick="confirmDeleteBill('${safeJsArg(sale.id)}', 'hide')" class="w-full text-left p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition space-y-1">
+              <div class="font-bold text-slate-800 flex items-center justify-between gap-2">
+                <span>Hide from Dashboard Only</span>
+                <span class="px-2 py-0.5 text-[10px] rounded-full bg-slate-200 text-slate-700 shrink-0">Keeps Sheet</span>
+              </div>
+              <p class="text-slate-500">Removes only from Dashboard screen while leaving Google Sheet, Sales Log &amp; shop balances untouched.</p>
+            </button>
+          </div>
+        </div>
+
+        <div class="px-5 py-3.5 border-t border-slate-100 flex justify-end shrink-0 bg-slate-50/60">
           <button type="button" onclick="closeModal()" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition">Cancel</button>
         </div>
       </div>
     </div>
   `;
-  if (window.lucide) window.lucide.createIcons();
 }
 
 function confirmDeleteBill(saleId, mode = 'permanent') {
@@ -824,7 +793,6 @@ function confirmDeleteBill(saleId, mode = 'permanent') {
     saveToStorage();
     closeModal();
     renderCurrentTab();
-    if (window.lucide) window.lucide.createIcons();
     showToast(`Bill ${cleanId} hidden from Dashboard (Google Sheet & Sales Log preserved).`);
     return true;
   }
@@ -862,7 +830,6 @@ function confirmDeleteBill(saleId, mode = 'permanent') {
   saveToStorage();
   closeModal();
   renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
 
   syncWithGoogleSheet(
     {
@@ -1014,33 +981,83 @@ function renderOverviewView() {
 
   return `
     <div class="space-y-6">
-      <!-- Quick Hero Banner -->
-      <div class="bg-gradient-to-r from-slate-900 to-blue-900 text-white rounded-2xl p-6 shadow-md flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-        <div>
-          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-500/20 text-blue-200 mb-2 border border-blue-400/30">
-            Wholesale Route Operations
-          </span>
-          <h1 class="text-2xl md:text-3xl font-bold tracking-tight">Mohana Traders Dashboard</h1>
-          <p class="text-slate-300 text-sm mt-1">Managing ${state.shops.length} customer shops, ${state.products.length} products &amp; daily vehicle dispatches across Tollgate, Samayapuram &amp; Manachanallur.</p>
+      <!-- KPI Metric Cards -->
+      <div id="dashboard-kpi-grid" class="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between min-w-0">
+          <div class="flex items-center justify-between text-slate-500 mb-2 gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Today's Sales</span>
+            <div class="p-2 bg-blue-50 text-blue-600 rounded-lg shrink-0">
+              ${uiIcon('trending-up', 'w-5 h-5')}
+            </div>
+          </div>
+          <div>
+            <div class="text-xl sm:text-2xl font-bold tabular-nums text-slate-900">₹${formatCurrency(todayRevenue)}</div>
+            <div class="text-xs text-slate-500 mt-1">${todaySalesList.length} orders delivered today</div>
+          </div>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button type="button" onclick="openQuickSale()" class="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl shadow transition transform active:scale-95">
-            <i data-lucide="plus-circle" class="w-5 h-5"></i>
-            <span>New Delivery Bill</span>
-          </button>
-          <button type="button" onclick="switchTab('daily-goods')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            <i data-lucide="truck" class="w-5 h-5"></i>
-            <span>Daily Goods</span>
-          </button>
-          <button type="button" onclick="switchTab('sales-log')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            <i data-lucide="clipboard-list" class="w-5 h-5"></i>
-            <span>Sales Log</span>
-          </button>
-          <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white font-medium px-4 py-2.5 rounded-xl border border-white/20 transition">
-            <i data-lucide="building" class="w-5 h-5"></i>
-            <span>Suppliers</span>
-          </button>
+
+        <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between min-w-0">
+          <div class="flex items-center justify-between text-slate-500 mb-2 gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Cash Collected</span>
+            <div class="p-2 bg-emerald-50 text-emerald-600 rounded-lg shrink-0">
+              ${uiIcon('check-circle-2', 'w-5 h-5')}
+            </div>
+          </div>
+          <div>
+            <div class="text-xl sm:text-2xl font-bold tabular-nums text-emerald-600">₹${formatCurrency(todayCash)}</div>
+            <div class="text-xs text-slate-500 mt-1">
+              ${todayDueCollected > 0
+                ? `Bills: ₹${formatCurrency(todayBillCash)} + Dues: ₹${formatCurrency(todayDueCollected)}`
+                : 'Paid in cash / UPI'}
+            </div>
+          </div>
         </div>
+
+        <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between min-w-0">
+          <div class="flex items-center justify-between text-slate-500 mb-2 gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Total Customer Dues</span>
+            <div class="p-2 bg-amber-50 text-amber-600 rounded-lg shrink-0">
+              ${uiIcon('wallet', 'w-5 h-5')}
+            </div>
+          </div>
+          <div>
+            <div class="text-xl sm:text-2xl font-bold tabular-nums text-amber-600">₹${formatCurrency(todayOutstanding)}</div>
+            <div class="text-xs text-slate-500 mt-1">Today's pending balance</div>
+          </div>
+        </div>
+
+        <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between min-w-0">
+          <div class="flex items-center justify-between text-slate-500 mb-2 gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wider">Active Shops</span>
+            <div class="p-2 bg-purple-50 text-purple-600 rounded-lg shrink-0">
+              ${uiIcon('store', 'w-5 h-5')}
+            </div>
+          </div>
+          <div>
+            <div class="text-xl sm:text-2xl font-bold tabular-nums text-slate-900">${state.shops.length}</div>
+            <div class="text-xs text-slate-500 mt-1">3 Distribution Routes</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quick Action Bar -->
+      <div id="dashboard-quick-actions" class="grid grid-cols-2 sm:flex sm:flex-wrap gap-2.5 sm:gap-3">
+        <button type="button" onclick="openQuickSale()" class="sm:flex-1 inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 sm:py-3 rounded-xl shadow-sm transition active:scale-95 text-xs sm:text-sm min-h-[44px] whitespace-nowrap">
+          ${uiIcon('plus-circle', 'w-4 h-4 sm:w-5 sm:h-5 shrink-0')}
+          <span>New Delivery Bill</span>
+        </button>
+        <button type="button" onclick="switchTab('daily-goods')" class="sm:flex-1 inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200/90 font-semibold px-4 py-2.5 sm:py-3 rounded-xl shadow-sm transition active:scale-95 text-xs sm:text-sm min-h-[44px] whitespace-nowrap">
+          ${uiIcon('truck', 'w-4 h-4 sm:w-5 sm:h-5 text-blue-600 shrink-0')}
+          <span>Daily Goods</span>
+        </button>
+        <button type="button" onclick="switchTab('sales-log')" class="sm:flex-1 inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200/90 font-semibold px-4 py-2.5 sm:py-3 rounded-xl shadow-sm transition active:scale-95 text-xs sm:text-sm min-h-[44px] whitespace-nowrap">
+          ${uiIcon('clipboard-list', 'w-4 h-4 sm:w-5 sm:h-5 text-indigo-600 shrink-0')}
+          <span>Sales Log</span>
+        </button>
+        <button type="button" onclick="switchTab('suppliers')" class="sm:flex-1 inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200/90 font-semibold px-4 py-2.5 sm:py-3 rounded-xl shadow-sm transition active:scale-95 text-xs sm:text-sm min-h-[44px] whitespace-nowrap">
+          ${uiIcon('building', 'w-4 h-4 sm:w-5 sm:h-5 text-slate-600 shrink-0')}
+          <span>Suppliers</span>
+        </button>
       </div>
 
       ${(typeof isSharedSessionEnabled === 'function' && isSharedSessionEnabled()) ? `
@@ -1083,69 +1100,10 @@ function renderOverviewView() {
         </div>
       ` : ''}
 
-      <!-- KPI Metric Cards -->
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
-          <div class="flex items-center justify-between text-slate-500 mb-2">
-            <span class="text-xs font-semibold uppercase tracking-wider">Today's Sales</span>
-            <div class="p-2 bg-blue-50 text-blue-600 rounded-lg">
-              <i data-lucide="trending-up" class="w-5 h-5"></i>
-            </div>
-          </div>
-          <div>
-            <div class="text-2xl md:text-3xl font-bold text-slate-900">₹${formatCurrency(todayRevenue)}</div>
-            <div class="text-xs text-slate-500 mt-1">${todaySalesList.length} orders delivered today</div>
-          </div>
-        </div>
-
-        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
-          <div class="flex items-center justify-between text-slate-500 mb-2">
-            <span class="text-xs font-semibold uppercase tracking-wider">Cash Collected</span>
-            <div class="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
-              <i data-lucide="check-circle-2" class="w-5 h-5"></i>
-            </div>
-          </div>
-          <div>
-            <div class="text-2xl md:text-3xl font-bold text-emerald-600">₹${formatCurrency(todayCash)}</div>
-            <div class="text-xs text-slate-500 mt-1">
-              ${todayDueCollected > 0
-                ? `Bills: ₹${formatCurrency(todayBillCash)} + Dues: ₹${formatCurrency(todayDueCollected)}`
-                : 'Paid in cash / UPI'}
-            </div>
-          </div>
-        </div>
-
-        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
-          <div class="flex items-center justify-between text-slate-500 mb-2">
-            <span class="text-xs font-semibold uppercase tracking-wider">Total Customer Dues</span>
-            <div class="p-2 bg-amber-50 text-amber-600 rounded-lg">
-              <i data-lucide="wallet" class="w-5 h-5"></i>
-            </div>
-          </div>
-          <div>
-            <div class="text-2xl md:text-3xl font-bold text-amber-600">₹${formatCurrency(todayOutstanding)}</div>
-            <div class="text-xs text-slate-500 mt-1">Today's pending balance</div>
-          </div>
-        </div>
-
-        <div class="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
-          <div class="flex items-center justify-between text-slate-500 mb-2">
-            <span class="text-xs font-semibold uppercase tracking-wider">Active Shops</span>
-            <div class="p-2 bg-purple-50 text-purple-600 rounded-lg">
-              <i data-lucide="store" class="w-5 h-5"></i>
-            </div>
-          </div>
-          <div>
-            <div class="text-2xl md:text-3xl font-bold text-slate-900">${state.shops.length}</div>
-            <div class="text-xs text-slate-500 mt-1">3 Distribution Routes</div>
-          </div>
-        </div>
-      </div>
-
       <!-- Route Cards Breakdown -->
       <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm">
         <h2 class="text-base font-bold text-slate-900 mb-4 flex items-center gap-2">
-          <i data-lucide="map-pin" class="w-5 h-5 text-blue-600"></i>
+          ${uiIcon('map-pin', 'w-5 h-5 text-blue-600')}
           <span>Delivery Route Performance</span>
         </h2>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1155,14 +1113,14 @@ function renderOverviewView() {
                 <span class="font-bold text-slate-900 text-base">${escapeHtml(route)}</span>
                 <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800">${stats.count} Shops</span>
               </div>
-              <div class="space-y-1.5 text-xs text-slate-600">
+              <div class="space-y-1.5 text-xs text-slate-600 tabular-nums">
                 <div class="flex justify-between">
                   <span>Today's Dispatched:</span>
-                  <span class="font-semibold text-slate-900">₹${formatCurrency(stats.sales)}</span>
+                  <span class="font-semibold text-slate-900 whitespace-nowrap">₹${formatCurrency(stats.sales)}</span>
                 </div>
                 <div class="flex justify-between">
                   <span>Outstanding Credit:</span>
-                  <span class="font-semibold text-amber-600">₹${formatCurrency(stats.balance)}</span>
+                  <span class="font-semibold text-amber-600 whitespace-nowrap">₹${formatCurrency(stats.balance)}</span>
                 </div>
               </div>
               <button type="button" onclick="filterRouteAndOpenShops('${safeJsArg(route)}')" class="mt-3 w-full py-1.5 text-xs font-medium text-blue-600 hover:text-blue-800 bg-white border border-slate-200 rounded-lg transition text-center">
@@ -1174,14 +1132,37 @@ function renderOverviewView() {
       </div>
 
       <!-- Daily Fresh Bills & Recent Bills Activity -->
-      <div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-4">
-        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+      <div id="home-bills-section">
+        ${renderHomeBillsSectionHtml()}
+      </div>
+    </div>
+  `;
+}
+
+function renderHomeBillsSectionHtml() {
+  const syncedNow = getSyncedNow();
+  const dashCleared = isDashboardCleared();
+  const activeBillsView = state.homeBillsView === 'recent' ? 'recent' : 'daily';
+  const dailyBills = getDailyFreshBills();
+  const recentBills = getRecentBills();
+  const recentTotalCount = getMergedBills({ respectRecentReset: true, respectDashboardClear: true }).length;
+  const earlierTodayCount = getEarlierTodayBillsCount();
+  const displayedBills = activeBillsView === 'daily' ? dailyBills : recentBills;
+  const displayedTotal = roundMoney(displayedBills.reduce((acc, s) => acc + getBillProductSales(s), 0));
+  const resetDt = state.settings.dailyListResetAt ? parseFlexibleDate(state.settings.dailyListResetAt) : null;
+  const resetTimeLabel = resetDt && isSameCalendarDay(resetDt, syncedNow)
+    ? formatTimeIST(resetDt)
+    : null;
+
+  return `
+      <div class="bg-white rounded-2xl border border-slate-200/80 p-4 sm:p-5 shadow-sm space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h2 id="home-bills-heading" class="text-base font-bold text-slate-900 flex items-center gap-2">
-              <i data-lucide="receipt" class="w-5 h-5 text-emerald-600"></i>
+              ${uiIcon('receipt', 'w-5 h-5 text-emerald-600')}
               <span>${activeBillsView === 'daily' ? 'Daily Bills (Fresh List)' : 'Recent Delivery Bills'}</span>
             </h2>
-            <p class="text-xs text-slate-500 mt-0.5">
+            <p class="text-xs text-slate-500 mt-0.5 tabular-nums">
               ${activeBillsView === 'daily'
                 ? (resetTimeLabel
                     ? `Fresh daily list started at ${escapeHtml(resetTimeLabel)} • ${dailyBills.length} bills (₹${formatCurrency(displayedTotal)})`
@@ -1194,22 +1175,17 @@ function renderOverviewView() {
             <div class="bills-tablist" role="tablist" aria-label="Bills list view">
               <button type="button" role="tab" id="tab-bills-daily" class="bills-tab" aria-selected="${activeBillsView === 'daily'}" tabindex="${activeBillsView === 'daily' ? '0' : '-1'}" onclick="setHomeBillsView('daily')" onkeydown="handleBillsTabKeydown(event)">
                 <span>Fresh List (Daily)</span>
-                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${dailyBills.length}</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700 tabular-nums">${dailyBills.length}</span>
               </button>
               <button type="button" role="tab" id="tab-bills-recent" class="bills-tab" aria-selected="${activeBillsView === 'recent'}" tabindex="${activeBillsView === 'recent' ? '0' : '-1'}" onclick="setHomeBillsView('recent')" onkeydown="handleBillsTabKeydown(event)">
                 <span>Recent List</span>
-                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700">${recentTotalCount}</span>
+                <span class="px-1.5 py-0.5 text-[11px] rounded-full bg-white border border-slate-200 text-slate-700 tabular-nums">${recentTotalCount}</span>
               </button>
             </div>
 
-            <button type="button" onclick="openFreshListDialog()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs shadow-sm transition active:scale-95">
-              <i data-lucide="sparkles" class="w-4 h-4 text-emerald-400"></i>
+            <button type="button" onclick="openFreshListDialog()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs shadow-sm transition active:scale-95 whitespace-nowrap">
+              ${uiIcon('sparkles', 'w-4 h-4 text-emerald-400')}
               <span>Make Fresh List</span>
-            </button>
-
-            <button type="button" onclick="openClearDashboardDialog()" title="Clear Dashboard for Current User or All Users without erasing Google Sheet data" class="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold rounded-xl text-xs transition active:scale-95">
-              ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-4 h-4" aria-hidden="true"></i>')}
-              <span>Clear Dashboard</span>
             </button>
           </div>
         </div>
@@ -1217,7 +1193,7 @@ function renderOverviewView() {
         <div role="tabpanel" aria-labelledby="${activeBillsView === 'daily' ? 'tab-bills-daily' : 'tab-bills-recent'}" tabindex="0">
           ${displayedBills.length === 0 ? `
             <div class="text-center py-10 text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/50 px-4">
-              <i data-lucide="shopping-bag" class="w-10 h-10 mx-auto mb-2 opacity-50 text-slate-400"></i>
+              ${uiIcon('shopping-bag', 'w-10 h-10 mx-auto mb-2 opacity-50 text-slate-400')}
               <p class="text-sm font-medium text-slate-700">
                 ${activeBillsView === 'daily'
                   ? 'Fresh daily bills list is empty and ready for today.'
@@ -1250,69 +1226,70 @@ function renderOverviewView() {
               </div>
             </div>
           ` : `
-            <div class="table-wrapper bills-table-wrapper" tabindex="0" role="region" aria-labelledby="home-bills-heading">
-              <table id="home-bills-table">
-                <caption class="visually-hidden">${activeBillsView === 'daily' ? 'Daily fresh delivery bills list' : 'Recent delivery bills list'}</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Shop Name</th>
-                    <th scope="col">Date &amp; Time</th>
-                    <th scope="col">Route</th>
-                    <th scope="col">Items</th>
-                    <th scope="col">Total (₹)</th>
-                    <th scope="col">Net Payable (₹)</th>
-                    <th scope="col">Paid (₹)</th>
-                    <th scope="col">Balance Left (₹)</th>
-                    <th scope="col">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${displayedBills.map(sale => {
-                    const bShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
-                    const bLandmark = sale.landmark || (bShop && bShop.landmark) || '';
-                    const prodTotal = getBillProductSales(sale);
-                    const netTotal = roundMoney(sale.totalAmount);
-                    return `
+            <div class="overflow-x-auto -mx-3 px-3 sm:mx-0 sm:px-0">
+              <div class="table-wrapper bills-table-wrapper" tabindex="0" role="region" aria-labelledby="home-bills-heading">
+                <table id="home-bills-table">
+                  <caption class="visually-hidden">${activeBillsView === 'daily' ? 'Daily fresh delivery bills list' : 'Recent delivery bills list'}</caption>
+                  <thead>
                     <tr>
-                      <th scope="row" class="font-semibold text-slate-900">
-                        <div>${escapeHtml(sale.shopName)}</div>
-                        ${bLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(bLandmark)}</div>` : ''}
-                      </th>
-                      <td class="text-slate-500 text-xs">${(() => {
-                        const dt = parseFlexibleDate(sale.date);
-                        return dt ? escapeHtml(formatShortDateTimeIST(dt)) : escapeHtml(sale.displayDate || sale.date || '');
-                      })()}</td>
-                      <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(sale.area || 'Tollgate')}</span></td>
-                      <td class="text-xs text-slate-600">${sale.items ? sale.items.length : 0} items</td>
-                      <td class="font-bold text-slate-900">₹${formatCurrency(prodTotal)}</td>
-                      <td class="font-semibold text-blue-700">₹${formatCurrency(netTotal)}</td>
-                      <td class="font-semibold text-emerald-600">₹${formatCurrency(sale.amountPaid)}</td>
-                      <td class="font-semibold ${(Number(sale.remainingBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
-                        ₹${formatCurrency(sale.remainingBalance)}
-                      </td>
-                      <td>
-                        <div class="flex items-center gap-1.5">
-                          <button type="button" onclick="viewReceipt('${safeJsArg(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
-                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.printer : '<i data-lucide="printer" class="w-4 h-4" aria-hidden="true"></i>')}
-                          </button>
-                          <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
-                            ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : '<i data-lucide="share-2" class="w-4 h-4" aria-hidden="true"></i>')}
-                          </button>
-                          <button type="button" onclick="openDeleteBillModal('${safeJsArg(sale.id)}')" title="Delete Bill" aria-label="Delete bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-rose-50 text-rose-600 rounded-lg">
-                            ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : '<i data-lucide="trash-2" class="w-4 h-4" aria-hidden="true"></i>')}
-                          </button>
-                        </div>
-                      </td>
+                      <th scope="col">Shop Name</th>
+                      <th scope="col">Date &amp; Time</th>
+                      <th scope="col">Route</th>
+                      <th scope="col">Items</th>
+                      <th scope="col">Total (₹)</th>
+                      <th scope="col">Net Payable (₹)</th>
+                      <th scope="col">Paid (₹)</th>
+                      <th scope="col">Balance Left (₹)</th>
+                      <th scope="col">Action</th>
                     </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    ${displayedBills.map(sale => {
+                      const bShop = resolveMatchingShop(sale.shopName, sale.area, sale.shopKey, sale.landmark);
+                      const bLandmark = sale.landmark || (bShop && bShop.landmark) || '';
+                      const prodTotal = getBillProductSales(sale);
+                      const netTotal = roundMoney(sale.totalAmount);
+                      return `
+                      <tr>
+                        <th scope="row" class="font-semibold text-slate-900">
+                          <div>${escapeHtml(sale.shopName)}</div>
+                          ${bLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(bLandmark)}</div>` : ''}
+                        </th>
+                        <td class="text-slate-500 text-xs whitespace-nowrap">${(() => {
+                          const dt = parseFlexibleDate(sale.date);
+                          return dt ? escapeHtml(formatShortDateTimeIST(dt)) : escapeHtml(sale.displayDate || sale.date || '');
+                        })()}</td>
+                        <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium whitespace-nowrap">${escapeHtml(sale.area || 'Tollgate')}</span></td>
+                        <td class="text-xs text-slate-600 whitespace-nowrap tabular-nums">${sale.items ? sale.items.length : 0} items</td>
+                        <td class="font-bold text-slate-900 whitespace-nowrap tabular-nums">₹${formatCurrency(prodTotal)}</td>
+                        <td class="font-semibold text-blue-700 whitespace-nowrap tabular-nums">₹${formatCurrency(netTotal)}</td>
+                        <td class="font-semibold text-emerald-600 whitespace-nowrap tabular-nums">₹${formatCurrency(sale.amountPaid)}</td>
+                        <td class="font-semibold whitespace-nowrap tabular-nums ${(Number(sale.remainingBalance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">
+                          ₹${formatCurrency(sale.remainingBalance)}
+                        </td>
+                        <td>
+                          <div class="flex items-center gap-2">
+                            <button type="button" onclick="viewReceipt('${safeJsArg(sale.id)}')" title="Print/View Bill" aria-label="Print bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-slate-100 text-blue-600 rounded-lg">
+                              ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.printer : uiIcon('printer', 'w-4 h-4'))}
+                            </button>
+                            <button type="button" onclick="shareViaWhatsApp('${safeJsArg(sale.id)}')" title="Share WhatsApp Bill" aria-label="Share WhatsApp bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-emerald-50 text-emerald-600 rounded-lg">
+                              ${(typeof UI_ICONS !== 'undefined' ? UI_ICONS.share : uiIcon('share-2', 'w-4 h-4'))}
+                            </button>
+                            <button type="button" onclick="openDeleteBillModal('${safeJsArg(sale.id)}')" title="Delete Bill" aria-label="Delete bill for ${escapeHtml(sale.shopName)}" class="p-2 hover:bg-rose-50 text-rose-600 rounded-lg">
+                              ${(typeof UI_ICONS !== 'undefined' && UI_ICONS.trash ? UI_ICONS.trash : uiIcon('trash-2', 'w-4 h-4'))}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
             </div>
           `}
         </div>
       </div>
-    </div>
   `;
 }
 
@@ -1435,12 +1412,12 @@ function renderSalesLogView() {
           <p class="text-sm text-slate-500">Complete product-level breakdown synced with the Google Sheet <code>SALES LOG</code> (Product Total vs Net Payable separated).</p>
         </div>
         <button type="button" onclick="exportSalesCSV()" class="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2.5 rounded-xl text-sm shadow transition">
-          <i data-lucide="download" class="w-4 h-4"></i>
+          ${uiIcon('download', 'w-4 h-4')}
           <span>Export Sales CSV</span>
         </button>
       </div>
 
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 tabular-nums">
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Log Entries</div>
           <div id="sales-log-stat-count" class="text-xl font-bold text-slate-900 mt-1">${filteredRows.length}</div>
@@ -1451,7 +1428,7 @@ function renderSalesLogView() {
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Total Sales / Paid</div>
-          <div id="sales-log-stat-amt" class="text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
+          <div id="sales-log-stat-amt" class="text-base sm:text-lg font-bold text-emerald-600 mt-1">₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}</div>
         </div>
         <div class="bg-white p-4 rounded-xl border border-slate-200">
           <div class="text-xs text-slate-500 font-semibold uppercase">Total Balance</div>
@@ -1460,16 +1437,16 @@ function renderSalesLogView() {
       </div>
 
       <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row gap-3 justify-between items-center">
-        <div class="flex flex-wrap gap-1 text-xs w-full md:w-auto">
+        <div class="flex flex-wrap gap-1.5 text-xs w-full md:w-auto">
           ${['All', 'Tollgate', 'Samayapuram', 'Manachanallur'].map(r => `
-            <button type="button" onclick="setSalesLogRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${route === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+            <button type="button" data-sl-route="${escapeHtml(r)}" onclick="setSalesLogRoute('${safeJsArg(r)}')" class="px-3 py-1.5 rounded-lg font-semibold transition ${route === r ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
               ${escapeHtml(r)}
             </button>
           `).join('')}
         </div>
         <div class="relative w-full md:w-80">
-          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none"></i>
-          <input type="text" id="sales-log-search" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, landmark, bill #, item..." aria-label="Search sales log" class="w-full pl-9 pr-8 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
+          ${uiIcon('search', 'w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none')}
+          <input type="text" id="sales-log-search" value="${escapeHtml(state.salesLogQuery || '')}" oninput="filterSalesLog(this.value)" placeholder="Search shop, landmark, bill #, item..." aria-label="Search sales log" class="w-full pl-9 pr-8 py-2 text-base sm:text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500">
           <button type="button" id="sales-log-search-clear" onclick="filterSalesLog('')" aria-label="Clear sales log search" class="${state.salesLogQuery ? '' : 'hidden '}absolute right-1 top-1 px-2 py-1 text-slate-400 hover:text-slate-700 text-xs font-bold">&times;</button>
         </div>
       </div>
@@ -1507,8 +1484,9 @@ function renderSalesLogTableHtml(filteredRows) {
     `;
   }
   return `
-    <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
-      <table id="sales-log-table">
+    <div class="overflow-x-auto -mx-3 px-3 sm:mx-0 sm:px-0">
+      <div class="table-wrapper sales-log-wrapper" tabindex="0" role="region" aria-label="Sales Log Table">
+        <table id="sales-log-table">
         <caption class="visually-hidden">Detailed 12-column Sales Log</caption>
         <thead>
           <tr>
@@ -1537,44 +1515,43 @@ function renderSalesLogTableHtml(filteredRows) {
             return `
             <tr>
               <td class="text-xs text-slate-500 whitespace-nowrap">${escapeHtml(formatDateTimeIST(r.date) || r.date || '')}</td>
-              <td class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(r.id)}</td>
+              <td class="font-mono text-xs font-semibold text-slate-700 whitespace-nowrap">${escapeHtml(r.id)}</td>
               <th scope="row" class="font-bold text-slate-900">
                 <div>${escapeHtml(r.shopName)}</div>
                 ${rLandmark ? `<div class="text-[11px] font-normal text-slate-500">${escapeHtml(rLandmark)}</div>` : ''}
               </th>
-              <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium">${escapeHtml(r.area)}</span></td>
+              <td><span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700 font-medium whitespace-nowrap">${escapeHtml(r.area)}</span></td>
               <td class="font-semibold text-slate-900">${escapeHtml(r.productName)}</td>
-              <td class="font-bold text-blue-600">${r.qty}</td>
-              <td class="font-semibold text-slate-700">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
-              <td class="font-bold text-slate-900">₹${formatCurrency(r.total)}</td>
-              <td class="font-semibold text-blue-700">${netLabel}</td>
-              <td class="font-semibold text-emerald-600">₹${formatCurrency(r.amountPaid)}</td>
-              <td class="font-semibold ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
-              <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold">${escapeHtml(r.cashType || 'Cash')}</span></td>
+              <td class="font-bold text-blue-600 whitespace-nowrap tabular-nums">${r.qty}</td>
+              <td class="font-semibold text-slate-700 whitespace-nowrap tabular-nums">${r.remainingStock === '' ? '—' : escapeHtml(r.remainingStock)}</td>
+              <td class="font-bold text-slate-900 whitespace-nowrap tabular-nums">₹${formatCurrency(r.total)}</td>
+              <td class="font-semibold text-blue-700 whitespace-nowrap tabular-nums">${netLabel}</td>
+              <td class="font-semibold text-emerald-600 whitespace-nowrap tabular-nums">₹${formatCurrency(r.amountPaid)}</td>
+              <td class="font-semibold whitespace-nowrap tabular-nums ${(Number(r.balance) || 0) > 0 ? 'text-amber-600' : 'text-slate-500'}">₹${formatCurrency(r.balance)}</td>
+              <td><span class="px-2 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-semibold whitespace-nowrap">${escapeHtml(r.cashType || 'Cash')}</span></td>
             </tr>
             `;
           }).join('')}
         </tbody>
       </table>
+      </div>
     </div>
   `;
 }
 
-function setSalesLogRoute(route) {
-  state.salesLogRoute = route || 'All';
-  renderCurrentTab();
-  if (window.lucide) window.lucide.createIcons();
-}
-
-function filterSalesLog(val) {
-  state.salesLogQuery = val || '';
+function refreshSalesLogDOM() {
+  const activeRoute = state.salesLogRoute || 'All';
+  document.querySelectorAll('[data-sl-route]').forEach(btn => {
+    const isMatch = btn.getAttribute('data-sl-route') === activeRoute;
+    btn.className = `px-3 py-1.5 rounded-lg font-semibold transition ${isMatch ? 'bg-blue-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`;
+  });
   const input = document.getElementById('sales-log-search');
-  if (input && input.value !== state.salesLogQuery) {
-    input.value = state.salesLogQuery;
+  if (input && input.value !== (state.salesLogQuery || '')) {
+    input.value = state.salesLogQuery || '';
   }
   const clearBtn = document.getElementById('sales-log-search-clear');
   if (clearBtn && clearBtn.classList) {
-    clearBtn.classList.toggle('hidden', !state.salesLogQuery);
+    clearBtn.classList.toggle('hidden', !(state.salesLogQuery || ''));
   }
   const wrap = document.getElementById('sales-log-table-wrap');
   if (wrap) {
@@ -1592,13 +1569,24 @@ function filterSalesLog(val) {
     if (aEl) aEl.textContent = `₹${formatCurrency(totalAmount)} / ₹${formatCurrency(totalPaid)}`;
     if (bEl) bEl.textContent = `₹${formatCurrency(totalBalance)}`;
     wrap.innerHTML = renderSalesLogTableHtml(filteredRows);
-    return;
+    return true;
   }
+  return false;
+}
+
+function setSalesLogRoute(route) {
+  state.salesLogRoute = route || 'All';
+  if (refreshSalesLogDOM()) return;
+  renderCurrentTab();
+}
+
+function filterSalesLog(val) {
+  state.salesLogQuery = val || '';
+  if (refreshSalesLogDOM()) return;
   renderCurrentTab();
   const refocused = document.querySelector('#main-content input[aria-label="Search sales log"]');
   if (refocused) {
     refocused.focus();
     refocused.setSelectionRange(refocused.value.length, refocused.value.length);
   }
-  if (window.lucide) window.lucide.createIcons();
 }

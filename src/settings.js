@@ -26,7 +26,7 @@ function renderSettingsView() {
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div class="flex items-center gap-3">
             <div class="p-2.5 bg-indigo-50 text-indigo-600 rounded-xl">
-              <i data-lucide="zap" class="w-6 h-6"></i>
+              ${uiIcon('zap', 'w-6 h-6')}
             </div>
             <div>
               <h2 class="font-bold text-slate-900 text-base">Real-Time Shared Session (Fast Cross-Device Cache + Thread Lock)</h2>
@@ -42,7 +42,7 @@ function renderSettingsView() {
           </button>
         </div>
 
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        <div class="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
           <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
             <span class="block text-[10px] font-semibold text-slate-400 uppercase">Sync Mode</span>
             <span class="font-bold text-slate-900 mt-0.5 block">${(state.settings && state.settings.sharedSessionEnabled) ? 'Shared Live Session' : 'Direct Sheet Sync'}</span>
@@ -63,32 +63,32 @@ function renderSettingsView() {
 
         <div class="flex flex-wrap gap-2">
           <button type="button" id="flush-shared-session-btn" onclick="flushSharedSessionToSheet({ interactive: true })" class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs shadow-sm transition">
-            <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
+            ${uiIcon('upload-cloud', 'w-3.5 h-3.5')}
             <span>Commit Session to Google Sheet${(Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) > 0 ? ` (${Number(state.settings.sharedSessionDirtyCount)})` : ''}</span>
           </button>
           <button type="button" onclick="refreshSharedSessionFromSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs transition">
-            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            ${uiIcon('refresh-cw', 'w-3.5 h-3.5')}
             <span>Merge Manual Sheet Edits into Session</span>
           </button>
         </div>
       </div>
 
       <!-- Google Sheet Connection Box -->
-      <div class="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-5">
-        <div class="flex items-center justify-between border-b border-slate-100 pb-3">
-          <div class="flex items-center gap-3">
-            <div class="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl">
-              <i data-lucide="sheet" class="w-6 h-6"></i>
+      <div class="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl shrink-0">
+              ${uiIcon('sheet', 'w-6 h-6')}
             </div>
-            <div>
+            <div class="min-w-0">
               <h2 class="font-bold text-slate-900 text-base">Google Apps Script Web App Connection</h2>
-              <p class="text-xs text-slate-500">
+              <p class="text-xs text-slate-500 truncate">
                 Connected Sheet:
                 <a href="${escapeHtml(state.settings.liveSheetUrl || 'https://docs.google.com/spreadsheets/d/1u9BbW_vLrfQjLHIAyip1OVaI9PT7qIim5NB2po3pXq0/edit')}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-semibold">${escapeHtml(state.settings.liveSheetName || 'Mohana traders (Google Sheet)')}</a>
               </p>
             </div>
           </div>
-          <span id="settings-status-pill" class="px-3 py-1 rounded-full text-xs font-bold ${
+          <span id="settings-status-pill" class="self-start sm:self-auto px-3 py-1 rounded-full text-xs font-bold whitespace-nowrap ${
             state.syncStatus === 'online'
               ? 'bg-emerald-100 text-emerald-800'
               : state.syncStatus === 'error' || blockingCount > 0
@@ -131,7 +131,7 @@ function renderSettingsView() {
         <div class="space-y-3">
           <label for="google-sheet-url-input" class="block text-xs font-bold text-slate-700">Google Apps Script Web App URL</label>
           <div class="flex flex-col sm:flex-row gap-2">
-            <input type="url" id="google-sheet-url-input" value="${escapeHtml(state.settings.googleSheetUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono">
+            <input type="url" id="google-sheet-url-input" value="${escapeHtml(state.settings.googleSheetUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 min-w-0 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-base sm:text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono">
             <button type="button" onclick="saveAndTestConnection()" class="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs shadow transition whitespace-nowrap">
               Save &amp; Test Connection
             </button>
@@ -141,19 +141,19 @@ function renderSettingsView() {
 
         <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
           <button type="button" onclick="syncAllFromSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 font-semibold rounded-lg text-xs hover:bg-emerald-100 transition">
-            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            ${uiIcon('refresh-cw', 'w-3.5 h-3.5')}
             <span>Pull Latest from Sheet</span>
           </button>
           <button type="button" onclick="pushAllToSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 font-semibold rounded-lg text-xs hover:bg-blue-100 transition">
-            <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
+            ${uiIcon('upload-cloud', 'w-3.5 h-3.5')}
             <span>Push All Local Data to Sheet</span>
           </button>
           <button type="button" onclick="setupSheetHeadersInGoogleSheet()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-purple-50 text-purple-700 font-semibold rounded-lg text-xs hover:bg-purple-100 transition">
-            <i data-lucide="columns-3" class="w-3.5 h-3.5"></i>
+            ${uiIcon('columns-3', 'w-3.5 h-3.5')}
             <span>Fix / Setup Sheet Column Names</span>
           </button>
           <button type="button" onclick="switchTab('suppliers')" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-200 transition">
-            <i data-lucide="building" class="w-3.5 h-3.5"></i>
+            ${uiIcon('building', 'w-3.5 h-3.5')}
             <span>Suppliers (${(state.suppliers || []).length})</span>
           </button>
         </div>
@@ -162,7 +162,7 @@ function renderSettingsView() {
       <!-- Free WhatsApp Messaging & PDF Guide -->
       <div class="bg-emerald-50/60 p-6 rounded-2xl border border-emerald-200/80 space-y-3">
         <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
-          <i data-lucide="message-circle" class="w-4 h-4 text-emerald-600"></i>
+          ${uiIcon('message-circle', 'w-4 h-4 text-emerald-600')}
           <span>Free ₹0.00 WhatsApp PDF Billing &amp; Due Reminder Workflow</span>
         </h3>
         <ul class="list-disc list-inside space-y-1 text-xs text-slate-700">
@@ -175,7 +175,7 @@ function renderSettingsView() {
       <!-- Deployment Guide Box (Collapsible) -->
       <details class="bg-slate-50 p-5 rounded-2xl border border-slate-200/80">
         <summary class="cursor-pointer font-bold text-slate-900 text-sm flex items-center gap-2 select-none">
-          <i data-lucide="help-circle" class="w-4 h-4 text-blue-600"></i>
+          ${uiIcon('help-circle', 'w-4 h-4 text-blue-600')}
           <span>How to connect or update your Google Sheet script (Setup Steps)</span>
         </summary>
         <ol class="list-decimal list-inside space-y-1.5 text-xs text-slate-600 mt-3 pt-3 border-t border-slate-200/70">
@@ -191,20 +191,20 @@ function renderSettingsView() {
       <!-- Local Backup & Export -->
       <div class="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-4">
         <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
-          <i data-lucide="database" class="w-4 h-4 text-purple-600"></i>
+          ${uiIcon('database', 'w-4 h-4 text-purple-600')}
           <span>Local Backup &amp; Data Export</span>
         </h3>
         <div class="flex flex-wrap gap-2">
           <button type="button" onclick="exportJSONBackup()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-200 transition">
-            <i data-lucide="download" class="w-3.5 h-3.5"></i>
+            ${uiIcon('download', 'w-3.5 h-3.5')}
             <span>Export Full JSON Backup</span>
           </button>
           <button type="button" onclick="exportSalesCSV()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-200 transition">
-            <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
+            ${uiIcon('file-spreadsheet', 'w-3.5 h-3.5')}
             <span>Export Sales CSV</span>
           </button>
           <button type="button" onclick="exportShopsCSV()" class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 text-slate-700 font-semibold rounded-lg text-xs hover:bg-slate-200 transition">
-            <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+            ${uiIcon('file-text', 'w-3.5 h-3.5')}
             <span>Export Shops Balance CSV</span>
           </button>
         </div>

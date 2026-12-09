@@ -11,6 +11,9 @@
 /* Base resets & typography */
 html {
   scroll-padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+  overflow-x: hidden;
+  overflow-x: clip;
+  max-width: 100%;
 }
 
 body {
@@ -19,6 +22,26 @@ body {
   background-color: #f8fafc;
   color: #1e293b;
   overflow-wrap: break-word;
+  overflow-x: hidden;
+  overflow-x: clip;
+  max-width: 100%;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 639px) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    font-size: 1rem;
+  }
 }
 
 :where(a, code) {
@@ -50,6 +73,7 @@ body {
 /* Modern Accessible Responsive Table */
 .table-wrapper {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   max-inline-size: 100%;
   border-radius: 0.75rem;
   border: 1px solid #e2e8f0;
@@ -112,9 +136,24 @@ button, input, select, textarea {
   min-height: 44px;
 }
 
+@media (min-width: 768px) and (pointer: fine) {
+  header .desktop-nav-tab {
+    min-height: 38px;
+  }
+}
+
+header .header-icon-btn {
+  min-height: 32px;
+  min-width: 32px;
+}
+
 @media (pointer: coarse) {
   button, input, select, textarea {
     min-height: 48px;
+  }
+  header .header-icon-btn {
+    min-height: 40px;
+    min-width: 40px;
   }
 }
 
