@@ -8,6 +8,9 @@ module.exports = {
   ],
   theme: {
     extend: {
+      screens: {
+        xs: '360px'
+      },
       colors: {
         brand: {
           50: '#f0f9ff',

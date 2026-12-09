@@ -1333,6 +1333,196 @@ function extractCardVal(text, label) {
       distServer.close();
     }
 
+    // E2E-28: Multi-breakpoint responsive layout audit across Mobile (360x800), Tablet (768x1024), and Desktop (1440x900)
+    await cdp.send('Page.navigate', { url: `${baseUrl}/index.html` });
+    await waitStateReady();
+    await waitOnline();
+
+    const responsiveViewports = [
+      { name: 'Mobile-360', width: 360, height: 800, dpr: 2, mobile: true },
+      { name: 'Tablet-768', width: 768, height: 1024, dpr: 1, mobile: false },
+      { name: 'Desktop-1440', width: 1440, height: 900, dpr: 1, mobile: false }
+    ];
+    const allTabs = ['overview', 'daily-load', 'pos', 'sales-log', 'products', 'shops', 'suppliers', 'settings'];
+
+    for (const vp of responsiveViewports) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: vp.dpr,
+        mobile: vp.mobile
+      });
+      await new Promise(r => setTimeout(r, 80));
+
+      for (const tabId of allTabs) {
+        await cdp.eval(`switchTab(${JSON.stringify(tabId)})`);
+        await new Promise(r => setTimeout(r, 40));
+
+        const tabCheck = await cdp.eval(`(() => {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const docW = document.documentElement.clientWidth;
+          const scrollW = document.documentElement.scrollWidth;
+          const issues = [];
+
+          if (scrollW > docW + 1) {
+            issues.push('page-overflow:' + scrollW + '>' + docW);
+          }
+
+          const header = document.querySelector('header');
+          if (header) {
+            const hr = header.getBoundingClientRect();
+            if (hr.right > vw + 1) issues.push('header-right:' + Math.round(hr.right));
+            const headerBtns = Array.from(header.querySelectorAll('a, button')).filter(el => {
+              const s = getComputedStyle(el);
+              if (s.display === 'none' || s.visibility === 'hidden') return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && !el.closest('nav');
+            });
+            for (let i = 0; i < headerBtns.length; i++) {
+              const a = headerBtns[i].getBoundingClientRect();
+              if (a.right > vw + 1 || a.left < -1) issues.push('header-btn-bounds:' + Math.round(a.left) + '..' + Math.round(a.right));
+              for (let j = i + 1; j < headerBtns.length; j++) {
+                const b = headerBtns[j].getBoundingClientRect();
+                const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 2;
+                if (overlap) issues.push('header-btn-overlap');
+              }
+            }
+          }
+
+          const mobileNav = document.querySelector('.mobile-bottom-nav');
+          if (mobileNav && getComputedStyle(mobileNav).display !== 'none') {
+            const mr = mobileNav.getBoundingClientRect();
+            if (mr.bottom > vh + 1 || mr.right > vw + 1) issues.push('mobile-nav-bounds');
+          }
+
+          // Check mobile auto-zoom protection on visible inputs
+          if (vw < 640) {
+            const inputs = Array.from(document.querySelectorAll('main input:not([type="checkbox"]):not([type="radio"]), main select, main textarea')).filter(el => {
+              const s = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            });
+            for (const inp of inputs) {
+              const fs = parseFloat(getComputedStyle(inp).fontSize);
+              if (fs < 15.9) issues.push('small-input-font:' + inp.id + '=' + fs);
+            }
+          }
+
+          return { docW, scrollW, issues };
+        })()`);
+        assert.deepStrictEqual(
+          tabCheck.issues,
+          [],
+          `${vp.name} (${vp.width}x${vp.height}) tab "${tabId}" layout issues: ${JSON.stringify(tabCheck)}`
+        );
+      }
+
+      // Dashboard-specific layout checks (KPI grid columns, Quick Actions tap height/overlap, tables inside scroll wrappers)
+      await cdp.eval(`switchTab('overview')`);
+      await new Promise(r => setTimeout(r, 40));
+      const dashCheck = await cdp.eval(`(() => {
+        const vw = window.innerWidth;
+        const issues = [];
+        const kpis = Array.from(document.querySelectorAll('#dashboard-kpi-grid > div'));
+        if (kpis.length !== 4) issues.push('kpi-count:' + kpis.length);
+        const kpiRects = kpis.map(k => k.getBoundingClientRect());
+        kpiRects.forEach((r, idx) => {
+          if (r.right > vw + 1 || r.left < -1) issues.push('kpi-bounds:' + idx);
+        });
+        for (let i = 0; i < kpiRects.length; i++) {
+          for (let j = i + 1; j < kpiRects.length; j++) {
+            const a = kpiRects[i], b = kpiRects[j];
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 2) {
+              issues.push('kpi-overlap:' + i + '-' + j);
+            }
+          }
+        }
+        if (vw === 360 || vw === 768) {
+          if (Math.abs(kpiRects[0].top - kpiRects[1].top) > 6) issues.push('kpi-not-2col-row1');
+          if (kpiRects[2].top <= kpiRects[0].bottom - 4) issues.push('kpi-row2-overlap');
+        } else if (vw === 1440) {
+          if (Math.abs(kpiRects[0].top - kpiRects[3].top) > 6) issues.push('kpi-not-4col-desktop');
+        }
+
+        const qas = Array.from(document.querySelectorAll('#dashboard-quick-actions > button'));
+        if (qas.length !== 4) issues.push('qa-count:' + qas.length);
+        const qaRects = qas.map(b => b.getBoundingClientRect());
+        qaRects.forEach((r, idx) => {
+          if (r.height < 43.5) issues.push('qa-tap-height:' + idx + '=' + r.height);
+          if (r.right > vw + 1 || r.left < -1) issues.push('qa-bounds:' + idx);
+        });
+        for (let i = 0; i < qaRects.length; i++) {
+          for (let j = i + 1; j < qaRects.length; j++) {
+            const a = qaRects[i], b = qaRects[j];
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 2) {
+              issues.push('qa-overlap:' + i + '-' + j);
+            }
+          }
+        }
+        return issues;
+      })()`);
+      assert.deepStrictEqual(dashCheck, [], `${vp.name} dashboard grid/action issues: ${JSON.stringify(dashCheck)}`);
+
+      // Modal responsiveness checks: Add Shop, Add Product, Edit Price, Receipt modal
+      const modalChecks = await cdp.eval(`(async () => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const results = [];
+
+        function checkCurrentModal(label) {
+          const dialog = document.querySelector('#modal-container [role="dialog"] > div');
+          if (!dialog) return [label + ':missing'];
+          const dr = dialog.getBoundingClientRect();
+          const errs = [];
+          if (dr.width > vw + 1 || dr.left < -1 || dr.right > vw + 1) errs.push(label + ':width:' + Math.round(dr.width) + '/' + vw);
+          if (dr.height > vh * 0.92 + 2 || dr.bottom > vh + 1) errs.push(label + ':height:' + Math.round(dr.height) + '/' + vh);
+          const submitBtn = dialog.querySelector('button[type="submit"], button');
+          if (submitBtn) {
+            const sr = submitBtn.getBoundingClientRect();
+            if (sr.bottom > vh + 1) errs.push(label + ':btn-offscreen');
+          }
+          if (vw < 640) {
+            const inputs = Array.from(dialog.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]), select, textarea'));
+            for (const inp of inputs) {
+              const fs = parseFloat(getComputedStyle(inp).fontSize);
+              if (fs < 15.9) errs.push(label + ':small-input:' + inp.id + '=' + fs);
+            }
+          }
+          return errs;
+        }
+
+        openAddShopModal();
+        results.push(...checkCurrentModal('add-shop'));
+        closeModal();
+
+        openAddProductModal();
+        results.push(...checkCurrentModal('add-product'));
+        closeModal();
+
+        if (state.products && state.products[0]) {
+          openEditPriceModal(state.products[0].id);
+          results.push(...checkCurrentModal('edit-price'));
+          closeModal();
+        }
+
+        const anySale = (getMergedBills() || [])[0] || (state.sales || [])[0];
+        if (anySale) {
+          viewReceipt(anySale.id);
+          results.push(...checkCurrentModal('receipt'));
+          closeModal();
+        }
+        return results;
+      })()`);
+      assert.deepStrictEqual(modalChecks, [], `${vp.name} modal layout issues: ${JSON.stringify(modalChecks)}`);
+    }
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    passLog('E2E-28', 'Responsive layout verified across 360x800 mobile, 768x1024 tablet & 1440x900 desktop');
+
     function roundMoneyDiff(v) { return Math.round((Number(v) + Number.EPSILON) * 100) / 100; }
 
     assert.strictEqual(cdp.errors.length, 0, 'Zero uncaught browser runtime errors: ' + cdp.errors.join('; '));

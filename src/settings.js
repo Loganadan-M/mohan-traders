@@ -42,7 +42,7 @@ function renderSettingsView() {
           </button>
         </div>
 
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        <div class="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
           <div class="bg-slate-50 p-3 rounded-xl border border-slate-200">
             <span class="block text-[10px] font-semibold text-slate-400 uppercase">Sync Mode</span>
             <span class="font-bold text-slate-900 mt-0.5 block">${(state.settings && state.settings.sharedSessionEnabled) ? 'Shared Live Session' : 'Direct Sheet Sync'}</span>
@@ -74,21 +74,21 @@ function renderSettingsView() {
       </div>
 
       <!-- Google Sheet Connection Box -->
-      <div class="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-5">
-        <div class="flex items-center justify-between border-b border-slate-100 pb-3">
-          <div class="flex items-center gap-3">
-            <div class="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl">
+      <div class="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl shrink-0">
               ${uiIcon('sheet', 'w-6 h-6')}
             </div>
-            <div>
+            <div class="min-w-0">
               <h2 class="font-bold text-slate-900 text-base">Google Apps Script Web App Connection</h2>
-              <p class="text-xs text-slate-500">
+              <p class="text-xs text-slate-500 truncate">
                 Connected Sheet:
                 <a href="${escapeHtml(state.settings.liveSheetUrl || 'https://docs.google.com/spreadsheets/d/1u9BbW_vLrfQjLHIAyip1OVaI9PT7qIim5NB2po3pXq0/edit')}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline font-semibold">${escapeHtml(state.settings.liveSheetName || 'Mohana traders (Google Sheet)')}</a>
               </p>
             </div>
           </div>
-          <span id="settings-status-pill" class="px-3 py-1 rounded-full text-xs font-bold ${
+          <span id="settings-status-pill" class="self-start sm:self-auto px-3 py-1 rounded-full text-xs font-bold whitespace-nowrap ${
             state.syncStatus === 'online'
               ? 'bg-emerald-100 text-emerald-800'
               : state.syncStatus === 'error' || blockingCount > 0
@@ -131,7 +131,7 @@ function renderSettingsView() {
         <div class="space-y-3">
           <label for="google-sheet-url-input" class="block text-xs font-bold text-slate-700">Google Apps Script Web App URL</label>
           <div class="flex flex-col sm:flex-row gap-2">
-            <input type="url" id="google-sheet-url-input" value="${escapeHtml(state.settings.googleSheetUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono">
+            <input type="url" id="google-sheet-url-input" value="${escapeHtml(state.settings.googleSheetUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 min-w-0 bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-base sm:text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono">
             <button type="button" onclick="saveAndTestConnection()" class="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs shadow transition whitespace-nowrap">
               Save &amp; Test Connection
             </button>
