@@ -1224,19 +1224,47 @@ function updateSyncStatusBadge() {
   const dirtySheetCount = sharedActive ? (Number(state.settings && state.settings.sharedSessionDirtyCount) || 0) : 0;
   const sessionSeq = sharedActive ? (Number(state.settings && state.settings.sharedSessionSeq) || 0) : 0;
 
+  const pillWrap = (bgCls, dotCls, fullText, mobileText) =>
+    `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${bgCls} whitespace-nowrap" title="${fullText}"><span class="w-2 h-2 rounded-full ${dotCls} shrink-0"></span><span class="hidden sm:inline">${fullText}</span><span class="sm:hidden">${mobileText}</span></span>`;
+
   if (state.syncStatus === 'syncing') {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200"><span class="w-2 h-2 rounded-full bg-blue-500 animate-sync"></span>${sharedActive ? 'Syncing Session...' : 'Syncing Sheet...'}</span>`;
+    pill.innerHTML = pillWrap(
+      'bg-blue-50 text-blue-700 border border-blue-200',
+      'bg-blue-500 animate-sync',
+      sharedActive ? 'Syncing Session...' : 'Syncing Sheet...',
+      'Syncing'
+    );
   } else if (state.syncStatus === 'error' || blockingCount > 0) {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-2 h-2 rounded-full bg-rose-500"></span>${blockingCount > 0 ? `Sync Pending (${blockingCount})` : 'Sync Error'}</span>`;
+    pill.innerHTML = pillWrap(
+      'bg-rose-50 text-rose-700 border border-rose-200',
+      'bg-rose-500',
+      blockingCount > 0 ? `Sync Pending (${blockingCount})` : 'Sync Error',
+      blockingCount > 0 ? `Pending (${blockingCount})` : 'Error'
+    );
   } else if (state.syncStatus === 'online') {
     if (sharedActive) {
       const sheetLabel = dirtySheetCount > 0 ? `${dirtySheetCount} Unsaved to Sheet` : 'Sheet Clean';
-      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"><span class="w-2 h-2 rounded-full bg-indigo-500 animate-sync"></span>Live #${sessionSeq} • ${sheetLabel}</span>`;
+      pill.innerHTML = pillWrap(
+        'bg-indigo-50 text-indigo-700 border border-indigo-200',
+        'bg-indigo-500 animate-sync',
+        `Live #${sessionSeq} • ${sheetLabel}`,
+        `Live #${sessionSeq}`
+      );
     } else {
       const note = pendingCount > 0 ? ' (Code.gs Update Needed)' : '';
-      pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Sheet Synced${note}</span>`;
+      pill.innerHTML = pillWrap(
+        'bg-emerald-50 text-emerald-700 border border-emerald-200',
+        'bg-emerald-500',
+        `Sheet Synced${note}`,
+        'Synced'
+      );
     }
   } else {
-    pill.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200"><span class="w-2 h-2 rounded-full bg-amber-500"></span>Offline (Local)</span>`;
+    pill.innerHTML = pillWrap(
+      'bg-amber-50 text-amber-700 border border-amber-200',
+      'bg-amber-500',
+      'Offline (Local)',
+      'Offline'
+    );
   }
 }

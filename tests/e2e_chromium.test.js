@@ -1092,7 +1092,8 @@ function extractCardVal(text, label) {
     });
     passLog('E2E-25', 'Sales Log renders latest purchase on top with IST (+05:30) formatting in Chromium');
 
-    // E2E-26: Clear Dashboard (separate storage), Preserve Sales Log, Restore Dashboard & Action Delete Bill
+    // E2E-26: Verify cleaned Dashboard/Header/Footer across 1024px Desktop & 360px Mobile + Clear/Restore/Delete
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
     await cdp.eval(`(() => {
       switchTab('overview');
     })()`);
@@ -1103,24 +1104,67 @@ function extractCardVal(text, label) {
     }))()`);
     assert.ok(beforeClearOverview.logCount >= 1, 'Sales Log has existing rows before Dashboard clear');
 
-    // Verify cleaned Dashboard layout: no dark-blue hero banner, KPI cards first, quick-action buttons below KPIs, no Clear Dashboard button
+    // Verify desktop 1024px header (no wrapping/clipping), KPI-above-actions, footer & zero Clear Dashboard button
     const dashLayout = await cdp.eval(`(() => {
       const text = document.getElementById('main-content').innerText || '';
       const kpi = document.getElementById('dashboard-kpi-grid');
       const qa = document.getElementById('dashboard-quick-actions');
       const kpiRect = kpi ? kpi.getBoundingClientRect() : null;
       const qaRect = qa ? qa.getBoundingClientRect() : null;
+      const header = document.querySelector('header');
+      const footer = document.querySelector('footer');
+      const hRect = header ? header.getBoundingClientRect() : null;
+      const headerNavWrapped = Array.from(document.querySelectorAll('[data-nav-tab]')).some(btn => {
+        const r = btn.getBoundingClientRect();
+        return r.height > 48 || (hRect && r.bottom > hRect.bottom + 1);
+      });
+      const brandSub = document.querySelector('header p');
+      const brandSubClipped = Boolean(brandSub && hRect && brandSub.getBoundingClientRect().bottom > hRect.bottom + 1);
+      const syncPill = document.getElementById('live-sync-pill');
+      const syncPillClipped = Boolean(syncPill && hRect && syncPill.getBoundingClientRect().bottom > hRect.bottom + 1);
       return {
         hasHeroHeading: text.includes('Mohana Traders Dashboard') || text.includes('Wholesale Route Operations'),
         hasClearBtn: Boolean(document.querySelector('button[onclick="openClearDashboardDialog()"]')),
         hasFreshBtn: Boolean(document.querySelector('button[onclick="openFreshListDialog()"]')),
-        kpiAboveActions: Boolean(kpiRect && qaRect && kpiRect.bottom <= qaRect.top + 2)
+        kpiAboveActions: Boolean(kpiRect && qaRect && kpiRect.bottom <= qaRect.top + 2),
+        headerNavWrapped,
+        brandSubClipped,
+        syncPillClipped,
+        hasDesktopFooter: Boolean(footer && footer.offsetParent !== null && (footer.innerText || '').includes('Tollgate')),
+        docOverflowDesktop: document.documentElement.scrollWidth <= window.innerWidth + 1
       };
     })()`);
     assert.strictEqual(dashLayout.hasHeroHeading, false, 'Top dark-blue hero banner removed cleanly');
     assert.strictEqual(dashLayout.hasClearBtn, false, 'Standalone red Clear Dashboard button removed cleanly');
     assert.strictEqual(dashLayout.hasFreshBtn, true, 'Make Fresh List button preserved in Daily Bills header');
     assert.strictEqual(dashLayout.kpiAboveActions, true, 'KPI summary cards appear cleanly above quick-action buttons');
+    assert.strictEqual(dashLayout.headerNavWrapped, false, 'Desktop navigation tabs fit cleanly inside header without 2-line wrapping or clipping');
+    assert.strictEqual(dashLayout.brandSubClipped, false, 'Header route subtitle stays inside header bounds without bleeding below');
+    assert.strictEqual(dashLayout.syncPillClipped, false, 'Sync status pill stays neatly inside header bounds');
+    assert.strictEqual(dashLayout.hasDesktopFooter, true, 'Desktop footer displays route details cleanly at page bottom');
+    assert.strictEqual(dashLayout.docOverflowDesktop, true, 'Zero horizontal overflow on 1024px desktop');
+
+    // Also verify 360px mobile header, 2x2 quick-actions grid & bottom nav clearance
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true });
+    await new Promise(r => setTimeout(r, 80));
+    const mobDashCheck = await cdp.eval(`(() => {
+      const hRect = document.querySelector('header').getBoundingClientRect();
+      const brand = document.querySelector('header span');
+      const bNav = document.querySelector('.mobile-bottom-nav');
+      const qaBtns = Array.from(document.querySelectorAll('#dashboard-quick-actions button'));
+      const distinctTops = new Set(qaBtns.map(b => Math.round(b.getBoundingClientRect().top / 10)));
+      return {
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        headerClean: hRect.height <= 76 && (!brand || brand.getBoundingClientRect().bottom <= hRect.bottom + 1),
+        bottomNavVisible: Boolean(bNav && getComputedStyle(bNav).display !== 'none' && bNav.getBoundingClientRect().height >= 44),
+        qaIsTwoRows: distinctTops.size === 2
+      };
+    })()`);
+    assert.strictEqual(mobDashCheck.overflow, false, '360px mobile Dashboard has zero horizontal overflow');
+    assert.strictEqual(mobDashCheck.headerClean, true, '360px mobile header stays compact without spilling below border');
+    assert.strictEqual(mobDashCheck.bottomNavVisible, true, 'Mobile bottom nav bar visible at 360px');
+    assert.strictEqual(mobDashCheck.qaIsTwoRows, true, 'Quick action buttons wrap cleanly into a 2x2 grid on 360px mobile');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
     // Open Make Fresh List dialog -> verify Current User & All Users options -> test Current User clear first
     await cdp.eval(`document.querySelector('button[onclick="openFreshListDialog()"]').click()`);

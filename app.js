@@ -24,9 +24,9 @@ function switchTab(tabName, options = {}) {
   document.querySelectorAll('[data-nav-tab]').forEach(el => {
     const tab = el.getAttribute('data-nav-tab');
     if (tab === normalizedTab) {
-      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm';
+      el.className = 'desktop-nav-tab flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs lg:text-sm font-semibold rounded-lg bg-blue-600 text-white shadow-sm whitespace-nowrap shrink-0';
     } else {
-      el.className = 'flex items-center gap-1.5 px-2.5 py-2 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition';
+      el.className = 'desktop-nav-tab flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs lg:text-sm font-medium rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 transition whitespace-nowrap shrink-0';
     }
   });
 
